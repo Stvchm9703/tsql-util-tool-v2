@@ -108,3 +108,8 @@ tasks:
     file: docs/tasks/T4/P4-A_tui_migration_authoring_history_and_guarded_execution.mdx
     completed: 2026-12-16
     commit: f42ad30
+  - id: T4-P5A
+    title: "Compatibility inventory, rollout guide and release gate"
+    file: docs/tasks/T4/P5-A_compatibility_inventory_rollout_guide_and_release_gate.mdx
+    completed: 2026-12-16
+    commit: da34a51ae8bc0118bc3da9b4172fc4aecfa8c04c

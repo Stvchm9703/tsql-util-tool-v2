@@ -1,6 +1,1 @@
-tasks:
-  - id: T4-P5A
-    title: "Compatibility inventory, rollout guide and release gate"
-    file: docs/tasks/T4/P5-A_compatibility_inventory_rollout_guide_and_release_gate.mdx
-    agent: builder
-    claimed: 2026-12-16
+tasks: []

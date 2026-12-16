@@ -1,9 +1,1 @@
-tasks:
-  - id: T4-P4A
-    title: "TUI migration authoring, history and guarded execution"
-    file: docs/tasks/T4/P4-A_tui_migration_authoring_history_and_guarded_execution.mdx
-    depends_on: [T4-P3A, T3-P8A]
-  - id: T4-P5A
-    title: "Compatibility inventory, rollout guide and release gate"
-    file: docs/tasks/T4/P5-A_compatibility_inventory_rollout_guide_and_release_gate.mdx
-    depends_on: [T4-P1A, T4-P4A]
+tasks: []
