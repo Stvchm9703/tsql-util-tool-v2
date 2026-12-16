@@ -1,20 +1,4 @@
 tasks:
-  - id: T1-P8A
-    title: "Offline use cases and Clap commands"
-    file: docs/tasks/T1/P8-A_offline_use_cases_and_clap_commands.mdx
-    depends_on: [T1-P2A, T1-P3A, T1-P4A, T1-P6A, T1-P7A]
-  - id: T2-P5A
-    title: "Live CLI use cases: backup and restore"
-    file: docs/tasks/T2/P5-A_live_cli_use_cases_backup_and_restore.mdx
-    depends_on: [T2-P3A, T2-P4A, T1-P8A]
-  - id: T3-P5A
-    title: "Transactional apply (up) with bound staging and phase reports"
-    file: docs/tasks/T3/P5-A_transactional_apply_up_with_bound_staging_and_phase_reports.mdx
-    depends_on: [T3-P4A]
-  - id: T3-P6A
-    title: "Exact and logical down"
-    file: docs/tasks/T3/P6-A_exact_and_logical_down.mdx
-    depends_on: [T3-P5A]
   - id: T3-P7A
     title: "Local diagnostics and best-effort failure history"
     file: docs/tasks/T3/P7-A_local_diagnostics_and_best_effort_failure_history.mdx

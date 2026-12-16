@@ -64,3 +64,14 @@ tasks:
     file: docs/tasks/T3/P4-A_migration_config_applied_state_tracker_and_append_only_history.mdx
     completed: 2026-12-16
 
+  - id: T1-P8A
+    title: "Offline use cases and Clap commands"
+    file: docs/tasks/T1/P8-A_offline_use_cases_and_clap_commands.mdx
+    completed: 2026-12-16
+    commit: 2d7c4f9
+
+  - id: T3-P5A
+    title: "Transactional apply (up) with bound staging and phase reports"
+    file: docs/tasks/T3/P5-A_transactional_apply_up_with_bound_staging_and_phase_reports.mdx
+    completed: 2026-12-16
+    commit: 8856028
