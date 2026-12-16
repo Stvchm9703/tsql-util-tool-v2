@@ -1,1 +1,6 @@
-tasks: []
+tasks:
+  - id: T1-P1A
+    title: "Versioned description model and TOML reader/writer"
+    file: docs/tasks/T1/P1-A_versioned_description_model_and_toml_reader_writer.mdx
+    completed: 2026-12-16
+

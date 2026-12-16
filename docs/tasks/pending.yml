@@ -1,8 +1,4 @@
 tasks:
-  - id: T1-P1A
-    title: "Versioned description model and TOML reader/writer"
-    file: docs/tasks/T1/P1-A_versioned_description_model_and_toml_reader_writer.mdx
-    depends_on: []
   - id: T1-P2A
     title: "GO-aware batch splitter and DDL parser"
     file: docs/tasks/T1/P2-A_go_aware_batch_splitter_and_ddl_parser.mdx
