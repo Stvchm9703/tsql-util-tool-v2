@@ -1,20 +1,8 @@
 tasks:
-  - id: T1-P2A
-    title: "GO-aware batch splitter and DDL parser"
-    file: docs/tasks/T1/P2-A_go_aware_batch_splitter_and_ddl_parser.mdx
-    depends_on: [T1-P1A]
-  - id: T1-P3A
-    title: "Strict schema change calculation"
-    file: docs/tasks/T1/P3-A_strict_schema_change_calculation.mdx
-    depends_on: [T1-P1A]
   - id: T1-P4A
     title: "SQL Server schema emitter"
     file: docs/tasks/T1/P4-A_sql_server_schema_emitter.mdx
     depends_on: [T1-P3A]
-  - id: T1-P5A
-    title: "Dialect-bound output formatter with raw fallback"
-    file: docs/tasks/T1/P5-A_dialect_bound_output_formatter_with_raw_fallback.mdx
-    depends_on: [T1-P1A]
   - id: T1-P6A
     title: "Template generation with safe output paths"
     file: docs/tasks/T1/P6-A_template_generation_with_safe_output_paths.mdx
@@ -27,10 +15,6 @@ tasks:
     title: "Offline use cases and Clap commands"
     file: docs/tasks/T1/P8-A_offline_use_cases_and_clap_commands.mdx
     depends_on: [T1-P2A, T1-P3A, T1-P4A, T1-P6A, T1-P7A]
-  - id: T2-P1A
-    title: "SQL Server driver proof and transactional DbSession"
-    file: docs/tasks/T2/P1-A_sql_server_driver_proof_and_transactional_dbsession.mdx
-    depends_on: [T1-P1A]
   - id: T2-P2A
     title: "Extract catalog objects and raw SQL definitions"
     file: docs/tasks/T2/P2-A_extract_catalog_objects_and_raw_sql_definitions.mdx

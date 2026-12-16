@@ -3,4 +3,20 @@ tasks:
     title: "Versioned description model and TOML reader/writer"
     file: docs/tasks/T1/P1-A_versioned_description_model_and_toml_reader_writer.mdx
     completed: 2026-12-16
+  - id: T1-P2A
+    title: "GO-aware batch splitter and DDL parser"
+    file: docs/tasks/T1/P2-A_go_aware_batch_splitter_and_ddl_parser.mdx
+    completed: 2026-12-16
+  - id: T1-P3A
+    title: "Strict schema change calculation"
+    file: docs/tasks/T1/P3-A_strict_schema_change_calculation.mdx
+    completed: 2026-12-16
+  - id: T1-P5A
+    title: "Dialect-bound output formatter with raw fallback"
+    file: docs/tasks/T1/P5-A_dialect_bound_output_formatter_with_raw_fallback.mdx
+    completed: 2026-12-16
+  - id: T2-P1A
+    title: "SQL Server driver proof and transactional DbSession"
+    file: docs/tasks/T2/P1-A_sql_server_driver_proof_and_transactional_dbsession.mdx
+    completed: 2026-12-16
 
