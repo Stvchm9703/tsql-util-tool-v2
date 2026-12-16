@@ -93,3 +93,13 @@ tasks:
     file: docs/tasks/T3/P7-A_local_diagnostics_and_best_effort_failure_history.mdx
     completed: 2026-12-16
     commit: 729bd0c4ac8bd64297cdb10dd381e33b5315ff57
+  - id: T4-P3A
+    title: "TUI live backup and restore screens"
+    file: docs/tasks/T4/P3-A_tui_live_backup_and_restore_screens.mdx
+    completed: 2026-12-16
+    commit: 12cc021
+  - id: T3-P8A
+    title: "Migration authoring, datasync and migrate CLI"
+    file: docs/tasks/T3/P8-A_migration_authoring_datasync_and_migrate_cli.mdx
+    completed: 2026-12-16
+    commit: eca0737
