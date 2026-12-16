@@ -112,6 +112,20 @@ When a migration run fails (exit code 1):
   the tool never hard-deletes and never infers status values from column
   names.
 
+## 5a. Backup, restore and parallel workers
+
+- `--jobs N` on `backup`/`restore` opens N connections to the server. Start
+  small (the default is 4) against production; raise it only on a disposable
+  or idle server. `migrate up` always uses one connection.
+- Prefer `backup --archive` for anything you keep or move: one verified
+  `.7z` instead of a directory. Restore accepts the `.7z` directly.
+- `restore` loads data only into tables it created in that run. Restoring
+  over an existing database therefore loads nothing into existing tables —
+  restore into an empty database when you want the data back, or pass
+  `--skip-data` when you only want the objects.
+- After a data restore, check the summary line (`loaded N tables (R rows),
+  S skipped, F failed`) and resolve every skipped/failed table before use.
+
 ## 6. Rollout checklist (per environment)
 
 1. [ ] Live SQL Server 2017 gate passed on a disposable database
@@ -119,7 +133,8 @@ When a migration run fails (exit code 1):
 2. [ ] `tsql-util version-check` on source/target description trees passes.
 3. [ ] `tsql-util migrate status` reviewed; nothing drifted or missing.
 4. [ ] Dry-run artifacts (`diff` output) reviewed by a second operator.
-5. [ ] Backup of the target taken (`tsql-util backup`) and validated.
+5. [ ] Backup of the target taken (`tsql-util backup --archive`) and the
+       `.7z` stored off the server.
 6. [ ] `migrate up` applied; exit code 0.
 7. [ ] `migrate status` shows everything applied, nothing drifted.
 8. [ ] Smoke checks on the live objects done manually.

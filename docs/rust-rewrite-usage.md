@@ -42,6 +42,40 @@ driver or native client installation is required**. Requirements:
 - The engine/dialect pair in project config is validated before writes; an
   incompatible pair is a validation error, never a formatter problem.
 
+## Parallel workers (`--jobs`)
+
+`backup`, `restore` and `datasync` accept `-j, --jobs <N>`:
+
+- allowed range `1 ..= max(1, floor(logical cores × 0.75))` — e.g. 12
+  logical cores → 1..=9, 1 core → 1; default `min(4, max)`;
+- out of range → usage error (exit 2):
+  `--jobs must be between 1 and 9 (75% of 12 logical cores)`;
+- for `backup` / `restore` it is also the **number of database connections**
+  opened (all opened up front; if one fails, nothing runs) — load on the SQL
+  Server grows with it, so prefer small values against busy servers;
+- each worker keeps the bounded streaming of a single table (Parquet record
+  batches of 10,000 rows), so peak memory is about `jobs ×` one batch;
+- `datasync` uses worker threads only (offline, no database);
+- `migrate up` / `rollback` stay on one connection by design: a migration is
+  one transaction under one application lock.
+
+## 7z archives
+
+- `backup --archive` runs the normal backup, packs `<OUT_DIR>` into
+  `<OUT_DIR>.7z` (LZMA2), verifies it by unpacking to a temp directory and
+  comparing file count, total bytes and every manifest sha256, and only then
+  removes `<OUT_DIR>`. If `<OUT_DIR>.7z` already exists the command refuses
+  before connecting. Any pack/verify failure keeps `<OUT_DIR>` and deletes the
+  partial archive.
+- `restore BACKUP.7z` (detected by the 7z signature, not the extension)
+  extracts to a fresh temp directory, restores from it, and removes it on
+  success and on failure.
+- Archives are untrusted input on unpack: absolute paths, drive/UNC prefixes,
+  `..`, backslashes, reserved device names, duplicate entries and symlinks are
+  rejected before anything is written.
+- Pure Rust (`sevenz-rust2`): no 7-Zip installation needed; the files open
+  in 7-Zip. No password/encryption support (backups contain no credentials).
+
 ## Command reference
 
 ### `parse`
@@ -103,7 +137,7 @@ Back up a live SQL Server database into a description tree **plus complete,
 validated Parquet snapshots**.
 
 ```
-tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-data] [--emit-sql]
+tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-data] [--emit-sql] [-j|--jobs <N>] [--archive]
 ```
 
 | Flag | Meaning |
@@ -113,10 +147,17 @@ tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-
 | `--table-prefix <PFX>` | dump only tables whose `schema.name`/bare name starts with this prefix (descriptions still cover every table) |
 | `--skip-data` | description-only backup: TOML tree, no data files, no `manifest.toml` |
 | `--emit-sql` | also export formatted `.sql` sidecars under `<output>/sql/` |
+| `-j, --jobs <N>` | tables pulled concurrently, one database connection each (see [Parallel workers](#parallel-workers-jobs)) |
+| `--archive` | after a successful backup, pack the directory into a verified `<OUT_DIR>.7z` and remove the directory (see [7z archives](#7z-archives)) |
 
 The backup **aborts on the first failing object** (any failure exits
 non-zero via the error path). Parquet is written to a temp location and the
-manifest is published only after the table is dumped and validated.
+manifest is published only after every table is dumped and validated. With
+`--jobs > 1` the manifest is identical to a sequential run (description
+order, same row counts and sha256); on the first table error no new tables
+are started, every `.tmp` file is removed and **no manifest is written**.
+Parallel connections do not form one point-in-time snapshot — neither did
+the sequential backup, which uses no snapshot transaction.
 
 ### `restore`
 
@@ -124,15 +165,39 @@ Recreate the objects of a description directory in the live database, in
 dependency order.
 
 ```
-tsql-util restore <DESC_DIR> [--strict]
+tsql-util restore <DESC_DIR | BACKUP.7z> [--strict] [--skip-data] [-j|--jobs <N>]
 ```
 
 | Flag | Meaning |
 | --- | --- |
-| `--strict` | abort at the first failing object instead of collecting failures |
+| `--strict` | abort at the first failing object (or table load) instead of collecting failures |
+| `--skip-data` | create objects only; do not load table data |
+| `-j, --jobs <N>` | tables loaded concurrently, one database connection each |
 
 Without `--strict`, collected failures are listed and the exit code is still
 non-zero when anything failed.
+
+**Data load.** After the objects are created, if the source has a
+`manifest.toml` (a `backup` output) and `--skip-data` is not given, each
+table's snapshot is loaded:
+
+- only into tables **created by this restore run** — a table that already
+  existed (or failed to create) is skipped with a reason, so restored rows
+  never mix with existing data; nothing is ever deleted;
+- only **complete** snapshots (partial ones are skipped), after checking the
+  Parquet file's sha256 and row count against the manifest;
+- FK/CHECK constraints are disabled (`NOCHECK CONSTRAINT ALL`) during the
+  load and re-validated afterwards (`WITH CHECK CHECK CONSTRAINT ALL`), so
+  table order and self-referencing keys do not matter; a re-validation
+  failure is reported for that table;
+- one transaction per table (a failed table rolls back to empty),
+  `IDENTITY_INSERT` only around tables with identity columns, bound
+  parameters only, at most `min(1000, 2000 / columns)` rows per `INSERT`.
+
+After the object summary it prints `loaded N tables (R rows), S skipped, F
+failed` and one line per skipped or failed table. The source may also be a
+`.7z` produced by `backup --archive`; it is extracted to a temp directory
+that is always removed afterwards.
 
 ### `datasync`
 
@@ -140,7 +205,7 @@ Plan a keyed data change between two snapshots into a **migration bundle**
 (SQL + `.data/` sidecars; **no MERGE**).
 
 ```
-tsql-util datasync <SOURCE> <TARGET> -o <OUT_DIR> [-C <PROJECT>] [--table-prefix <PFX>]
+tsql-util datasync <SOURCE> <TARGET> -o <OUT_DIR> [-C <PROJECT>] [--table-prefix <PFX>] [-j|--jobs <N>]
 ```
 
 | Flag | Meaning |
@@ -148,6 +213,12 @@ tsql-util datasync <SOURCE> <TARGET> -o <OUT_DIR> [-C <PROJECT>] [--table-prefix
 | `-o, --output <DIR>` | directory to write the migration bundle(s) into |
 | `-C, --project <DIR>` | migration project dir holding `migrate.toml` (default: current directory) |
 | `--table-prefix <PFX>` | plan only tables whose qualified/bare name starts with this prefix |
+| `-j, --jobs <N>` | tables planned concurrently on worker threads (offline; no database) |
+
+All keys configs are validated before any work starts. Versions follow the
+table order, never thread timing, and output lines print in table order. If
+any table fails, every bundle written by that run is deleted (no partial
+bundle set).
 
 ### `convert-csv`
 
