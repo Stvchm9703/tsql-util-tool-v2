@@ -1,0 +1,392 @@
+"""TOML reader for description files (round-trips writer output)."""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from tsql_util.schema import (
+    AliasTypeDescription,
+    Column,
+    Constraint,
+    ConstraintType,
+    DatabaseMeta,
+    ForeignKeyRef,
+    FunctionDescription,
+    Identity,
+    IndexColumn,
+    IndexDescription,
+    Parameter,
+    ProcedureDescription,
+    SynonymDescription,
+    TableDescription,
+    TableTypeDescription,
+    ToolMeta,
+    ViewColumn,
+    ViewDescription,
+)
+
+
+def _load(path: Path) -> dict[str, Any]:
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def _column(d: dict) -> Column:
+    identity = None
+    if d.get("identity") is not None:
+        ident = d["identity"]
+        identity = Identity(seed=int(ident["seed"]), increment=int(ident["increment"]))
+    return Column(
+        name=d["name"],
+        data_type=d["data_type"],
+        nullable=bool(d["nullable"]),
+        default=d.get("default"),
+        identity=identity,
+        computed=d.get("computed"),
+        check=d.get("check"),
+        is_clustered=d.get("is_clustered"),
+    )
+
+
+def _constraint(d: dict) -> Constraint:
+    fk = None
+    if "ref_table" in d:
+        fk = ForeignKeyRef(
+            ref_schema=d["ref_schema"],
+            ref_table=d["ref_table"],
+            ref_columns=list(d["ref_columns"]),
+            on_delete=d["on_delete"],
+            on_update=d["on_update"],
+        )
+    return Constraint(
+        type=ConstraintType(d["type"]),
+        name=d["name"],
+        columns=list(d.get("columns", [])),
+        clustered=d.get("clustered"),
+        fk=fk,
+        expression=d.get("expression"),
+    )
+
+
+def _parameter(d: dict) -> Parameter:
+    return Parameter(
+        name=d["name"],
+        data_type=d["data_type"],
+        direction=d.get("direction", "in"),
+        default=d.get("default"),
+    )
+
+
+def read_meta(path: Path) -> DatabaseMeta:
+    data = _load(path)
+    db = data["database"]
+    tool_data = data.get("tool")
+    tool = None
+    if tool_data is not None:
+        tool = ToolMeta(
+            schema_version=int(tool_data["schema_version"]),
+            backup_time=tool_data["backup_time"],
+            source=tool_data["source"],
+            sqlglot_version=tool_data["sqlglot_version"],
+        )
+    return DatabaseMeta(
+        name=db["name"],
+        collation=db.get("collation"),
+        compatibility_level=db.get("compatibility_level"),
+        tool=tool,
+    )
+
+
+def read_table(path: Path) -> TableDescription:
+    data = _load(path)
+    tbl = data["table"]
+    return TableDescription(
+        schema=tbl["schema"],
+        name=tbl["name"],
+        columns=[_column(c) for c in tbl.get("columns", [])],
+        constraints=[_constraint(k) for k in tbl.get("constraints", [])],
+        dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+    )
+
+
+def _view_column(item: Any) -> ViewColumn:
+    """Parse one view column entry, tolerating the legacy `list[str]` shape.
+
+    New shape: a table/dict with `name` plus optional `source_*`. Legacy shape: a
+    bare string (incl. `"a.*"`) wrapped as `ViewColumn(name=s)` with empty provenance.
+    """
+    if isinstance(item, str):
+        return ViewColumn(name=item)
+    return ViewColumn(
+        name=item["name"],
+        source_schema=item.get("source_schema", ""),
+        source_object=item.get("source_object", ""),
+        source_column=item.get("source_column", ""),
+        source_kind=item.get("source_kind", ""),
+    )
+
+
+def read_view(path: Path) -> ViewDescription:
+    data = _load(path)
+    v = data["view"]
+    return ViewDescription(
+        schema=v["schema"],
+        name=v["name"],
+        body=v["body"],
+        columns=[_view_column(c) for c in v.get("columns", [])],
+        dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+    )
+
+
+def read_procedure(path: Path) -> ProcedureDescription:
+    data = _load(path)
+    p = data["procedure"]
+    return ProcedureDescription(
+        schema=p["schema"],
+        name=p["name"],
+        body=p["body"],
+        parameters=[_parameter(prm) for prm in p.get("parameters", [])],
+        dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+    )
+
+
+def read_function(path: Path) -> FunctionDescription:
+    data = _load(path)
+    f = data["function"]
+    return FunctionDescription(
+        schema=f["schema"],
+        name=f["name"],
+        body=f["body"],
+        parameters=[_parameter(prm) for prm in f.get("parameters", [])],
+        return_type=f.get("return_type"),
+        dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+    )
+
+
+def read_index(path: Path) -> IndexDescription:
+    data = _load(path)
+    i = data["index"]
+    return IndexDescription(
+        schema=i["schema"],
+        table=i["table"],
+        name=i["name"],
+        unique=bool(i["unique"]),
+        clustered=bool(i["clustered"]),
+        columns=[
+            IndexColumn(name=c["name"], direction=c["direction"]) for c in i.get("columns", [])
+        ],
+        include=list(i.get("include", [])),
+        filter=i.get("filter"),
+        dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+    )
+
+
+def read_synonym(path: Path) -> SynonymDescription:
+    data = _load(path)
+    s = data["synonym"]
+    return SynonymDescription(
+        schema=s["schema"],
+        name=s["name"],
+        target_schema=s["target_schema"],
+        target_name=s["target_table"],  # file uses target_table, dataclass uses target_name
+        dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+    )
+
+
+def read_type(path: Path) -> AliasTypeDescription | TableTypeDescription:
+    data = _load(path)
+    ty = data["type"]
+    kind = ty["kind"]
+    if kind == "alias":
+        return AliasTypeDescription(
+            schema=ty["schema"],
+            name=ty["name"],
+            base_type=ty["base_type"],
+            nullable=bool(ty["nullable"]),
+            kind="alias",
+        )
+    if kind == "table":
+        return TableTypeDescription(
+            schema=ty["schema"],
+            name=ty["name"],
+            columns=[_column(c) for c in ty.get("columns", [])],
+            kind="table",
+            dependencies_references=list(data.get("dependencies", {}).get("references", [])),
+        )
+    raise ValueError(f"unknown type kind: {kind!r}")
+"""TOML writer for description dataclasses (using tomlkit, with header comments)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import tomlkit
+from tomlkit import aot, comment, document, inline_table, nl, string, table
+from tomlkit.toml_document import TOMLDocument
+
+from tsql_util.describe import layout
+from tsql_util.parse.body_format import normalize_whitespace
+from tsql_util.schema import (
+    AliasTypeDescription,
+    Column,
+    Constraint,
+    DatabaseMeta,
+    FunctionDescription,
+    IndexDescription,
+    ProcedureDescription,
+    SynonymDescription,
+    TableDescription,
+    TableTypeDescription,
+    ViewColumn,
+    ViewDescription,
+)
+
+
+def _write(doc: TOMLDocument, target: Path) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(tomlkit.dumps(doc), encoding="utf-8")
+    return target
+
+
+def _column_table(c: Column):
+    col = table()
+    col["name"] = c.name
+    col["data_type"] = c.data_type
+    col["nullable"] = c.nullable
+    if c.default is not None:
+        col["default"] = c.default
+    if c.identity is not None:
+        it = inline_table()
+        it["seed"] = c.identity.seed
+        it["increment"] = c.identity.increment
+        col["identity"] = it
+    if c.computed is not None:
+        col["computed"] = c.computed
+    if c.check is not None:
+        col["check"] = c.check
+    if c.is_clustered is not None:
+        col["is_clustered"] = c.is_clustered
+    return col
+
+
+def _constraint_table(k: Constraint):
+    ct = table()
+    ct["type"] = k.type.value
+    ct["name"] = k.name
+    ct["columns"] = list(k.columns)
+    if k.clustered is not None:
+        ct["clustered"] = k.clustered
+    if k.fk is not None:
+        ct["ref_schema"] = k.fk.ref_schema
+        ct["ref_table"] = k.fk.ref_table
+        ct["ref_columns"] = list(k.fk.ref_columns)
+        ct["on_delete"] = k.fk.on_delete
+        ct["on_update"] = k.fk.on_update
+    if k.expression is not None:
+        ct["expression"] = k.expression
+    return ct
+
+
+def _view_column_table(c: ViewColumn):
+    """Emit one `[[view.columns]]` table: `name` always; `source_*` only when set.
+
+    Computed/unresolved columns stay a single `name = ...` line so diffs are quiet.
+    """
+    col = table()
+    col["name"] = c.name
+    if c.source_schema:
+        col["source_schema"] = c.source_schema
+    if c.source_object:
+        col["source_object"] = c.source_object
+    if c.source_column:
+        col["source_column"] = c.source_column
+    if c.source_kind:
+        col["source_kind"] = c.source_kind
+    return col
+
+
+def write_meta(m: DatabaseMeta, root: Path) -> Path:
+    doc = document()
+    doc.add(comment("tsql-util description: database metadata"))
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc.add(comment(f"Generated: {now}"))
+    doc.add(nl())
+
+    db = table()
+    db["name"] = m.name
+    if m.collation is not None:
+        db["collation"] = m.collation
+    if m.compatibility_level is not None:
+        db["compatibility_level"] = m.compatibility_level
+    doc["database"] = db
+
+    if m.tool is not None:
+        tool = table()
+        tool["schema_version"] = m.tool.schema_version
+        tool["backup_time"] = m.tool.backup_time
+        tool["source"] = m.tool.source
+        tool["sqlglot_version"] = m.tool.sqlglot_version
+        doc["tool"] = tool
+
+    return _write(doc, layout.meta_path(root))
+
+
+def _header(doc: TOMLDocument, label: str, qn: str, source_path: Path, parsed_at: str) -> None:
+    doc.add(comment(f"{label}: {qn}"))
+    doc.add(comment(f"Source: {source_path}"))
+    doc.add(comment(f"Parsed: {parsed_at}"))
+    doc.add(nl())
+
+
+def write_table(t: TableDescription, root: Path, source_path: Path, parsed_at: str) -> Path:
+    doc = document()
+    _header(doc, "Table", t.qualified_name, source_path, parsed_at)
+
+    tbl = table()
+    tbl["schema"] = t.schema
+    tbl["name"] = t.name
+    cols = aot()
+    for c in t.columns:
+        cols.append(_column_table(c))
+    tbl["columns"] = cols
+    cons = aot()
+    for k in t.constraints:
+        cons.append(_constraint_table(k))
+    tbl["constraints"] = cons
+    doc["table"] = tbl
+
+    deps = table()
+    deps["references"] = list(t.dependencies_references)
+    doc["dependencies"] = deps
+
+    return _write(doc, layout.table_path(root, t.schema, t.name))
+
+
+def write_view(v: ViewDescription, root: Path, source_path: Path, parsed_at: str) -> Path:
+    doc = document()
+    _header(doc, "View", v.qualified_name, source_path, parsed_at)
+
+    vw = table()
+    vw["schema"] = v.schema
+    vw["name"] = v.name
+    if v.columns:
+        cols = aot()
+        for c in v.columns:
+            cols.append(_view_column_table(c))
+        vw["columns"] = cols
+    vw["body"] = string(normalize_whitespace(v.body), multiline=True)
+    doc["view"] = vw
+
+    deps = table()
+    deps["references"] = list(v.dependencies_references)
+    doc["dependencies"] = deps
+
+    return _write(doc, layout.view_path(root, v.schema, v.name))
+
+
+def write_procedure(p: ProcedureDescription, root: Path, source_path: Path, parsed_at: str) -> Path:
+    doc = document()
+    _header(doc, "Pr...
