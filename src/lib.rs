@@ -4,6 +4,7 @@ pub mod db;
 pub mod description;
 pub mod diff;
 pub mod error;
+pub mod restore;
 pub mod sql;
 
 pub use description::*;
