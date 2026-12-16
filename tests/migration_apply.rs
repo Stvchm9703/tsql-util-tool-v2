@@ -1,0 +1,1095 @@
+//! T3-P5A: transactional `apply_up` against a recording, failure-injecting
+//! fake [`DbSession`]. Live paths are opt-in (`--features live-tests` plus
+//! `TSQL_TEST_DATABASE_URL` pointing at a DISPOSABLE SQL Server 2017
+//! database).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures::{Stream, stream};
+use tsql_util_tool_v2::data::manifest::{SnapshotFormat, SnapshotMode};
+use tsql_util_tool_v2::data::plan::{
+    AuditClock, DataPlan, PlannedOp, SnapshotRef, SoftDeletePolicy, Stamp, TablePolicy,
+};
+use tsql_util_tool_v2::data::snapshot::{TypedRow, TypedValue};
+use tsql_util_tool_v2::db::{DbRow, DbSession, DbValue};
+use tsql_util_tool_v2::description::Engine;
+use tsql_util_tool_v2::error::ToolError;
+use tsql_util_tool_v2::migration::{
+    AttemptReport, Counts, MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta,
+    RollbackKind, apply_up, read_migration, write_bundle,
+};
+
+// ---------------------------------------------------------------------------
+// Fake session: models live tables, the tracker/history rows and session
+// temp stage tables, with failure injection at the Nth call.
+// ---------------------------------------------------------------------------
+
+type RowMap = BTreeMap<String, DbValue>;
+
+#[derive(Clone, Debug, PartialEq, Default)]
+struct FakeTable {
+    /// Key columns used to match rows, as configured by the table policy.
+    keys: Vec<String>,
+    /// Identity column names (drives the runner's IDENTITY_INSERT wrap).
+    identity: Vec<String>,
+    /// Live column names (serves the sys.columns metadata query).
+    columns: Vec<String>,
+    rows: Vec<RowMap>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HistoryLite {
+    run_id: String,
+    version: String,
+    direction: String,
+    outcome: String,
+    inserted: i64,
+    updated: i64,
+    soft_deleted: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+struct DbModel {
+    tables: BTreeMap<String, FakeTable>,
+    /// Applied versions recorded in the tracker table.
+    applied: Vec<String>,
+    /// Rows appended to the history table.
+    history: Vec<HistoryLite>,
+    /// Session temp stage tables.
+    stage: BTreeMap<String, Vec<RowMap>>,
+}
+
+struct FakeSession {
+    /// Every attempted call, in order: (sql, bound params).
+    calls: Vec<(String, Vec<DbValue>)>,
+    /// When set, the call with this 0-based index fails.
+    fail_at: Option<usize>,
+    /// Committed state.
+    committed: DbModel,
+    /// Transaction buffer; writes inside the transaction land here.
+    pending: Option<DbModel>,
+    /// Table currently in IDENTITY_INSERT ON state.
+    identity_insert: Option<String>,
+}
+
+impl FakeSession {
+    fn new(model: DbModel) -> Self {
+        Self {
+            calls: Vec::new(),
+            fail_at: None,
+            committed: model,
+            pending: None,
+            identity_insert: None,
+        }
+    }
+
+    fn record(&mut self, sql: &str, params: &[DbValue]) -> Result<(), ToolError> {
+        self.calls.push((sql.to_string(), params.to_vec()));
+        if let Some(n) = self.fail_at
+            && n + 1 == self.calls.len()
+        {
+            return Err(ToolError::Db(format!("injected failure at call {n}")));
+        }
+        Ok(())
+    }
+
+    fn visible_model(&self) -> &DbModel {
+        self.pending.as_ref().unwrap_or(&self.committed)
+    }
+
+    fn active_model(&mut self) -> &mut DbModel {
+        self.pending.as_mut().unwrap_or(&mut self.committed)
+    }
+}
+
+fn text_of(value: &DbValue) -> String {
+    match value {
+        DbValue::Text(s) | DbValue::Decimal(s) | DbValue::DateTime(s) => s.clone(),
+        DbValue::I64(n) => n.to_string(),
+        DbValue::Bool(b) => b.to_string(),
+        DbValue::F64(f) => f.to_string(),
+        DbValue::Null => "null".to_string(),
+        DbValue::Bytes(b) => format!("{:02x?}", b),
+    }
+}
+
+fn int_of(value: &DbValue) -> i64 {
+    match value {
+        DbValue::I64(n) => *n,
+        other => panic!("expected integer, got {other:?}"),
+    }
+}
+
+/// `INSERT INTO <target> (c1, c2) ...` -> (target, [c1, c2]).
+fn parse_insert_target(sql: &str) -> (String, Vec<String>) {
+    let after = &sql["INSERT INTO ".len()..];
+    let (target, rest) = after.split_once(" (").expect("insert column list");
+    let close = rest.find(')').expect("column list close");
+    let columns = rest[..close]
+        .split(", ")
+        .map(|c| c.trim().to_string())
+        .collect();
+    (target.trim().to_string(), columns)
+}
+
+/// `UPDATE t SET ... FROM <table> AS t ...` -> table.
+fn parse_update_table(sql: &str) -> String {
+    let from = sql.find(" FROM ").expect("update has FROM") + " FROM ".len();
+    let rest = &sql[from..];
+    rest.split(" AS t")
+        .next()
+        .unwrap_or(rest)
+        .trim()
+        .to_string()
+}
+
+/// `... SET c = <literal>, ...` pairs of the soft-delete statement.
+fn parse_set_pairs(sql: &str) -> Vec<(String, DbValue)> {
+    let start = sql.find("UPDATE t SET ").map(|i| i + "UPDATE t SET ".len());
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let end = sql[start..]
+        .find(" FROM ")
+        .map(|i| start + i)
+        .unwrap_or(sql.len());
+    sql[start..end]
+        .split(", ")
+        .filter_map(|pair| {
+            let (column, expr) = pair.split_once(" = ")?;
+            Some((column.trim().to_string(), parse_literal(expr.trim())))
+        })
+        .collect()
+}
+
+fn parse_literal(expr: &str) -> DbValue {
+    if expr.starts_with("N'") && expr.ends_with('\'') {
+        DbValue::Text(expr[2..expr.len() - 1].replace("''", "'"))
+    } else if expr == "SYSDATETIME()" || expr == "SYSUTCDATETIME()" {
+        DbValue::Text("<server-time>".to_string())
+    } else if expr == "NULL" {
+        DbValue::Null
+    } else if let Ok(n) = expr.parse::<i64>() {
+        DbValue::I64(n)
+    } else {
+        DbValue::Text(expr.to_string())
+    }
+}
+
+/// `SELECT c1, c2 FROM <table> WHERE k = @P1 AND ...` -> (cols, table, keys).
+fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
+    let after = &sql["SELECT ".len()..];
+    let (cols, rest) = after.split_once(" FROM ").expect("select has FROM");
+    let (table, predicate) = rest.split_once(" WHERE ").expect("select has WHERE");
+    let keys = predicate
+        .split(" AND ")
+        .map(|p| {
+            p.split_once(" = ")
+                .expect("key predicate")
+                .0
+                .trim()
+                .to_string()
+        })
+        .collect();
+    let cols = cols.split(", ").map(|c| c.trim().to_string()).collect();
+    (cols, table.trim().to_string(), keys)
+}
+
+fn live_row_matches(row: &RowMap, keys: &[String], key_values: &[DbValue]) -> bool {
+    keys.iter()
+        .enumerate()
+        .all(|(i, k)| row.get(k).cloned().as_ref() == Some(&key_values[i]))
+}
+
+impl DbSession for FakeSession {
+    async fn begin(&mut self) -> Result<(), ToolError> {
+        self.record("BEGIN TRANSACTION", &[])?;
+        if self.pending.is_some() {
+            return Err(ToolError::Db("transaction already active".into()));
+        }
+        self.pending = Some(self.committed.clone());
+        Ok(())
+    }
+
+    async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, ToolError> {
+        self.record(sql, params)?;
+        let upper = sql.to_ascii_uppercase();
+
+        if upper.starts_with("CREATE TABLE #STAGE_") {
+            let name = sql["CREATE TABLE ".len()..]
+                .split(" (")
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            self.active_model().stage.insert(name, Vec::new());
+            return Ok(0);
+        }
+
+        if upper.starts_with("INSERT INTO #STAGE_") {
+            let (target, columns) = parse_insert_target(sql);
+            let mut staged = Vec::new();
+            for chunk in params.chunks(columns.len().max(1)) {
+                let mut row = RowMap::new();
+                for (column, value) in columns.iter().zip(chunk) {
+                    row.insert(column.clone(), value.clone());
+                }
+                staged.push(row);
+            }
+            let count = staged.len() as u64;
+            self.active_model()
+                .stage
+                .entry(target)
+                .or_default()
+                .extend(staged);
+            return Ok(count);
+        }
+
+        if upper.starts_with("SET IDENTITY_INSERT ") {
+            let rest = &sql["SET IDENTITY_INSERT ".len()..];
+            if let Some(table) = rest.strip_suffix(" ON") {
+                self.identity_insert = Some(table.trim().to_string());
+            } else if let Some(table) = rest.strip_suffix(" OFF") {
+                if self.identity_insert.as_deref() == Some(table.trim()) {
+                    self.identity_insert = None;
+                }
+            }
+            return Ok(0);
+        }
+
+        if sql.starts_with("INSERT INTO dbo.__migrations") {
+            // record_applied: (version, name, applied_at, checksum, checksum_kind).
+            self.active_model().applied.push(text_of(&params[0]));
+            return Ok(1);
+        }
+
+        if sql.starts_with("INSERT INTO dbo.__migration_history") {
+            // append_history: 12 bound parameters, counts last.
+            let model = self.active_model();
+            model.history.push(HistoryLite {
+                run_id: text_of(&params[0]),
+                version: text_of(&params[1]),
+                direction: text_of(&params[2]),
+                outcome: text_of(&params[3]),
+                inserted: int_of(&params[9]),
+                updated: int_of(&params[10]),
+                soft_deleted: int_of(&params[11]),
+            });
+            return Ok(1);
+        }
+
+        if upper.starts_with("INSERT INTO") {
+            // Target INSERT ... SELECT from #stage_upserts WHERE NOT EXISTS.
+            let (table, columns) = parse_insert_target(sql);
+            let model = self.active_model();
+            let staged = model
+                .stage
+                .get("#stage_upserts")
+                .cloned()
+                .unwrap_or_default();
+            let (keys, _) = model
+                .tables
+                .get(&table)
+                .map(|t| (t.keys.clone(), ()))
+                .unwrap_or_default();
+            let mut inserted = 0u64;
+            for staged_row in staged {
+                let key_values: Vec<DbValue> = keys
+                    .iter()
+                    .map(|k| staged_row.get(k).cloned().unwrap_or(DbValue::Null))
+                    .collect();
+                let exists = model
+                    .tables
+                    .get(&table)
+                    .map(|t| {
+                        t.rows
+                            .iter()
+                            .any(|r| live_row_matches(r, &keys, &key_values))
+                    })
+                    .unwrap_or(false);
+                if !exists {
+                    let mut row = RowMap::new();
+                    for column in &columns {
+                        if let Some(value) = staged_row.get(column) {
+                            row.insert(column.clone(), value.clone());
+                        }
+                    }
+                    model
+                        .tables
+                        .entry(table.clone())
+                        .or_default()
+                        .rows
+                        .push(row);
+                    inserted += 1;
+                }
+            }
+            return Ok(inserted);
+        }
+
+        if upper.starts_with("UPDATE") {
+            let table = parse_update_table(sql);
+            if sql.contains("#stage_removed_keys") {
+                // Soft-delete UPDATE limited to the staged removed keys.
+                let sets = parse_set_pairs(sql);
+                let model = self.active_model();
+                let staged = model
+                    .stage
+                    .get("#stage_removed_keys")
+                    .cloned()
+                    .unwrap_or_default();
+                let table_def = model
+                    .tables
+                    .get_mut(&table)
+                    .ok_or_else(|| ToolError::Db(format!("fake: no table {table}")))?;
+                let keys = table_def.keys.clone();
+                let mut affected = 0u64;
+                for staged_row in staged {
+                    let key_values: Vec<DbValue> = keys
+                        .iter()
+                        .map(|k| staged_row.get(k).cloned().unwrap_or(DbValue::Null))
+                        .collect();
+                    for live_row in &mut table_def.rows {
+                        if live_row_matches(live_row, &keys, &key_values) {
+                            for (column, value) in &sets {
+                                live_row.insert(column.clone(), value.clone());
+                            }
+                            affected += 1;
+                        }
+                    }
+                }
+                return Ok(affected);
+            }
+            if sql.contains("#stage_upserts") {
+                // Upsert UPDATE: overlay every staged column on matched rows.
+                let model = self.active_model();
+                let staged = model
+                    .stage
+                    .get("#stage_upserts")
+                    .cloned()
+                    .unwrap_or_default();
+                let table_def = model
+                    .tables
+                    .get_mut(&table)
+                    .ok_or_else(|| ToolError::Db(format!("fake: no table {table}")))?;
+                let keys = table_def.keys.clone();
+                let mut affected = 0u64;
+                for staged_row in staged {
+                    let key_values: Vec<DbValue> = keys
+                        .iter()
+                        .map(|k| staged_row.get(k).cloned().unwrap_or(DbValue::Null))
+                        .collect();
+                    for live_row in &mut table_def.rows {
+                        if live_row_matches(live_row, &keys, &key_values) {
+                            for (column, value) in &staged_row {
+                                live_row.insert(column.clone(), value.clone());
+                            }
+                            affected += 1;
+                        }
+                    }
+                }
+                return Ok(affected);
+            }
+            return Err(ToolError::Db(format!("fake: unhandled update: {sql}")));
+        }
+
+        Err(ToolError::Db(format!("fake: unhandled statement: {sql}")))
+    }
+
+    async fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, ToolError> {
+        self.record(sql, params)?;
+
+        if sql.contains("sp_getapplock") {
+            return Ok(vec![DbRow {
+                columns: vec!["code".to_string()],
+                values: vec![DbValue::I64(0)],
+            }]);
+        }
+
+        if sql.starts_with("SELECT name, is_identity FROM sys.columns") {
+            let table = text_of(&params[0]);
+            let Some(def) = self.visible_model().tables.get(&table) else {
+                return Ok(Vec::new());
+            };
+            let rows = def
+                .columns
+                .iter()
+                .map(|c| DbRow {
+                    columns: vec!["name".to_string(), "is_identity".to_string()],
+                    values: vec![
+                        DbValue::Text(c.clone()),
+                        DbValue::Bool(def.identity.iter().any(|i| i == c)),
+                    ],
+                })
+                .collect();
+            return Ok(rows);
+        }
+
+        if sql.starts_with("SELECT 1 FROM dbo.__migrations") {
+            let version = text_of(&params[0]);
+            if self.visible_model().applied.iter().any(|v| *v == version) {
+                return Ok(vec![DbRow {
+                    columns: vec!["applied".to_string()],
+                    values: vec![DbValue::I64(1)],
+                }]);
+            }
+            return Ok(Vec::new());
+        }
+
+        if sql.starts_with("SELECT ") {
+            // Before-image lookup against a live table.
+            let (columns, table, keys) = parse_select(sql);
+            let model = self.visible_model();
+            let Some(def) = model.tables.get(&table) else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for row in &def.rows {
+                if keys
+                    .iter()
+                    .enumerate()
+                    .all(|(i, k)| row.get(k).cloned().as_ref() == Some(&params[i]))
+                {
+                    out.push(DbRow {
+                        columns: columns.clone(),
+                        values: columns
+                            .iter()
+                            .map(|c| row.get(c).cloned().unwrap_or(DbValue::Null))
+                            .collect(),
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
+        Err(ToolError::Db(format!("fake: unhandled query: {sql}")))
+    }
+
+    async fn commit(&mut self) -> Result<(), ToolError> {
+        self.record("COMMIT TRANSACTION", &[])?;
+        match self.pending.take() {
+            Some(model) => self.committed = model,
+            None => return Err(ToolError::Db("no active transaction".into())),
+        }
+        Ok(())
+    }
+
+    async fn rollback(&mut self) -> Result<(), ToolError> {
+        self.record("ROLLBACK TRANSACTION", &[])?;
+        if self.pending.take().is_none() {
+            return Err(ToolError::Db("no active transaction".into()));
+        }
+        Ok(())
+    }
+
+    fn stream_rows<'a>(
+        &'a mut self,
+        sql: &'a str,
+    ) -> Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>> {
+        // The apply runner never streams; keep the fake minimal.
+        let _ = sql;
+        let items: Vec<Result<DbRow, ToolError>> = Vec::new();
+        Box::pin(stream::iter(items))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: a genuine three-op bundle (insert, update, soft-delete) written
+// by the real bundle writer, and a matching project config.
+// ---------------------------------------------------------------------------
+
+fn typed_row(pairs: &[(&str, TypedValue)]) -> TypedRow {
+    TypedRow {
+        values: pairs
+            .iter()
+            .map(|(c, v)| (c.to_string(), v.clone()))
+            .collect(),
+    }
+}
+
+fn snapshot_ref(sha: &str, rows: u64) -> SnapshotRef {
+    SnapshotRef {
+        root: PathBuf::from("synthetic"),
+        path: "dbo.Gizmo.parquet".to_string(),
+        mode: SnapshotMode::Complete,
+        format: SnapshotFormat::Parquet,
+        row_count: rows,
+        sha256: sha.to_string(),
+    }
+}
+
+fn test_plan() -> DataPlan {
+    DataPlan {
+        table: "dbo.Gizmo".to_string(),
+        before: Some(snapshot_ref(&"b".repeat(64), 3)),
+        after: snapshot_ref(&"a".repeat(64), 3),
+        ops: vec![
+            // New key: inserted.
+            PlannedOp::Insert {
+                key: vec![TypedValue::Int(30)],
+                row: typed_row(&[
+                    ("Id", TypedValue::Int(30)),
+                    ("Name", TypedValue::Text("gamma".to_string())),
+                    ("RecordStatus", TypedValue::Text("A".to_string())),
+                ]),
+            },
+            // Existing key: Name updated from the before image.
+            PlannedOp::Update {
+                key: vec![TypedValue::Int(10)],
+                before_image: typed_row(&[
+                    ("Id", TypedValue::Int(10)),
+                    ("Name", TypedValue::Text("old-alpha".to_string())),
+                    ("RecordStatus", TypedValue::Text("A".to_string())),
+                ]),
+                changes: vec![("Name".to_string(), TypedValue::Text("alpha".to_string()))],
+            },
+            // Removed key: soft-deleted via the audit stamps.
+            PlannedOp::SoftDelete {
+                key: vec![TypedValue::Int(20)],
+                before_image: typed_row(&[
+                    ("Id", TypedValue::Int(20)),
+                    ("Name", TypedValue::Text("beta".to_string())),
+                    ("RecordStatus", TypedValue::Text("A".to_string())),
+                ]),
+                stamps: vec![
+                    (
+                        "RecordStatus".to_string(),
+                        Stamp::Literal(TypedValue::Text("D".to_string())),
+                    ),
+                    (
+                        "ModifiedBy".to_string(),
+                        Stamp::Literal(TypedValue::Text("migrator".to_string())),
+                    ),
+                    (
+                        "ModifiedOn".to_string(),
+                        Stamp::ServerClock(AuditClock::ServerUtc),
+                    ),
+                ],
+            },
+        ],
+    }
+}
+
+fn test_config() -> MigrationConfig {
+    MigrationConfig {
+        engine: Engine::SqlServer {
+            compatibility_level: 140,
+        },
+        tracking_schema: "dbo".to_string(),
+        tracking_table: "__migrations".to_string(),
+        history_table: "__migration_history".to_string(),
+        migrations_dir: PathBuf::from("migrations"),
+        data_tables: vec![TablePolicy {
+            table: "dbo.Gizmo".to_string(),
+            key_columns: vec!["Id".to_string()],
+            collation: "SQL_Latin1_General_CP1_CI_AS".to_string(),
+            soft_delete: Some(SoftDeletePolicy {
+                status_column: "RecordStatus".to_string(),
+                deleted_value: "D".to_string(),
+                created_by: "CreatedBy".to_string(),
+                created_on: "CreatedOn".to_string(),
+                modified_by: "ModifiedBy".to_string(),
+                modified_on: "ModifiedOn".to_string(),
+                actor: "migrator".to_string(),
+                audit_clock: AuditClock::ServerUtc,
+            }),
+        }],
+        soft_delete_defaults: None,
+        default_author: "migrator".to_string(),
+    }
+}
+
+fn bundle_and_config() -> (MigrationBundle, MigrationConfig) {
+    // Unique per call: tests run in parallel and each builds its own bundle.
+    static BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("t3p5a-bundle-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let meta = MigrationMeta {
+        version: "20261216_120000".to_string(),
+        author: "migrator".to_string(),
+        engine: Engine::SqlServer {
+            compatibility_level: 140,
+        },
+        kind: MigrationKind::Data,
+        rollback: RollbackKind::Logical,
+    };
+    let written = write_bundle(&test_plan(), &root, &meta).expect("write_bundle");
+    let bundle = read_migration(&written.sql_path).expect("read_migration");
+    (bundle, test_config())
+}
+
+fn gizmo_row(id: i64, name: &str, status: &str) -> RowMap {
+    [
+        ("Id", DbValue::I64(id)),
+        ("Name", DbValue::Text(name.to_string())),
+        ("RecordStatus", DbValue::Text(status.to_string())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+/// Live table matching the bundle's before images, plus an unrelated row
+/// (Id 99) that must never be touched.
+fn base_model() -> DbModel {
+    DbModel {
+        tables: BTreeMap::from([(
+            "dbo.Gizmo".to_string(),
+            FakeTable {
+                keys: vec!["Id".to_string()],
+                identity: vec!["Id".to_string()],
+                columns: vec![
+                    "Id".to_string(),
+                    "Name".to_string(),
+                    "RecordStatus".to_string(),
+                    "ModifiedBy".to_string(),
+                    "ModifiedOn".to_string(),
+                ],
+                rows: vec![
+                    gizmo_row(10, "old-alpha", "A"),
+                    gizmo_row(20, "beta", "A"),
+                    gizmo_row(99, "unrelated", "A"),
+                ],
+            },
+        )]),
+        applied: Vec::new(),
+        history: Vec::new(),
+        stage: BTreeMap::new(),
+    }
+}
+
+/// First call index matching the predicate, learned from a successful run.
+fn index_of(session: &FakeSession, predicate: fn(&str) -> bool) -> usize {
+    session
+        .calls
+        .iter()
+        .position(|(sql, _)| predicate(sql))
+        .expect("call exists in a successful run")
+}
+
+fn phase_markers() -> Vec<(&'static str, fn(&str) -> bool)> {
+    vec![
+        ("preflight", |sql| {
+            sql.starts_with("SELECT 1 FROM dbo.__migrations")
+        }),
+        ("lock", |sql| sql.contains("sp_getapplock")),
+        ("stage", |sql| sql.starts_with("INSERT INTO #stage_upserts")),
+        ("update", |sql| {
+            sql.starts_with("UPDATE") && sql.contains("#stage_upserts")
+        }),
+        ("insert", |sql| sql.starts_with("INSERT INTO dbo.Gizmo")),
+        ("soft_delete", |sql| {
+            sql.starts_with("UPDATE") && sql.contains("#stage_removed_keys")
+        }),
+        ("tracker", |sql| {
+            sql.starts_with("INSERT INTO dbo.__migrations")
+        }),
+        ("history", |sql| {
+            sql.starts_with("INSERT INTO dbo.__migration_history")
+        }),
+        ("commit", |sql| sql == "COMMIT TRANSACTION"),
+    ]
+}
+
+fn insert_call_index(probe: &FakeSession) -> usize {
+    index_of(probe, |sql| sql.starts_with("INSERT INTO dbo.Gizmo"))
+}
+
+// ---------------------------------------------------------------------------
+// Expected tests
+// ---------------------------------------------------------------------------
+
+/// A driver failure at any phase rolls everything back: no tracker row, no
+/// history row, no data change; the failing phase is reported.
+#[tokio::test]
+async fn phase_failure_rolls_back() {
+    let (bundle, cfg) = bundle_and_config();
+    let mut probe = FakeSession::new(base_model());
+    apply_up(&mut probe, &bundle, &cfg)
+        .await
+        .expect("baseline apply succeeds");
+
+    for (phase, predicate) in phase_markers() {
+        let index = probe
+            .calls
+            .iter()
+            .position(|(sql, _)| predicate(sql))
+            .unwrap_or_else(|| panic!("call for phase {phase} missing"));
+        let mut session = FakeSession::new(base_model());
+        session.fail_at = Some(index);
+        let failure = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+        assert_eq!(
+            failure.report.phase, phase,
+            "failure injected at call {index}"
+        );
+        assert_eq!(failure.report.error_category, Some("db".to_string()));
+        assert!(
+            !failure.report.run_id.is_empty() && !failure.report.version.is_empty(),
+            "failure keeps the run id and version"
+        );
+        assert_eq!(
+            session.committed,
+            base_model(),
+            "nothing committed after {phase} failure"
+        );
+        assert!(
+            session.committed.applied.is_empty(),
+            "no tracker row after {phase} failure"
+        );
+        assert!(
+            session.committed.history.is_empty(),
+            "no history row after {phase} failure"
+        );
+        if phase == "preflight" {
+            assert!(
+                session
+                    .calls
+                    .iter()
+                    .all(|(sql, _)| !sql.contains("BEGIN TRANSACTION")),
+                "preflight failure never opens a transaction"
+            );
+        } else {
+            assert_eq!(
+                session.calls.last().expect("calls").0,
+                "ROLLBACK TRANSACTION",
+                "rolled back after {phase} failure"
+            );
+        }
+    }
+}
+
+/// The soft-delete UPDATE only touches removed keys; a live row added after
+/// the snapshot is never deleted or deactivated, and no hard DELETE runs.
+#[tokio::test]
+async fn unrelated_live_row_not_deleted() {
+    let (bundle, cfg) = bundle_and_config();
+    let mut session = FakeSession::new(base_model());
+    let report: AttemptReport = apply_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("apply succeeds");
+
+    assert_eq!(report.phase, "commit");
+    assert_eq!(report.version, "20261216_120000");
+    assert_eq!(report.direction, "up");
+    assert_eq!(
+        report.counts,
+        Counts {
+            inserted: 1,
+            updated: 1,
+            soft_deleted: 1
+        }
+    );
+    assert_eq!(report.error_category, None);
+
+    let gizmo = &session.committed.tables["dbo.Gizmo"];
+    // Updated row took the after image.
+    assert_eq!(
+        gizmo.rows[0].get("Name"),
+        Some(&DbValue::Text("alpha".to_string()))
+    );
+    // Removed key soft-deleted with the configured stamps.
+    assert_eq!(
+        gizmo.rows[1].get("RecordStatus"),
+        Some(&DbValue::Text("D".to_string()))
+    );
+    assert_eq!(
+        gizmo.rows[1].get("ModifiedBy"),
+        Some(&DbValue::Text("migrator".to_string()))
+    );
+    // Unrelated live row: untouched, still active.
+    assert_eq!(
+        gizmo.rows[2].get("Name"),
+        Some(&DbValue::Text("unrelated".to_string()))
+    );
+    assert_eq!(
+        gizmo.rows[2].get("RecordStatus"),
+        Some(&DbValue::Text("A".to_string()))
+    );
+    assert_eq!(gizmo.rows[2].get("ModifiedBy"), None);
+    // New key inserted.
+    assert!(
+        gizmo
+            .rows
+            .iter()
+            .any(|r| r.get("Id") == Some(&DbValue::I64(30)))
+    );
+
+    // Never a hard DELETE.
+    assert!(
+        session
+            .calls
+            .iter()
+            .all(|(sql, _)| !sql.to_ascii_uppercase().starts_with("DELETE"))
+    );
+
+    // Tracker and success-history rows were written.
+    assert_eq!(
+        session.committed.applied,
+        vec!["20261216_120000".to_string()]
+    );
+    assert_eq!(session.committed.history.len(), 1);
+    let history = &session.committed.history[0];
+    assert_eq!(history.direction, "up");
+    assert_eq!(history.outcome, "succeeded");
+    assert_eq!(history.version, "20261216_120000");
+    assert_eq!(
+        (history.inserted, history.updated, history.soft_deleted),
+        (1, 1, 1)
+    );
+}
+
+/// A live row that drifted from the bundle's before image fails preflight
+/// before any write: no transaction, no DML, no tracker/history row.
+#[tokio::test]
+async fn stale_before_snapshot_fails_without_writes() {
+    let (bundle, cfg) = bundle_and_config();
+    let mut model = base_model();
+    model
+        .tables
+        .get_mut("dbo.Gizmo")
+        .expect("fixture table")
+        .rows[0]
+        .insert("Name".to_string(), DbValue::Text("tampered".to_string()));
+    let expected = model.clone();
+
+    let mut session = FakeSession::new(model);
+    let failure = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "preflight");
+    assert_eq!(
+        failure.report.error_category,
+        Some("validation".to_string())
+    );
+
+    for (sql, _) in &session.calls {
+        let upper = sql.to_ascii_uppercase();
+        assert!(
+            !upper.contains("BEGIN")
+                && !upper.contains("INSERT")
+                && !upper.contains("UPDATE")
+                && !upper.contains("CREATE")
+                && !upper.contains("EXEC"),
+            "preflight must not write, saw: {sql}"
+        );
+    }
+    assert_eq!(session.committed, expected, "live data unchanged");
+    assert!(session.committed.applied.is_empty());
+    assert!(session.committed.history.is_empty());
+}
+
+/// IDENTITY_INSERT is turned OFF after a failed insert and rollback, so the
+/// session stays usable.
+#[tokio::test]
+async fn identity_insert_cleanup_after_rollback() {
+    let (bundle, cfg) = bundle_and_config();
+    let mut probe = FakeSession::new(base_model());
+    apply_up(&mut probe, &bundle, &cfg)
+        .await
+        .expect("probe run");
+    let insert_index = insert_call_index(&probe);
+
+    let mut session = FakeSession::new(base_model());
+    session.fail_at = Some(insert_index);
+    let failure = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "insert");
+    assert_eq!(
+        session.identity_insert, None,
+        "IDENTITY_INSERT reset after rollback"
+    );
+
+    let on = index_of(&session, |sql| {
+        sql.contains("IDENTITY_INSERT") && sql.ends_with("ON")
+    });
+    let off = index_of(&session, |sql| {
+        sql.contains("IDENTITY_INSERT") && sql.ends_with("OFF")
+    });
+    assert!(on < insert_index, "IDENTITY_INSERT ON wraps the insert");
+    assert!(
+        off > insert_index,
+        "IDENTITY_INSERT OFF after the failed insert"
+    );
+    assert_eq!(
+        session.calls.last().expect("calls").0,
+        "ROLLBACK TRANSACTION"
+    );
+    assert_eq!(session.committed, base_model());
+}
+
+/// An injected insert failure reports phase "insert" and applies nothing, a
+/// retry on a fresh session succeeds, and rerunning the applied version is
+/// refused before any DML.
+#[tokio::test]
+async fn rerun_is_idempotent() {
+    let (bundle, cfg) = bundle_and_config();
+
+    // (Per spec) injected insert failure -> phase "insert".
+    let mut probe = FakeSession::new(base_model());
+    apply_up(&mut probe, &bundle, &cfg)
+        .await
+        .expect("probe run");
+    let insert_index = insert_call_index(&probe);
+    let mut failed = FakeSession::new(base_model());
+    failed.fail_at = Some(insert_index);
+    let failure = apply_up(&mut failed, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "insert");
+    assert_eq!(
+        failed.committed,
+        base_model(),
+        "failed attempt applied nothing"
+    );
+
+    // Retry on a fresh session succeeds.
+    let mut session = FakeSession::new(base_model());
+    let report = apply_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("retry applies");
+    assert_eq!(report.phase, "commit");
+    assert_eq!(session.committed.applied.len(), 1);
+
+    // Rerunning the applied version is refused before any DML.
+    let calls_before = session.calls.len();
+    let refusal = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(refusal.report.phase, "preflight");
+    assert_eq!(
+        refusal.report.error_category,
+        Some("validation".to_string())
+    );
+    assert_eq!(
+        session.calls.len(),
+        calls_before + 1,
+        "refused rerun performs only the preflight applied-check"
+    );
+    assert!(
+        session
+            .calls
+            .last()
+            .expect("calls")
+            .0
+            .starts_with("SELECT 1 FROM dbo.__migrations")
+    );
+    assert_eq!(session.committed.applied.len(), 1, "no second tracker row");
+    assert_eq!(session.committed.history.len(), 1, "no second history row");
+}
+
+// ---------------------------------------------------------------------------
+// Live (opt-in) tests
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "live-tests")]
+mod live {
+    use super::*;
+    use tsql_util_tool_v2::db::{SqlServerConfig, connect_sqlserver};
+    use tsql_util_tool_v2::migration::ensure_tracking_schema;
+
+    fn live_config() -> Result<SqlServerConfig, String> {
+        let url = std::env::var("TSQL_TEST_DATABASE_URL")
+            .map_err(|_| "TSQL_TEST_DATABASE_URL not set".to_string())?;
+        SqlServerConfig::from_connection_string(&url)
+            .map_err(|e| format!("invalid TSQL_TEST_DATABASE_URL: {e}"))
+    }
+
+    /// Two sessions apply the same bundle concurrently; the exclusive
+    /// application lock lets exactly one win, the loser rolls back without
+    /// writing anything.
+    #[tokio::test]
+    async fn concurrent_apply_only_one_wins() {
+        let Ok(scfg) = live_config() else {
+            eprintln!("TSQL_TEST_DATABASE_URL not set; skipping live test");
+            return;
+        };
+        let (bundle, cfg) = bundle_and_config();
+
+        let mut a = connect_sqlserver(&scfg).await.expect("connect a");
+        for sql in [
+            "IF OBJECT_ID('dbo.Gizmo') IS NOT NULL DROP TABLE dbo.Gizmo",
+            "IF OBJECT_ID('dbo.__migrations') IS NOT NULL DROP TABLE dbo.__migrations",
+            "IF OBJECT_ID('dbo.__migration_history') IS NOT NULL DROP TABLE dbo.__migration_history",
+        ] {
+            a.execute(sql, &[]).await.expect("cleanup");
+        }
+        a.execute(
+            "CREATE TABLE dbo.Gizmo (Id BIGINT NOT NULL, Name NVARCHAR(200) NULL, \
+             RecordStatus NVARCHAR(10) NULL, ModifiedBy NVARCHAR(128) NULL, ModifiedOn DATETIME2 NULL)",
+            &[],
+        )
+        .await
+        .expect("create table");
+        for (id, name) in [(10i64, "old-alpha"), (20, "beta"), (99, "unrelated")] {
+            a.execute(
+                "INSERT INTO dbo.Gizmo (Id, Name, RecordStatus) VALUES (@P1, @P2, @P3)",
+                &[
+                    DbValue::I64(id),
+                    DbValue::Text(name.to_string()),
+                    DbValue::Text("A".to_string()),
+                ],
+            )
+            .await
+            .expect("seed");
+        }
+        ensure_tracking_schema(&mut a, &cfg)
+            .await
+            .expect("tracking schema");
+
+        let mut b = connect_sqlserver(&scfg).await.expect("connect b");
+        let attempt_a = apply_up(&mut a, &bundle, &cfg);
+        let attempt_b = apply_up(&mut b, &bundle, &cfg);
+        let (attempt_a, attempt_b) = tokio::join!(attempt_a, attempt_b);
+
+        let winners = usize::from(attempt_a.is_ok()) + usize::from(attempt_b.is_ok());
+        assert_eq!(winners, 1, "exactly one concurrent apply wins");
+
+        let loser = match (attempt_a, attempt_b) {
+            (Ok(_), Err(failure)) | (Err(failure), Ok(_)) => failure,
+            _ => panic!("expected exactly one winner"),
+        };
+        assert!(
+            loser.report.phase == "lock" || loser.report.phase == "preflight",
+            "loser failed before any DML, phase was {}",
+            loser.report.phase
+        );
+
+        // The winner's changes are committed, the unrelated row untouched.
+        let rows = a
+            .query(
+                "SELECT Id, Name, RecordStatus FROM dbo.Gizmo ORDER BY Id",
+                &[],
+            )
+            .await
+            .expect("read back");
+        let row_text = |id: i64| {
+            rows.iter()
+                .find(|r| matches!(r.get("Id"), Some(DbValue::I64(n)) if *n == id))
+                .and_then(|r| match r.get("RecordStatus") {
+                    Some(DbValue::Text(s)) => Some(s.clone()),
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            row_text(20).as_deref(),
+            Some("D"),
+            "removed key soft-deleted"
+        );
+        assert_eq!(
+            row_text(99).as_deref(),
+            Some("A"),
+            "unrelated live row untouched"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r.get("Id"), Some(DbValue::I64(30))))
+        );
+
+        let applied = a
+            .query(
+                "SELECT version FROM dbo.__migrations WHERE version = @P1",
+                &[DbValue::Text("20261216_120000".to_string())],
+            )
+            .await
+            .expect("tracker read");
+        assert_eq!(applied.len(), 1, "exactly one applied row");
+    }
+}
