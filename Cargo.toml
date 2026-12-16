@@ -14,6 +14,8 @@ tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "ne
 tokio-util = { version = "0.7.20", features = ["compat"] }
 futures = "0.3.34"
 tiberius = { version = "0.13", default-features = false, features = ["tds73"] }
+minijinja = { version = "3.1.0", features = ["serde"] }
+regex = "1.13.2"
 
 [features]
 live-tests = []
