@@ -8,9 +8,22 @@
 //! staged by the runner with bound parameters. A `.sql` file alone is NOT
 //! runnable in SSMS.
 
+pub mod config;
 pub mod file;
+pub mod history;
+pub mod repository;
+pub mod tracker;
 
+pub use config::{
+    MigrationConfig, SoftDeletePolicyDefaults, read_migration_config,
+    validate_config_against_description,
+};
 pub use file::read_migration;
+pub use history::{HistoryEvent, append_history};
+pub use repository::{
+    AppliedMigration, MigrationState, MigrationStatus, compute_status, discover_migrations,
+};
+pub use tracker::{ensure_tracking_schema, record_applied};
 
 // `write_bundle` lives with the data-sidecar writer in `crate::data::bundle`
 // (it consumes a `DataPlan`); re-exported here so this module exposes the
