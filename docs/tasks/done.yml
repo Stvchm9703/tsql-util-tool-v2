@@ -47,4 +47,12 @@ tasks:
     title: "Validated complete and partial data snapshots with legacy conversion"
     file: docs/tasks/T3/P1-A_validated_complete_and_partial_data_snapshots_with_legacy_conversion.mdx
     completed: 2026-12-16
+  - id: T3-P2A
+    title: "Deterministic keyed data plan with soft-delete policy"
+    file: docs/tasks/T3/P2-A_deterministic_keyed_data_plan_with_soft_delete_policy.mdx
+    completed: 2026-12-16
+  - id: T4-P1A
+    title: "JSON/YAML description and Excel/JSON data adapters"
+    file: docs/tasks/T4/P1-A_json_yaml_description_and_excel_json_data_adapters.mdx
+    completed: 2026-12-16
 

@@ -7,10 +7,6 @@ tasks:
     title: "Live CLI use cases: backup and restore"
     file: docs/tasks/T2/P5-A_live_cli_use_cases_backup_and_restore.mdx
     depends_on: [T2-P3A, T2-P4A, T1-P8A]
-  - id: T3-P2A
-    title: "Deterministic keyed data plan with soft-delete policy"
-    file: docs/tasks/T3/P2-A_deterministic_keyed_data_plan_with_soft_delete_policy.mdx
-    depends_on: [T3-P1A]
   - id: T3-P3A
     title: "Immutable SQL and data-sidecar migration bundle"
     file: docs/tasks/T3/P3-A_immutable_sql_and_data_sidecar_migration_bundle.mdx
@@ -35,10 +31,6 @@ tasks:
     title: "Migration authoring, datasync and migrate CLI"
     file: docs/tasks/T3/P8-A_migration_authoring_datasync_and_migrate_cli.mdx
     depends_on: [T3-P7A, T1-P8A, T2-P5A]
-  - id: T4-P1A
-    title: "JSON/YAML description and Excel/JSON data adapters"
-    file: docs/tasks/T4/P1-A_json_yaml_description_and_excel_json_data_adapters.mdx
-    depends_on: [T3-P1A, T1-P1A]
   - id: T4-P2A
     title: "TUI shell and offline operations"
     file: docs/tasks/T4/P2-A_tui_shell_and_offline_operations.mdx
