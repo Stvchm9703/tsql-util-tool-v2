@@ -12,9 +12,11 @@ use ratatui::{
 };
 
 use super::state::{
-    BackupOutcome, ConnectionSummary, FieldValue, FormKind, MENU_ITEMS, RestoreArgs,
-    RestoreOutcome, Screen, UiState,
+    BackupOutcome, ConnectionSummary, FieldValue, FormKind, HistoryView, MENU_ITEMS,
+    MIGRATION_ACTIONS, MigrateArgs, MigrateOutcome, MigrationPreview, RestoreArgs, RestoreOutcome,
+    Screen, StatusView, UiState,
 };
+use crate::migration::MigrationState;
 
 /// Render the current screen: the main content plus a one-line key hint.
 pub fn draw(frame: &mut Frame, state: &UiState) {
@@ -66,6 +68,17 @@ pub fn draw(frame: &mut Frame, state: &UiState) {
             summary.as_ref(),
         ),
         Screen::RestoreResult { outcome } => draw_restore_result(frame, rows[0], outcome),
+        Screen::MigrationMenu { selected } => draw_migration_menu(frame, rows[0], *selected),
+        Screen::MigrateResolving { args } => draw_migrate_resolving(frame, rows[0], args),
+        Screen::MigrateConfirm {
+            preview,
+            typed,
+            error,
+        } => draw_migrate_confirm(frame, rows[0], preview, typed, error.as_deref()),
+        Screen::MigrateProgress => draw_migrate_progress(frame, rows[0]),
+        Screen::MigrateResult { outcome } => draw_migrate_result(frame, rows[0], outcome),
+        Screen::MigrateStatus { view } => draw_migrate_status(frame, rows[0], view),
+        Screen::MigrateHistory { view } => draw_migrate_history(frame, rows[0], view),
     }
     frame.render_widget(
         Paragraph::new(footer_hint(state.screen())).style(Style::new().add_modifier(Modifier::DIM)),
@@ -425,6 +438,243 @@ fn draw_restore_result(frame: &mut Frame, area: Rect, outcome: &RestoreOutcome) 
     );
 }
 
+fn draw_migration_menu(frame: &mut Frame, area: Rect, selected: usize) {
+    let items: Vec<ListItem<'_>> = MIGRATION_ACTIONS
+        .iter()
+        .map(|(_, label)| ListItem::new(*label))
+        .collect();
+    let list = List::new(items)
+        .block(Block::bordered().title(" Migrations "))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol(">> ");
+    let mut selection = ListState::default();
+    selection.select(Some(selected));
+    frame.render_stateful_widget(list, area, &mut selection);
+}
+
+fn draw_migrate_resolving(frame: &mut Frame, area: Rect, args: &MigrateArgs) {
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("Resolving the {} preview...", args.title())),
+            Line::from(
+                "reading the project config, migration files and the live tracker; \
+                 no database writes happen before the confirmation",
+            ),
+            Line::from(""),
+        ])
+        .block(Block::bordered().title(" Migrations - resolving "))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_migrate_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    preview: &MigrationPreview,
+    typed: &str,
+    error: Option<&str>,
+) {
+    let mut lines = vec![
+        Line::from(format!("Action: {}", preview.args.title())),
+        Line::from(""),
+    ];
+    if let Some(project) = preview.args.project() {
+        lines.push(Line::from(format!("Project: {}", project.display())));
+    }
+    lines.push(Line::from(""));
+    if preview.entries.is_empty() {
+        lines.push(Line::from(
+            "(no affected migrations; the confirmed run reports \"nothing to apply\")",
+        ));
+    }
+    for entry in &preview.entries {
+        lines.push(Line::from(format!(
+            "{} {}  author {}  kind {}  rollback {}",
+            entry.version,
+            entry.name.as_deref().unwrap_or("-"),
+            entry.author,
+            entry.kind.as_str(),
+            entry.rollback.as_str()
+        )));
+        lines.push(Line::from(format!(
+            "  inserts {}, updates {}, soft-deletes {}",
+            entry.inserts, entry.updates, entry.soft_deletes
+        )));
+    }
+    if !preview.warnings.is_empty() {
+        lines.push(Line::from(""));
+        for warning in &preview.warnings {
+            lines.push(Line::from(Span::styled(
+                format!("warning: {warning}"),
+                Style::new().fg(Color::Yellow),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    match preview.required_word() {
+        None => {
+            lines.push(Line::from(Span::styled(
+                "unavailable: this migration has no automatic down (irreversible)",
+                Style::new().fg(Color::Red),
+            )));
+        }
+        Some(word @ "logical") => {
+            lines.push(Line::from(Span::styled(
+                "logical rollback: new rows will be marked deleted, not removed",
+                Style::new().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(format!(
+                "type `{word}` and press Enter to acknowledge  (typed: {typed}_)"
+            )));
+        }
+        Some(word) => {
+            lines.push(Line::from(format!(
+                "type `{word}` and press Enter to confirm  (typed: {typed}_)"
+            )));
+        }
+    }
+    if let Some(error) = error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::new().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Esc: cancel - ZERO database writes",
+        Style::new().fg(Color::Red),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Migrations - confirm "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_migrate_progress(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from("Running the migration command against the live database..."),
+            Line::from(""),
+            Line::from(Span::styled("Esc: cancel", Style::new().fg(Color::Red))),
+        ])
+        .block(Block::bordered().title(" Migrations - running "))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_migrate_result(frame: &mut Frame, area: Rect, outcome: &MigrateOutcome) {
+    let mut lines = Vec::new();
+    match outcome {
+        MigrateOutcome::Cancelled => {
+            lines.push(Line::from(Span::styled(
+                "migration action cancelled",
+                Style::new().fg(Color::Yellow),
+            )));
+        }
+        MigrateOutcome::Done(message) => {
+            lines.push(Line::from(Span::styled(
+                format!("done: {message}"),
+                Style::new().fg(Color::Green),
+            )));
+        }
+        MigrateOutcome::Failed(message) => {
+            lines.push(Line::from(Span::styled(
+                format!("migration command failed: {message}"),
+                Style::new().fg(Color::Red),
+            )));
+            lines.push(Line::from(
+                "detailed failure traces live in the local _diagnostics file named by \
+                 the run id, when the failing run wrote one",
+            ));
+        }
+        MigrateOutcome::Status(_) | MigrateOutcome::History(_) => {
+            unreachable!("status and history render on their own screens")
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("press any key to return to the menu"));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Migrations - result "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_migrate_status(frame: &mut Frame, area: Rect, view: &StatusView) {
+    let mut lines = Vec::new();
+    for row in &view.rows {
+        let label = match row.state {
+            MigrationState::Applied => "applied",
+            MigrationState::Pending => "pending",
+            MigrationState::Drifted => "drifted",
+            MigrationState::Missing => "missing",
+        };
+        lines.push(Line::from(format!(
+            "{:<17} {:<32} {}",
+            row.version,
+            row.name.as_deref().unwrap_or("-"),
+            label
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(
+        "{} applied, {} pending, {} drifted, {} missing",
+        view.applied, view.pending, view.drifted, view.missing
+    )));
+    if let Some(note) = &view.note {
+        lines.push(Line::from(Span::styled(
+            format!("warning: {note}"),
+            Style::new().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("press any key to return to the menu"));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Migrations - status "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_migrate_history(frame: &mut Frame, area: Rect, view: &HistoryView) {
+    let mut lines = Vec::new();
+    if view.rows.is_empty() && view.local_only.is_empty() {
+        lines.push(Line::from("no migration history"));
+    }
+    for row in &view.rows {
+        lines.push(Line::from(format!(
+            "{} {} {} {} by {}",
+            row.run_id, row.version, row.direction, row.outcome, row.author
+        )));
+        lines.push(Line::from(format!(
+            "  finished {}  inserted {}, updated {}, soft-deleted {}",
+            row.finished_at, row.inserted, row.updated, row.soft_deleted
+        )));
+        if let Some(diagnostic) = &row.diagnostic {
+            lines.push(Line::from(format!("  diagnostic: {diagnostic}")));
+        }
+    }
+    for text in &view.local_only {
+        lines.push(Line::from(Span::styled(
+            text.clone(),
+            Style::new().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("press any key to return to the menu"));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Migrations - history "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn footer_hint(screen: &Screen) -> &'static str {
     match screen {
         Screen::Menu { .. } => "Up/Down: move  Enter: select  q/Esc: quit",
@@ -442,5 +692,14 @@ fn footer_hint(screen: &Screen) -> &'static str {
         }
         Screen::Result { .. } => "press any key to return to the menu",
         Screen::Placeholder { .. } => "press any key to return to the menu",
+        Screen::MigrationMenu { .. } => "Up/Down: move  Enter: select  Esc: back",
+        Screen::MigrateResolving { .. } => "resolving the migration preview...",
+        Screen::MigrateConfirm { .. } => {
+            "type the required word + Enter: confirm  Esc: cancel (zero database writes)"
+        }
+        Screen::MigrateProgress => "Esc: cancel",
+        Screen::MigrateResult { .. }
+        | Screen::MigrateStatus { .. }
+        | Screen::MigrateHistory { .. } => "press any key to return to the menu",
     }
 }

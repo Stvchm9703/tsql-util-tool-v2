@@ -22,17 +22,30 @@ use crossterm::terminal::{self as term, EnterAlternateScreen, LeaveAlternateScre
 use crossterm::{cursor, execute};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
+use crate::data::bundle::BundleManifest;
 use crate::data::{SnapshotManifest, SnapshotMode};
 use crate::db::SqlServerConfig;
 use crate::description::{DESCRIPTION_SCHEMA_VERSION, read_description};
 use crate::error::ToolError;
+use crate::migration::diagnostics::DIAGNOSTICS_DIR;
+use crate::migration::file::parse_migration_filename;
+use crate::migration::repository::{AppliedMigration, read_applied, read_history};
+use crate::migration::{
+    MigrationBundle, MigrationConfig, MigrationKind, MigrationState, RollbackKind, compute_status,
+    discover_migrations, ensure_tracking_schema, read_migration_config,
+};
 use crate::restore::RestoreReport;
 use crate::sql::format::format_sql_or_original;
-use crate::usecases::live::{self, BackupArgs};
+use crate::usecases::live::{self, BackupArgs, connection_configured, session_from_env};
+use crate::usecases::migrate::{
+    ConvertCsvArgs, DatasyncArgs, DownArgs, InitArgs, LoadArgs, NewArgs, UpArgs, run_convert_csv,
+    run_datasync, run_down, run_init, run_load, run_new, run_up,
+};
 use crate::usecases::offline;
 use state::{
-    BackupOutcome, BackupSuccess, ConnectionSummary, OfflineCommand, RestoreArgs, RestoreOutcome,
-    UiAction, UiEvent, UiState,
+    BackupOutcome, BackupSuccess, ConnectionSummary, HistoryRowView, HistoryView, MigrateArgs,
+    MigrateOutcome, MigrationPreview, MigrationPreviewEntry, OfflineCommand, RestoreArgs,
+    RestoreOutcome, StatusRow, StatusView, UiAction, UiEvent, UiState,
 };
 use tokio::task::JoinHandle;
 
@@ -60,7 +73,7 @@ pub async fn run_tui(project: &Path) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Other(format!("cannot open the terminal: {e}")))?;
 
     let mut ui = UiState::new(project);
-    let result = event_loop(&mut terminal, &mut ui);
+    let result = event_loop(&mut terminal, &mut ui).await;
 
     // Drop order matters: the backend must release stdout before the
     // guard leaves the alternate screen and raw mode.
@@ -69,9 +82,9 @@ pub async fn run_tui(project: &Path) -> Result<(), ToolError> {
     result
 }
 
-/// The main loop: draw, answer version-probe and connection-summary
-/// requests, poll the live task, then wait for keys.
-fn event_loop(
+/// The main loop: draw, answer version-probe, migration-preview and
+/// connection-summary requests, poll the live task, then wait for keys.
+async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     ui: &mut UiState,
 ) -> Result<(), ToolError> {
@@ -86,6 +99,17 @@ fn event_loop(
         if let Some(dirs) = ui.take_pending_scan() {
             ui.handle(UiEvent::VersionScanDone(describe_versions(&dirs)));
             continue; // redraw with the warnings before reading keys
+        }
+
+        // A guarded migration action is waiting for its preview. The
+        // loop resolves it with the same read-only preflight reads as
+        // the CLI (config, discovered files, tracker) — no database
+        // write happens here, so a cancelled preview performs zero
+        // writes — and reports back via an event.
+        if let Some(args) = ui.take_pending_migrate_preview() {
+            let event = resolve_migrate_preview(args).await;
+            ui.handle(UiEvent::MigratePreview(event));
+            continue; // redraw the confirm (or result) screen before keys
         }
 
         // Resolve the display-only connection summary before reading any
@@ -132,6 +156,9 @@ fn event_loop(
             }
             UiAction::RunRestore(args) => {
                 running = Some(LiveTask::spawn_restore(args));
+            }
+            UiAction::RunMigrate(args) => {
+                running = Some(LiveTask::spawn_migrate(args));
             }
             UiAction::CancelLive => {
                 if let Some(task) = running.take() {
@@ -230,6 +257,11 @@ enum LiveTask {
         handle: JoinHandle<()>,
         rx: Receiver<Result<RestoreReport, ToolError>>,
     },
+    /// A confirmed migration command executed by `usecases::migrate`.
+    Migrate {
+        handle: JoinHandle<()>,
+        rx: Receiver<Result<MigrateOutcome, ToolError>>,
+    },
 }
 
 impl LiveTask {
@@ -260,9 +292,19 @@ impl LiveTask {
         LiveTask::Restore { handle, rx }
     }
 
+    fn spawn_migrate(args: MigrateArgs) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = tokio::spawn(async move {
+            let _ = tx.send(run_migrate(args).await);
+        });
+        LiveTask::Migrate { handle, rx }
+    }
+
     fn abort(&self) {
         match self {
-            LiveTask::Backup { handle, .. } | LiveTask::Restore { handle, .. } => handle.abort(),
+            LiveTask::Backup { handle, .. }
+            | LiveTask::Restore { handle, .. }
+            | LiveTask::Migrate { handle, .. } => handle.abort(),
         }
     }
 
@@ -282,6 +324,10 @@ impl LiveTask {
                 .try_recv()
                 .ok()
                 .map(|result| UiEvent::RestoreDone(restore_outcome(result))),
+            LiveTask::Migrate { rx, .. } => rx
+                .try_recv()
+                .ok()
+                .map(|result| UiEvent::MigrateDone(migrate_outcome(result))),
         }
     }
 
@@ -314,6 +360,16 @@ impl LiveTask {
                     Err(_) => RestoreOutcome::Cancelled,
                 };
                 UiEvent::RestoreDone(outcome)
+            }
+            LiveTask::Migrate { handle, rx } => {
+                handle.abort();
+                // Honest cancel, like backup/restore: a result that
+                // landed before the abort took effect is reported as-is.
+                let outcome = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(result) => migrate_outcome(result),
+                    Err(_) => MigrateOutcome::Cancelled,
+                };
+                UiEvent::MigrateDone(outcome)
             }
         }
     }
@@ -355,11 +411,440 @@ fn restore_outcome(result: Result<RestoreReport, ToolError>) -> RestoreOutcome {
     }
 }
 
+/// Translate a finished migration task into the result-screen outcome.
+fn migrate_outcome(result: Result<MigrateOutcome, ToolError>) -> MigrateOutcome {
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => MigrateOutcome::Failed(error.to_string()),
+    }
+}
+
 fn mode_label(mode: &SnapshotMode) -> &'static str {
     match mode {
         SnapshotMode::Complete => "complete",
         SnapshotMode::Partial => "partial",
     }
+}
+
+// ---------------------------------------------------------------------------
+// migration execution
+// ---------------------------------------------------------------------------
+
+/// Execute a confirmed migration command by calling `usecases::migrate`
+/// directly (never a subprocess) with the same preflight as the CLI.
+/// Only the guarded confirm screen (or a read-only/file-only form) can
+/// produce the [`UiAction::RunMigrate`] that reaches this function.
+async fn run_migrate(args: MigrateArgs) -> Result<MigrateOutcome, ToolError> {
+    match args {
+        MigrateArgs::Init { project, force } => run_init(InitArgs { project, force })
+            .map(|()| MigrateOutcome::Done("initialized the migration project".into())),
+        MigrateArgs::New {
+            project,
+            name,
+            author,
+            from_source,
+            from_target,
+        } => run_new(NewArgs {
+            project,
+            name,
+            author,
+            from_source,
+            from_target,
+        })
+        .map(|()| {
+            MigrateOutcome::Done(
+                "created the migration file; author the down section by hand".into(),
+            )
+        }),
+        MigrateArgs::Up {
+            project,
+            continue_on_error,
+        } => run_up(UpArgs {
+            project,
+            continue_on_error,
+        })
+        .await
+        .map(|()| MigrateOutcome::Done("migrations applied".into())),
+        MigrateArgs::Rollback { project, steps } | MigrateArgs::Down { project, steps } => {
+            run_down(DownArgs { project, steps })
+                .await
+                .map(|()| MigrateOutcome::Done("rollback complete".into()))
+        }
+        MigrateArgs::Status { project } => status_view(&project).await.map(MigrateOutcome::Status),
+        MigrateArgs::Load { project, schema } => run_load(LoadArgs { project, schema })
+            .await
+            .map(|()| MigrateOutcome::Done("baseline loaded".into())),
+        MigrateArgs::History { project } => {
+            history_view(&project).await.map(MigrateOutcome::History)
+        }
+        MigrateArgs::Datasync {
+            source,
+            target,
+            output,
+            project,
+            table_prefix,
+        } => run_datasync(DatasyncArgs {
+            source,
+            target,
+            output,
+            project,
+            table_prefix,
+        })
+        .map(|()| MigrateOutcome::Done("data sync bundle(s) written".into())),
+        MigrateArgs::ConvertCsv {
+            source_csv,
+            table,
+            dest,
+            confirm_complete,
+        } => run_convert_csv(ConvertCsvArgs {
+            source_csv,
+            table,
+            dest,
+            confirm_complete,
+        })
+        .map(|()| MigrateOutcome::Done("legacy CSV converted to complete Parquet".into())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// guarded-migration preview resolution
+// ---------------------------------------------------------------------------
+
+/// Which side of the guard a previewed migration is on: up inserts /
+/// updates / soft-deletes; down restores before images and marks
+/// up-inserted keys deleted; load only stamps tracker rows.
+#[derive(Clone, Copy)]
+enum PreviewDirection {
+    Up,
+    Down,
+    Load,
+}
+
+/// Resolve the preview of one guarded migration action with the same
+/// preflight reads as the CLI (`read_migration_config`,
+/// `discover_migrations`, the live tracker). Strictly READ-ONLY: unlike
+/// `run_status` the tracking schema is never created here, so a
+/// cancelled preview performs zero database writes.
+async fn resolve_migrate_preview(args: MigrateArgs) -> Result<MigrationPreview, String> {
+    resolve_migrate_preview_inner(args)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn resolve_migrate_preview_inner(args: MigrateArgs) -> Result<MigrationPreview, ToolError> {
+    let Some(project) = args.project() else {
+        return Err(ToolError::Validation(
+            "not a guarded migration action".into(),
+        ));
+    };
+    let project = project.to_path_buf();
+    if !project.join("migrate.toml").exists() {
+        return Err(ToolError::Validation(format!(
+            "no migrate.toml in {}; run `migrate init` first",
+            project.display()
+        )));
+    }
+    let cfg = read_migration_config(&project)?;
+    let files = discover_migrations(&project.join(&cfg.migrations_dir))?;
+    let (applied, tracker_note) = tracker_rows(&cfg).await;
+    let mut warnings = tracker_note.into_iter().collect::<Vec<_>>();
+
+    let entries = match &args {
+        MigrateArgs::Up { .. } => {
+            let statuses = compute_status(&files, &applied);
+            statuses
+                .iter()
+                .filter(|status| status.state == MigrationState::Pending)
+                .filter_map(|status| {
+                    files
+                        .iter()
+                        .find(|bundle| file_version_of(bundle) == status.version)
+                })
+                .map(|bundle| preview_entry(bundle, PreviewDirection::Up))
+                .collect::<Vec<_>>()
+        }
+        MigrateArgs::Rollback { steps, .. } | MigrateArgs::Down { steps, .. } => {
+            let mut selected = Vec::new();
+            for row in applied.iter().rev().take(*steps as usize) {
+                let Some(bundle) = files.iter().find(|b| file_version_of(b) == row.version) else {
+                    return Err(ToolError::Validation(format!(
+                        "applied migration {} ({}) has no file on disk; cannot roll back",
+                        row.version, row.name
+                    )));
+                };
+                selected.push(preview_entry(bundle, PreviewDirection::Down));
+            }
+            selected
+        }
+        MigrateArgs::Load { .. } => files
+            .iter()
+            .filter(|bundle| bundle.sidecars.is_empty())
+            .filter(|bundle| {
+                !applied
+                    .iter()
+                    .any(|row| row.version == file_version_of(bundle))
+            })
+            .map(|bundle| preview_entry(bundle, PreviewDirection::Load))
+            .collect::<Vec<_>>(),
+        _ => {
+            return Err(ToolError::Validation(
+                "not a guarded migration action".into(),
+            ));
+        }
+    };
+
+    // Load never stamps data bundles (their data was never loaded).
+    if matches!(args, MigrateArgs::Load { .. }) {
+        let bundles = files.iter().filter(|b| !b.sidecars.is_empty()).count();
+        if bundles > 0 {
+            warnings.push(format!(
+                "{bundles} data bundle(s) stay pending (their data was never loaded; \
+                 run `migrate up`)"
+            ));
+        }
+    }
+
+    Ok(MigrationPreview {
+        args,
+        entries,
+        warnings,
+    })
+}
+
+/// Read the applied tracker rows WITHOUT creating anything: a missing
+/// tracking table (or no configured database) is a preview warning, not
+/// an error — the confirmed run creates the table exactly like the CLI.
+async fn tracker_rows(cfg: &MigrationConfig) -> (Vec<AppliedMigration>, Option<String>) {
+    if !connection_configured() {
+        return (
+            Vec::new(),
+            Some(
+                "no DATABASE_CONNECTION; tracker state unavailable (the confirmed run \
+                 needs it)"
+                    .to_string(),
+            ),
+        );
+    }
+    match session_from_env(None).await {
+        Ok((mut session, _)) => match read_applied(&mut session, cfg).await {
+            Ok(rows) => (rows, None),
+            Err(_) => (
+                Vec::new(),
+                Some(
+                    "tracker table not present yet; it will be created by the confirmed \
+                     run"
+                    .to_string(),
+                ),
+            ),
+        },
+        Err(error) => (
+            Vec::new(),
+            Some(format!(
+                "tracker state unavailable: {error}; the confirmed run will fail if \
+                 the database is unreachable"
+            )),
+        ),
+    }
+}
+
+/// Version stamp of a bundle's file name (`YYYYMMDD_HHMMSS`).
+fn file_version_of(bundle: &MigrationBundle) -> String {
+    bundle
+        .sql_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_migration_filename)
+        .map(|(version, _)| version)
+        .unwrap_or_default()
+}
+
+/// Best-effort preview facts for one migration file: version, author,
+/// kind, rollback class and row counts. Presentation only — the
+/// authoritative validation is `read_migration` (already run by
+/// discovery) and the runner preflight; this helper just re-reads the
+/// header and the bundle manifest.
+fn preview_entry(bundle: &MigrationBundle, direction: PreviewDirection) -> MigrationPreviewEntry {
+    let (version, name) = bundle
+        .sql_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_migration_filename)
+        .map(|(version, slug)| (version, Some(slug.to_string())))
+        .unwrap_or_default();
+
+    let text = std::fs::read_to_string(&bundle.sql_path).unwrap_or_default();
+    let author = header_value(&text, "author").unwrap_or_else(|| "-".to_string());
+    let kind = header_value(&text, "kind")
+        .and_then(|token| MigrationKind::parse(&token).ok())
+        .unwrap_or(MigrationKind::Schema);
+    // A format-2 bundle declares its rollback class in the validated
+    // header; a legacy/authored file claims reversibility only through
+    // a non-empty down section (the `migrate new` template stamps free
+    // text into the rollback comment, so the class must be derived
+    // from the file contents, never from that note).
+    let rollback = if header_value(&text, "migration-format").as_deref() == Some("2") {
+        header_value(&text, "rollback")
+            .and_then(|token| RollbackKind::parse(&token).ok())
+            .unwrap_or(RollbackKind::Irreversible)
+    } else if bundle.down_sql.is_some() {
+        RollbackKind::Exact
+    } else {
+        RollbackKind::Irreversible
+    };
+
+    let (inserts, updates, soft_deletes) = bundle_counts(bundle, direction).unwrap_or((0, 0, 0));
+    MigrationPreviewEntry {
+        version,
+        name,
+        author,
+        kind,
+        rollback,
+        inserts,
+        updates,
+        soft_deletes,
+    }
+}
+
+/// Tolerant presentation-only header lookup: the first
+/// `-- <key>: <value>` comment before the `-- migrate:up` marker. Never
+/// fails; the file was already fully validated by `discover_migrations`.
+fn header_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .take_while(|line| !line.contains("-- migrate:up"))
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("--")?.trim();
+            let (k, value) = rest.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(key)
+                .then(|| value.trim().to_string())
+        })
+}
+
+/// Row counts derived from the bundle manifest (presentation only; the
+/// runner stages and counts the rows authoritatively). The manifest
+/// lists the sidecars in the documented order (upserts, removed_keys,
+/// before): every Update keeps one before image, every SoftDelete keeps
+/// a before image AND a removed-keys row, so updates = before − removed
+/// and inserts = upserts − updates.
+fn bundle_counts(bundle: &MigrationBundle, direction: PreviewDirection) -> Option<(u64, u64, u64)> {
+    if bundle.sidecars.is_empty() {
+        return Some((0, 0, 0));
+    }
+    let manifest_path = bundle.sidecars.first()?.parent()?.join("manifest.toml");
+    let manifest: BundleManifest =
+        toml::from_str(&std::fs::read_to_string(manifest_path).ok()?).ok()?;
+    let upserts = manifest.files.first()?.row_count;
+    let removed = manifest.files.get(1)?.row_count;
+    let before = manifest.files.get(2)?.row_count;
+    let updates = before.saturating_sub(removed);
+    Some(match direction {
+        PreviewDirection::Up => (upserts.saturating_sub(updates), updates, removed),
+        PreviewDirection::Down => (0, updates, upserts.saturating_sub(updates)),
+        PreviewDirection::Load => (0, 0, 0),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// migration status / history views
+// ---------------------------------------------------------------------------
+
+/// Build the status screen's view with the same preflight reads as
+/// `migrate status`: config, discovered files, live tracker. Works
+/// without a configured database, which leaves a note instead (the
+/// smoke-test contract).
+async fn status_view(project: &Path) -> Result<StatusView, ToolError> {
+    let cfg = read_migration_config(project)?;
+    let files = discover_migrations(&project.join(&cfg.migrations_dir))?;
+    let (applied, note) = if connection_configured() {
+        let (mut session, _) = session_from_env(None).await?;
+        ensure_tracking_schema(&mut session, &cfg).await?;
+        (read_applied(&mut session, &cfg).await?, None)
+    } else {
+        (
+            Vec::new(),
+            Some(
+                "no DATABASE_CONNECTION; listing migration files without tracker \
+                 state"
+                    .to_string(),
+            ),
+        )
+    };
+    let statuses = compute_status(&files, &applied);
+    let mut rows = Vec::new();
+    let mut applied_n = 0usize;
+    let mut pending = 0usize;
+    let mut drifted = 0usize;
+    let mut missing = 0usize;
+    for status in statuses {
+        match status.state {
+            MigrationState::Applied => applied_n += 1,
+            MigrationState::Pending => pending += 1,
+            MigrationState::Drifted => drifted += 1,
+            MigrationState::Missing => missing += 1,
+        }
+        rows.push(StatusRow {
+            version: status.version,
+            name: status.name,
+            state: status.state,
+        });
+    }
+    Ok(StatusView {
+        rows,
+        applied: applied_n,
+        pending,
+        drifted,
+        missing,
+        note,
+    })
+}
+
+/// Build the history screen's view: the append-only DB history rows plus
+/// every local diagnostic file whose run id has no DB row — the
+/// history row is written after the run, so a run that failed before
+/// its history insert stays visible locally.
+async fn history_view(project: &Path) -> Result<HistoryView, ToolError> {
+    let cfg = read_migration_config(project)?;
+    let (mut session, _) = session_from_env(None).await?;
+    ensure_tracking_schema(&mut session, &cfg).await?;
+    let rows = read_history(&mut session, &cfg).await?;
+
+    let diagnostics_dir = project.join(DIAGNOSTICS_DIR);
+    let mut view = HistoryView::default();
+    for row in &rows {
+        let diagnostic = (row.outcome == "failed")
+            .then(|| {
+                let path = diagnostics_dir.join(format!("{}.json", row.run_id));
+                path.exists().then(|| path.display().to_string())
+            })
+            .flatten();
+        view.rows.push(HistoryRowView {
+            run_id: row.run_id.clone(),
+            version: row.version.clone(),
+            direction: row.direction.clone(),
+            outcome: row.outcome.clone(),
+            author: row.author.clone(),
+            finished_at: row.finished_at.clone(),
+            inserted: row.inserted,
+            updated: row.updated,
+            soft_deleted: row.soft_deleted,
+            diagnostic,
+        });
+    }
+    if let Ok(entries) = std::fs::read_dir(&diagnostics_dir) {
+        for entry in entries.flatten() {
+            if let Some(run_id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                && !rows.iter().any(|row| row.run_id == run_id)
+            {
+                view.local_only
+                    .push(format!("local diagnostic only: _diagnostics/{run_id}.json"));
+            }
+        }
+    }
+    view.local_only.sort();
+    Ok(view)
 }
 
 /// The formatter fallback warnings `run_backup` prints to stderr: the

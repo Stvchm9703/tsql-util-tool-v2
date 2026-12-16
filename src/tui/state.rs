@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::migration::{MigrationKind, MigrationState, RollbackKind};
 use crate::usecases::live::BackupArgs;
 
 // ---------------------------------------------------------------------------
@@ -37,6 +38,12 @@ pub enum UiEvent {
     BackupDone(BackupOutcome),
     /// The event loop finished (or cancelled) the restore task.
     RestoreDone(RestoreOutcome),
+    /// The event loop resolved the guarded-migration preview
+    /// (`up`/`rollback`/`down`/`load`) from the same read-only preflight
+    /// reads as the CLI; Ok moves to the confirm screen.
+    MigratePreview(Result<MigrationPreview, String>),
+    /// The event loop finished (or cancelled) a migration task.
+    MigrateDone(MigrateOutcome),
 }
 
 /// A fully resolved offline command, produced only after the user pressed
@@ -104,6 +111,9 @@ pub enum UiAction {
     /// Abort the running live task; the loop answers with the matching
     /// `BackupDone`/`RestoreDone` event.
     CancelLive,
+    /// Spawn the confirmed migration command on the tokio runtime by
+    /// calling `usecases::migrate` directly (never a subprocess).
+    RunMigrate(MigrateArgs),
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +159,47 @@ fn menu_prev(selected: usize) -> usize {
 
 fn menu_next(selected: usize) -> usize {
     (selected + 1) % MENU_ITEMS.len()
+}
+
+// ---------------------------------------------------------------------------
+// migration menu
+// ---------------------------------------------------------------------------
+
+/// One entry of the migration menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationAction {
+    Init,
+    New,
+    Up,
+    Rollback,
+    Down,
+    Status,
+    Load,
+    History,
+    Datasync,
+    ConvertCsv,
+}
+
+/// The exact migration-menu entries required by the task spec.
+pub const MIGRATION_ACTIONS: &[(MigrationAction, &str)] = &[
+    (MigrationAction::Init, "init"),
+    (MigrationAction::New, "new"),
+    (MigrationAction::Up, "up"),
+    (MigrationAction::Rollback, "rollback"),
+    (MigrationAction::Down, "down"),
+    (MigrationAction::Status, "status"),
+    (MigrationAction::Load, "load"),
+    (MigrationAction::History, "history"),
+    (MigrationAction::Datasync, "datasync"),
+    (MigrationAction::ConvertCsv, "convert-csv"),
+];
+
+fn migration_prev(selected: usize) -> usize {
+    (selected + MIGRATION_ACTIONS.len() - 1) % MIGRATION_ACTIONS.len()
+}
+
+fn migration_next(selected: usize) -> usize {
+    (selected + 1) % MIGRATION_ACTIONS.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +258,43 @@ const RESTORE_FIELDS: &[FieldSpec] = &[
     text("Description directory"),
     toggle("Strict (abort on the first failing object)"),
 ];
+const MIGRATE_INIT_FIELDS: &[FieldSpec] = &[
+    text("Project directory"),
+    toggle("Force (overwrite an existing migrate.toml)"),
+];
+const MIGRATE_NEW_FIELDS: &[FieldSpec] = &[
+    text("Project directory"),
+    text("Migration name"),
+    text("Author (optional; defaults to the project default_author)"),
+    text("From source description (optional)"),
+    text("From target description (optional)"),
+];
+const MIGRATE_UP_FIELDS: &[FieldSpec] = &[
+    text("Project directory"),
+    toggle("Continue after a failed migration"),
+];
+const MIGRATE_ROLLBACK_FIELDS: &[FieldSpec] =
+    &[text("Project directory"), text("Steps (default 1)")];
+const MIGRATE_DOWN_FIELDS: &[FieldSpec] = &[text("Project directory"), text("Steps (default 1)")];
+const MIGRATE_STATUS_FIELDS: &[FieldSpec] = &[text("Project directory")];
+const MIGRATE_LOAD_FIELDS: &[FieldSpec] = &[
+    text("Project directory"),
+    text("Baseline schema script (optional)"),
+];
+const MIGRATE_HISTORY_FIELDS: &[FieldSpec] = &[text("Project directory")];
+const DATASYNC_FIELDS: &[FieldSpec] = &[
+    text("Source snapshot directory"),
+    text("Target snapshot directory"),
+    text("Output directory"),
+    text("Migration project directory"),
+    text("Table prefix (optional)"),
+];
+const CONVERT_CSV_FIELDS: &[FieldSpec] = &[
+    text("Legacy CSV snapshot"),
+    text("Table description TOML"),
+    text("Destination snapshot directory"),
+    toggle("Confirm the CSV is a complete snapshot (required to write)"),
+];
 
 /// Which offline command an input form collects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +310,27 @@ pub enum FormKind {
     /// Live restore through `usecases::live::run_restore`, behind a
     /// mandatory typed confirmation.
     Restore,
+    /// `migrate init` through `usecases::migrate::run_init`.
+    MigrateInit,
+    /// `migrate new` through `usecases::migrate::run_new`.
+    MigrateNew,
+    /// `migrate up`, behind the guarded preview + confirmation.
+    MigrateUp,
+    /// `migrate rollback`, behind the guarded preview + confirmation.
+    MigrateRollback,
+    /// `migrate down`, behind the guarded preview + confirmation (with
+    /// the logical-down acknowledgement).
+    MigrateDown,
+    /// `migrate status` (read-only).
+    MigrateStatus,
+    /// `migrate load`, behind the guarded preview + confirmation.
+    MigrateLoad,
+    /// `migrate history` (read-only).
+    MigrateHistory,
+    /// `datasync` through `usecases::migrate::run_datasync`.
+    Datasync,
+    /// `convert-csv` through `usecases::migrate::run_convert_csv`.
+    ConvertCsv,
 }
 
 impl FormKind {
@@ -236,6 +345,16 @@ impl FormKind {
             FormKind::PrismaOutput => "Prisma output",
             FormKind::Backup => "Backup",
             FormKind::Restore => "Restore",
+            FormKind::MigrateInit => "Migrate init",
+            FormKind::MigrateNew => "Migrate new",
+            FormKind::MigrateUp => "Migrate up",
+            FormKind::MigrateRollback => "Migrate rollback",
+            FormKind::MigrateDown => "Migrate down",
+            FormKind::MigrateStatus => "Migrate status",
+            FormKind::MigrateLoad => "Migrate load",
+            FormKind::MigrateHistory => "Migrate history",
+            FormKind::Datasync => "Datasync",
+            FormKind::ConvertCsv => "Convert CSV",
         }
     }
 
@@ -250,6 +369,16 @@ impl FormKind {
             FormKind::PrismaOutput => PRISMA_FIELDS,
             FormKind::Backup => BACKUP_FIELDS,
             FormKind::Restore => RESTORE_FIELDS,
+            FormKind::MigrateInit => MIGRATE_INIT_FIELDS,
+            FormKind::MigrateNew => MIGRATE_NEW_FIELDS,
+            FormKind::MigrateUp => MIGRATE_UP_FIELDS,
+            FormKind::MigrateRollback => MIGRATE_ROLLBACK_FIELDS,
+            FormKind::MigrateDown => MIGRATE_DOWN_FIELDS,
+            FormKind::MigrateStatus => MIGRATE_STATUS_FIELDS,
+            FormKind::MigrateLoad => MIGRATE_LOAD_FIELDS,
+            FormKind::MigrateHistory => MIGRATE_HISTORY_FIELDS,
+            FormKind::Datasync => DATASYNC_FIELDS,
+            FormKind::ConvertCsv => CONVERT_CSV_FIELDS,
         }
     }
 
@@ -347,6 +476,334 @@ pub enum RestoreOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// migration payloads
+// ---------------------------------------------------------------------------
+
+/// One confirmed migration command, produced only after the guard
+/// released it: the read-only actions (status/history) and file-only
+/// actions (init/new/datasync/convert-csv) come straight from their
+/// form, while up/rollback/down/load additionally require a confirmed
+/// [`MigrationPreview`].
+#[derive(Debug, Clone)]
+pub enum MigrateArgs {
+    /// `migrate init`: scaffold `migrate.toml` and `migrations/`.
+    Init {
+        /// Migration project directory.
+        project: PathBuf,
+        /// Overwrite an existing `migrate.toml`.
+        force: bool,
+    },
+    /// `migrate new`: author a new schema migration file.
+    New {
+        /// Migration project directory.
+        project: PathBuf,
+        /// Migration name (slugified into the file name).
+        name: String,
+        /// Author identity; defaults to the project's `default_author`.
+        author: Option<String>,
+        /// Source (before) description dir; requires `from_target`.
+        from_source: Option<PathBuf>,
+        /// Target (after) description dir; requires `from_source`.
+        from_target: Option<PathBuf>,
+    },
+    /// `migrate up`: apply every pending migration (guarded).
+    Up {
+        /// Migration project directory.
+        project: PathBuf,
+        /// Keep applying after a failed migration.
+        continue_on_error: bool,
+    },
+    /// `migrate rollback`: roll back the newest applied migrations
+    /// (guarded; aliased `down`).
+    Rollback {
+        /// Migration project directory.
+        project: PathBuf,
+        /// Number of migrations to roll back (newest first).
+        steps: u32,
+    },
+    /// `migrate down`: alias of rollback (guarded).
+    Down {
+        /// Migration project directory.
+        project: PathBuf,
+        /// Number of migrations to roll back (newest first).
+        steps: u32,
+    },
+    /// `migrate status`: applied/pending/drifted/missing listing.
+    Status { project: PathBuf },
+    /// `migrate load`: baseline schema SQL and tracker rows (guarded:
+    /// it writes tracker and history rows).
+    Load {
+        /// Migration project directory.
+        project: PathBuf,
+        /// Schema-only SQL script to execute first.
+        schema: Option<PathBuf>,
+    },
+    /// `migrate history`: the append-only DB history plus orphan local
+    /// diagnostics.
+    History { project: PathBuf },
+    /// `datasync`: plan two snapshots into migration bundle(s).
+    Datasync {
+        /// Source (before) snapshot directory.
+        source: PathBuf,
+        /// Target (after) snapshot directory.
+        target: PathBuf,
+        /// Directory to write the migration bundle(s) into.
+        output: PathBuf,
+        /// Migration project directory (holds `migrate.toml`).
+        project: PathBuf,
+        /// Optional table-name prefix filter.
+        table_prefix: Option<String>,
+    },
+    /// `convert-csv`: explicit legacy complete-CSV conversion.
+    ConvertCsv {
+        /// Legacy complete CSV snapshot file.
+        source_csv: PathBuf,
+        /// TOML description file of the table.
+        table: PathBuf,
+        /// Snapshot directory to write the Parquet and manifest into.
+        dest: PathBuf,
+        /// Confirmed completeness; without it nothing is written.
+        confirm_complete: bool,
+    },
+}
+
+impl MigrateArgs {
+    /// The action label shown on the resolving/progress/result screens.
+    pub fn title(&self) -> &'static str {
+        match self {
+            MigrateArgs::Init { .. } => "migrate init",
+            MigrateArgs::New { .. } => "migrate new",
+            MigrateArgs::Up { .. } => "migrate up",
+            MigrateArgs::Rollback { .. } => "migrate rollback",
+            MigrateArgs::Down { .. } => "migrate down",
+            MigrateArgs::Status { .. } => "migrate status",
+            MigrateArgs::Load { .. } => "migrate load",
+            MigrateArgs::History { .. } => "migrate history",
+            MigrateArgs::Datasync { .. } => "datasync",
+            MigrateArgs::ConvertCsv { .. } => "convert-csv",
+        }
+    }
+
+    /// The migration project directory the action is rooted at, when
+    /// it has one (`convert-csv` is rooted at its destination instead).
+    pub fn project(&self) -> Option<&Path> {
+        match self {
+            MigrateArgs::ConvertCsv { .. } => None,
+            MigrateArgs::Init { project, .. }
+            | MigrateArgs::New { project, .. }
+            | MigrateArgs::Up { project, .. }
+            | MigrateArgs::Rollback { project, .. }
+            | MigrateArgs::Down { project, .. }
+            | MigrateArgs::Status { project }
+            | MigrateArgs::Load { project, .. }
+            | MigrateArgs::History { project }
+            | MigrateArgs::Datasync { project, .. } => Some(project),
+        }
+    }
+}
+
+/// One affected migration of a guarded preview, built by the event loop
+/// from the same preflight reads as the CLI.
+#[derive(Debug, Clone)]
+pub struct MigrationPreviewEntry {
+    /// UTC timestamp version `YYYYMMDD_HHMMSS`.
+    pub version: String,
+    /// File slug, when known.
+    pub name: Option<String>,
+    /// Author stamped in the file header (`-` for legacy files).
+    pub author: String,
+    /// schema / data / mixed.
+    pub kind: MigrationKind,
+    /// Down reversibility class.
+    pub rollback: RollbackKind,
+    /// Rows the confirmed run would insert (down: always 0).
+    pub inserts: u64,
+    /// Rows the confirmed run would update (down: restored before rows).
+    pub updates: u64,
+    /// Rows the confirmed run would soft-delete (down: inserted keys
+    /// marked deleted — never removed).
+    pub soft_deletes: u64,
+}
+
+/// The preview a guarded migration action (up/rollback/down/load) must
+/// show before anything is confirmed. The event loop owns all I/O and
+/// builds it; the state machine only displays it and guards on it.
+#[derive(Debug, Clone)]
+pub struct MigrationPreview {
+    /// The guarded action awaiting confirmation.
+    pub args: MigrateArgs,
+    /// One entry per affected migration (pending files for up, the
+    /// newest `steps` applied ones for rollback/down, the schema-only
+    /// files for load).
+    pub entries: Vec<MigrationPreviewEntry>,
+    /// Preflight warnings (e.g. the tracker table does not exist yet).
+    pub warnings: Vec<String>,
+}
+
+impl MigrationPreview {
+    /// The worst rollback class of a rollback/down batch: irreversible
+    /// dominates logical, which dominates exact. Up/load previews have
+    /// no down semantics of their own.
+    fn down_class(&self) -> RollbackKind {
+        self.entries
+            .iter()
+            .fold(RollbackKind::Exact, |class, entry| {
+                match (class, entry.rollback) {
+                    (_, RollbackKind::Irreversible) | (RollbackKind::Irreversible, _) => {
+                        RollbackKind::Irreversible
+                    }
+                    (RollbackKind::Exact, RollbackKind::Logical) => RollbackKind::Logical,
+                    (earlier, _) => earlier,
+                }
+            })
+    }
+
+    /// What the confirm screen asks the user to type: `yes`, the
+    /// explicit `logical` acknowledgement for a logical down, or
+    /// `None` when a down is irreversible and the action is
+    /// unavailable.
+    pub fn required_word(&self) -> Option<&'static str> {
+        if matches!(
+            self.args,
+            MigrateArgs::Rollback { .. } | MigrateArgs::Down { .. }
+        ) {
+            match self.down_class() {
+                RollbackKind::Irreversible => None,
+                RollbackKind::Logical => Some("logical"),
+                RollbackKind::Exact => Some("yes"),
+            }
+        } else {
+            Some("yes")
+        }
+    }
+}
+
+/// What pressing Enter on the migration confirm screen does. This match
+/// IS the guard: without [`ConfirmOutcome::Run`] the event loop is
+/// never handed the command, so no database write can happen.
+#[derive(Debug)]
+pub(crate) enum ConfirmOutcome {
+    /// Run the confirmed command.
+    Run,
+    /// Stay on the confirm screen and show this error.
+    Stay(String),
+}
+
+/// The guarded-confirmation decision for one typed input.
+pub(crate) fn confirm_outcome(preview: &MigrationPreview, typed: &str) -> ConfirmOutcome {
+    match preview.required_word() {
+        // Irreversible down: unavailable, no typed input can unlock it.
+        None => ConfirmOutcome::Stay(
+            "unavailable: this migration has no automatic down (irreversible); \
+             refusing to roll it back"
+                .to_string(),
+        ),
+        // Logical down: the explicit extra acknowledgement. A plain
+        // `yes` is not enough.
+        Some(word @ "logical") => {
+            if typed.trim().eq_ignore_ascii_case(word) {
+                ConfirmOutcome::Run
+            } else {
+                ConfirmOutcome::Stay(
+                    "logical rollback: new rows will be marked deleted, not removed \
+                     - type `logical` to acknowledge"
+                        .to_string(),
+                )
+            }
+        }
+        Some(word) => {
+            if typed.trim().eq_ignore_ascii_case(word) {
+                ConfirmOutcome::Run
+            } else {
+                ConfirmOutcome::Stay("type `yes` to confirm".to_string())
+            }
+        }
+    }
+}
+
+/// One row of the migration status screen.
+#[derive(Debug, Clone)]
+pub struct StatusRow {
+    /// UTC timestamp version `YYYYMMDD_HHMMSS`.
+    pub version: String,
+    /// File slug or tracker name, when known.
+    pub name: Option<String>,
+    /// Lifecycle state relative to the live tracker.
+    pub state: MigrationState,
+}
+
+/// What the status screen shows: the same preflight reads as
+/// `migrate status`, rendered by `views.rs`.
+#[derive(Debug, Clone)]
+pub struct StatusView {
+    /// One row per discovered file plus orphan tracker rows.
+    pub rows: Vec<StatusRow>,
+    /// Number of applied migrations.
+    pub applied: usize,
+    /// Number of pending migrations.
+    pub pending: usize,
+    /// Number of drifted migrations.
+    pub drifted: usize,
+    /// Number of tracker rows with no file on disk.
+    pub missing: usize,
+    /// Why tracker state is unavailable, when it is.
+    pub note: Option<String>,
+}
+
+/// One DB history row of the history screen.
+#[derive(Debug, Clone)]
+pub struct HistoryRowView {
+    /// Unique run identifier of one apply/rollback attempt.
+    pub run_id: String,
+    /// Migration version `YYYYMMDD_HHMMSS`.
+    pub version: String,
+    /// `up` or `down`.
+    pub direction: String,
+    /// `succeeded`, `failed`, or `logical`.
+    pub outcome: String,
+    /// Author identity (config-supplied, never a credential).
+    pub author: String,
+    /// Attempt finish time, text form.
+    pub finished_at: String,
+    /// Rows inserted by the attempt.
+    pub inserted: i64,
+    /// Rows updated by the attempt.
+    pub updated: i64,
+    /// Rows soft-deleted by the attempt (never hard-deleted).
+    pub soft_deleted: i64,
+    /// Local diagnostic file of a failed run, when it exists.
+    pub diagnostic: Option<String>,
+}
+
+/// What the history screen shows.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryView {
+    /// The append-only DB history rows, oldest first.
+    pub rows: Vec<HistoryRowView>,
+    /// `local diagnostic only: _diagnostics/<run_id>.json` for every
+    /// failed run that has a local diagnostic file but no DB history
+    /// row (the row is written after the run, so a run that failed
+    /// before its history insert stays visible locally).
+    pub local_only: Vec<String>,
+}
+
+/// Terminal state of a migration task: cancelled, failed or complete.
+#[derive(Debug, Clone)]
+pub enum MigrateOutcome {
+    /// Esc was pressed while the task ran.
+    Cancelled,
+    /// The command succeeded; message for the result screen.
+    Done(String),
+    /// The command failed. The terminal itself is restored by the
+    /// `TerminalGuard` in `mod.rs`.
+    Failed(String),
+    /// `migrate status` result (rendered by its own screen).
+    Status(StatusView),
+    /// `migrate history` result (rendered by its own screen).
+    History(HistoryView),
+}
+
+// ---------------------------------------------------------------------------
 // screens and the state machine
 // ---------------------------------------------------------------------------
 
@@ -401,6 +858,29 @@ pub enum Screen {
     },
     /// Terminal state of a restore run.
     RestoreResult { outcome: RestoreOutcome },
+    /// The migration menu; `selected` indexes [`MIGRATION_ACTIONS`].
+    MigrationMenu { selected: usize },
+    /// The event loop resolves the guarded preview. No keys are
+    /// accepted while it runs.
+    MigrateResolving { args: MigrateArgs },
+    /// Mandatory confirmation before any up/rollback/down/load.
+    /// `typed` holds the confirmation input; only the word the guard
+    /// requires plus Enter runs the command. Cancelling here performs
+    /// ZERO database writes.
+    MigrateConfirm {
+        preview: MigrationPreview,
+        typed: String,
+        error: Option<String>,
+    },
+    /// A migration task runs on the tokio runtime.
+    MigrateProgress,
+    /// Terminal state of a migration task (status and history have
+    /// their own screens).
+    MigrateResult { outcome: MigrateOutcome },
+    /// `migrate status` output.
+    MigrateStatus { view: StatusView },
+    /// `migrate history` output, including orphan local diagnostics.
+    MigrateHistory { view: HistoryView },
 }
 
 /// Terminal-independent UI state.
@@ -468,6 +948,29 @@ impl UiState {
                 }
                 UiAction::None
             }
+            UiEvent::MigratePreview(outcome) => {
+                if matches!(self.screen, Screen::MigrateResolving { .. }) {
+                    self.screen = match outcome {
+                        Ok(preview) => Screen::MigrateConfirm {
+                            preview,
+                            typed: String::new(),
+                            error: None,
+                        },
+                        Err(message) => Screen::Result { ok: false, message },
+                    };
+                }
+                UiAction::None
+            }
+            UiEvent::MigrateDone(outcome) => {
+                if matches!(self.screen, Screen::MigrateProgress) {
+                    self.screen = match outcome {
+                        MigrateOutcome::Status(view) => Screen::MigrateStatus { view },
+                        MigrateOutcome::History(view) => Screen::MigrateHistory { view },
+                        other => Screen::MigrateResult { outcome: other },
+                    };
+                }
+                UiAction::None
+            }
             UiEvent::Key(key) => {
                 // Windows reports key presses AND releases; only react to
                 // presses so characters are not doubled.
@@ -508,8 +1011,20 @@ impl UiState {
         )
     }
 
+    /// The guarded-migration args whose preview the resolving screen is
+    /// waiting for. Called by the event loop, which owns all I/O and
+    /// answers with [`UiEvent::MigratePreview`]; building the preview is
+    /// read-only preflight, so no database write can happen before the
+    /// confirmation.
+    pub(crate) fn take_pending_migrate_preview(&mut self) -> Option<MigrateArgs> {
+        match &self.screen {
+            Screen::MigrateResolving { args } => Some(args.clone()),
+            _ => None,
+        }
+    }
+
     /// The screen to draw.
-    pub(crate) fn screen(&self) -> &Screen {
+    pub fn screen(&self) -> &Screen {
         &self.screen
     }
 }
@@ -617,6 +1132,16 @@ fn step(screen: Screen, key: KeyEvent, base: &Path) -> (Screen, UiAction) {
                 let built = match kind {
                     FormKind::Backup => build_backup(&values, base),
                     FormKind::Restore => build_restore_confirm(&values, base),
+                    FormKind::MigrateInit
+                    | FormKind::MigrateNew
+                    | FormKind::MigrateUp
+                    | FormKind::MigrateRollback
+                    | FormKind::MigrateDown
+                    | FormKind::MigrateStatus
+                    | FormKind::MigrateLoad
+                    | FormKind::MigrateHistory
+                    | FormKind::Datasync
+                    | FormKind::ConvertCsv => build_migrate(kind, &values, base),
                     _ => build_preview(kind, &values, base).map(|screen| (screen, UiAction::None)),
                 };
                 match built {
@@ -758,12 +1283,104 @@ fn step(screen: Screen, key: KeyEvent, base: &Path) -> (Screen, UiAction) {
             _ => (Screen::RestoreProgress { summary }, UiAction::None),
         },
         Screen::RestoreResult { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
+
+        // The migration menu navigates like the main menu; Esc returns
+        // with Migrations still highlighted.
+        Screen::MigrationMenu { selected } => match key.code {
+            KeyCode::Esc => (Screen::Menu { selected: 9 }, UiAction::None),
+            KeyCode::Up | KeyCode::Char('k') => (
+                Screen::MigrationMenu {
+                    selected: migration_prev(selected),
+                },
+                UiAction::None,
+            ),
+            KeyCode::Down | KeyCode::Char('j') => (
+                Screen::MigrationMenu {
+                    selected: migration_next(selected),
+                },
+                UiAction::None,
+            ),
+            KeyCode::Enter => select_migration_action(selected),
+            _ => (Screen::MigrationMenu { selected }, UiAction::None),
+        },
+
+        // The event loop resolves the preview; keys are ignored.
+        Screen::MigrateResolving { args } => (Screen::MigrateResolving { args }, UiAction::None),
+
+        // The guarded confirmation. Esc cancels with ZERO database
+        // writes; only the guard's required word plus Enter can release
+        // the RunMigrate action.
+        Screen::MigrateConfirm {
+            preview,
+            mut typed,
+            mut error,
+        } => match key.code {
+            KeyCode::Esc => (Screen::Menu { selected: 0 }, UiAction::None),
+            KeyCode::Backspace => {
+                typed.pop();
+                error = None;
+                (
+                    Screen::MigrateConfirm {
+                        preview,
+                        typed,
+                        error,
+                    },
+                    UiAction::None,
+                )
+            }
+            KeyCode::Char(c) => {
+                typed.push(c);
+                error = None;
+                (
+                    Screen::MigrateConfirm {
+                        preview,
+                        typed,
+                        error,
+                    },
+                    UiAction::None,
+                )
+            }
+            KeyCode::Enter => match confirm_outcome(&preview, &typed) {
+                ConfirmOutcome::Run => {
+                    (Screen::MigrateProgress, UiAction::RunMigrate(preview.args))
+                }
+                ConfirmOutcome::Stay(message) => {
+                    error = Some(message);
+                    (
+                        Screen::MigrateConfirm {
+                            preview,
+                            typed,
+                            error,
+                        },
+                        UiAction::None,
+                    )
+                }
+            },
+            _ => (
+                Screen::MigrateConfirm {
+                    preview,
+                    typed,
+                    error,
+                },
+                UiAction::None,
+            ),
+        },
+
+        // Esc aborts the running migration task; the loop answers with
+        // a `MigrateDone` event that moves to the result screen.
+        Screen::MigrateProgress => match key.code {
+            KeyCode::Esc => (Screen::MigrateProgress, UiAction::CancelLive),
+            _ => (Screen::MigrateProgress, UiAction::None),
+        },
+        Screen::MigrateResult { .. }
+        | Screen::MigrateStatus { .. }
+        | Screen::MigrateHistory { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
     }
 }
 
 /// Open whatever the highlighted menu entry selects.
 fn select_menu_item(selected: usize) -> (Screen, UiAction) {
-    let (item, label) = MENU_ITEMS[selected];
+    let (item, _) = MENU_ITEMS[selected];
     match item {
         MenuItem::Quit => (Screen::Menu { selected }, UiAction::Quit),
         MenuItem::Parse => open_form(FormKind::Parse),
@@ -774,9 +1391,25 @@ fn select_menu_item(selected: usize) -> (Screen, UiAction) {
         MenuItem::PrismaOutput => open_form(FormKind::PrismaOutput),
         MenuItem::Backup => open_form(FormKind::Backup),
         MenuItem::Restore => open_form(FormKind::Restore),
-        MenuItem::Datasync | MenuItem::Migrations => {
-            (Screen::Placeholder { name: label }, UiAction::None)
-        }
+        MenuItem::Datasync => open_form(FormKind::Datasync),
+        MenuItem::Migrations => (Screen::MigrationMenu { selected: 0 }, UiAction::None),
+    }
+}
+
+/// Open whatever the highlighted migration-menu entry selects.
+fn select_migration_action(selected: usize) -> (Screen, UiAction) {
+    let (action, _) = MIGRATION_ACTIONS[selected];
+    match action {
+        MigrationAction::Init => open_form(FormKind::MigrateInit),
+        MigrationAction::New => open_form(FormKind::MigrateNew),
+        MigrationAction::Up => open_form(FormKind::MigrateUp),
+        MigrationAction::Rollback => open_form(FormKind::MigrateRollback),
+        MigrationAction::Down => open_form(FormKind::MigrateDown),
+        MigrationAction::Status => open_form(FormKind::MigrateStatus),
+        MigrationAction::Load => open_form(FormKind::MigrateLoad),
+        MigrationAction::History => open_form(FormKind::MigrateHistory),
+        MigrationAction::Datasync => open_form(FormKind::Datasync),
+        MigrationAction::ConvertCsv => open_form(FormKind::ConvertCsv),
     }
 }
 
@@ -915,11 +1548,22 @@ fn build_preview(kind: FormKind, values: &[FieldValue], base: &Path) -> Result<S
             ];
             Ok(preview(command, lines, Some(vec![desc_dir])))
         }
-        // Live forms are routed to their own screens before
-        // `build_preview` is ever called; these arms exist only to keep
-        // the match exhaustive.
-        FormKind::Backup | FormKind::Restore => {
-            unreachable!("live forms do not build an offline preview")
+        // Live and migration forms are routed to their own screens
+        // before `build_preview` is ever called; these arms exist only
+        // to keep the match exhaustive.
+        FormKind::Backup
+        | FormKind::Restore
+        | FormKind::MigrateInit
+        | FormKind::MigrateNew
+        | FormKind::MigrateUp
+        | FormKind::MigrateRollback
+        | FormKind::MigrateDown
+        | FormKind::MigrateStatus
+        | FormKind::MigrateLoad
+        | FormKind::MigrateHistory
+        | FormKind::Datasync
+        | FormKind::ConvertCsv => {
+            unreachable!("live and migration forms do not build an offline preview")
         }
     }
 }
@@ -997,6 +1641,159 @@ fn build_restore_confirm(values: &[FieldValue], base: &Path) -> Result<(Screen, 
         },
         UiAction::None,
     ))
+}
+
+/// Validate a migration form and either hand the command straight to
+/// the event loop (read-only and file-only actions) or move to the
+/// guarded `MigrateResolving` screen (up/rollback/down/load): those
+/// reach the loop only after their preview was confirmed.
+fn build_migrate(
+    kind: FormKind,
+    values: &[FieldValue],
+    base: &Path,
+) -> Result<(Screen, UiAction), String> {
+    let spec = kind.spec();
+    let text = |index: usize| -> Result<String, String> {
+        match values.get(index) {
+            Some(FieldValue::Text(value)) if !value.trim().is_empty() => {
+                Ok(value.trim().to_string())
+            }
+            _ => Err(format!("'{}' must not be empty", spec[index].label)),
+        }
+    };
+    let optional = |index: usize| -> Option<String> {
+        match values.get(index) {
+            Some(FieldValue::Text(value)) => {
+                let value = value.trim();
+                (!value.is_empty()).then(|| value.to_string())
+            }
+            _ => None,
+        }
+    };
+    let flag = |index: usize| matches!(values.get(index), Some(FieldValue::Bool(true)));
+    let resolve = |raw: &str| -> PathBuf {
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        }
+    };
+
+    match kind {
+        FormKind::MigrateInit => {
+            let project = resolve(&text(0)?);
+            Ok((
+                Screen::MigrateProgress,
+                UiAction::RunMigrate(MigrateArgs::Init {
+                    project,
+                    force: flag(1),
+                }),
+            ))
+        }
+        FormKind::MigrateNew => {
+            let project = resolve(&text(0)?);
+            let name = text(1)?;
+            let author = optional(2);
+            let from_source = optional(3).map(|p| resolve(&p));
+            let from_target = optional(4).map(|p| resolve(&p));
+            if from_source.is_some() != from_target.is_some() {
+                return Err(
+                    "'From source description' and 'From target description' must be given \
+                     together"
+                        .to_string(),
+                );
+            }
+            Ok((
+                Screen::MigrateProgress,
+                UiAction::RunMigrate(MigrateArgs::New {
+                    project,
+                    name,
+                    author,
+                    from_source,
+                    from_target,
+                }),
+            ))
+        }
+        FormKind::MigrateUp => {
+            let project = resolve(&text(0)?);
+            let args = MigrateArgs::Up {
+                project,
+                continue_on_error: flag(1),
+            };
+            Ok((Screen::MigrateResolving { args }, UiAction::None))
+        }
+        FormKind::MigrateRollback | FormKind::MigrateDown => {
+            let project = resolve(&text(0)?);
+            let steps = match optional(1).as_deref() {
+                None | Some("") => 1,
+                Some(raw) => raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("'{}' must be a number", spec[1].label))?,
+            };
+            if steps == 0 {
+                return Err(format!("'{}' must be at least 1", spec[1].label));
+            }
+            let args = if matches!(kind, FormKind::MigrateRollback) {
+                MigrateArgs::Rollback { project, steps }
+            } else {
+                MigrateArgs::Down { project, steps }
+            };
+            Ok((Screen::MigrateResolving { args }, UiAction::None))
+        }
+        FormKind::MigrateStatus => {
+            let project = resolve(&text(0)?);
+            Ok((
+                Screen::MigrateProgress,
+                UiAction::RunMigrate(MigrateArgs::Status { project }),
+            ))
+        }
+        FormKind::MigrateLoad => {
+            let project = resolve(&text(0)?);
+            let schema = optional(1).map(|p| resolve(&p));
+            let args = MigrateArgs::Load { project, schema };
+            Ok((Screen::MigrateResolving { args }, UiAction::None))
+        }
+        FormKind::MigrateHistory => {
+            let project = resolve(&text(0)?);
+            Ok((
+                Screen::MigrateProgress,
+                UiAction::RunMigrate(MigrateArgs::History { project }),
+            ))
+        }
+        FormKind::Datasync => {
+            let source = resolve(&text(0)?);
+            let target = resolve(&text(1)?);
+            let output = resolve(&text(2)?);
+            let project = resolve(&text(3)?);
+            let table_prefix = optional(4);
+            Ok((
+                Screen::MigrateProgress,
+                UiAction::RunMigrate(MigrateArgs::Datasync {
+                    source,
+                    target,
+                    output,
+                    project,
+                    table_prefix,
+                }),
+            ))
+        }
+        FormKind::ConvertCsv => {
+            let source_csv = resolve(&text(0)?);
+            let table = resolve(&text(1)?);
+            let dest = resolve(&text(2)?);
+            Ok((
+                Screen::MigrateProgress,
+                UiAction::RunMigrate(MigrateArgs::ConvertCsv {
+                    source_csv,
+                    table,
+                    dest,
+                    confirm_complete: flag(3),
+                }),
+            ))
+        }
+        _ => unreachable!("non-migration forms never reach build_migrate"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,26 +1911,6 @@ mod tests {
         match ui.screen() {
             Screen::Form { error: Some(_), .. } => {}
             other => panic!("expected a form error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn live_menu_entries_are_placeholders() {
-        // Backup and Restore are real screens now; only Datasync and
-        // Migrations stay placeholders until their later tasks.
-        for (offset, name) in [(8usize, "Datasync"), (9, "Migrations")] {
-            let mut ui = UiState::new(Path::new(BASE));
-            for _ in 0..offset {
-                ui.handle(press(KeyCode::Down));
-            }
-            ui.handle(press(KeyCode::Enter));
-            match ui.screen() {
-                Screen::Placeholder { name: shown } => assert_eq!(*shown, name),
-                other => panic!("expected a placeholder, got {other:?}"),
-            }
-            // Any key returns to the menu.
-            ui.handle(press(KeyCode::Char('x')));
-            assert!(matches!(ui.screen(), Screen::Menu { .. }));
         }
     }
 
