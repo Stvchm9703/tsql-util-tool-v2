@@ -7,10 +7,6 @@ tasks:
     title: "Live CLI use cases: backup and restore"
     file: docs/tasks/T2/P5-A_live_cli_use_cases_backup_and_restore.mdx
     depends_on: [T2-P3A, T2-P4A, T1-P8A]
-  - id: T3-P4A
-    title: "Migration config, applied-state tracker and append-only history"
-    file: docs/tasks/T3/P4-A_migration_config_applied_state_tracker_and_append_only_history.mdx
-    depends_on: [T3-P3A, T2-P1A]
   - id: T3-P5A
     title: "Transactional apply (up) with bound staging and phase reports"
     file: docs/tasks/T3/P5-A_transactional_apply_up_with_bound_staging_and_phase_reports.mdx
