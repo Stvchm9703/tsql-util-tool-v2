@@ -12,6 +12,7 @@ pub mod prisma;
 pub mod restore;
 pub mod sql;
 pub mod template;
+pub mod tui;
 pub mod usecases;
 
 pub use description::*;

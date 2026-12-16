@@ -169,6 +169,15 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+
+    /// Interactive terminal UI for the offline (and, in later tasks, the
+    /// live and migration) commands.
+    Tui {
+        /// Project directory the TUI resolves relative input paths
+        /// against (default: the current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
 }
 
 /// Parse process arguments, run the requested command and return the exit
@@ -267,6 +276,16 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                     report.failed.len()
                 )))
             }
+        }
+        Command::Tui { project } => {
+            // The TUI is a library call (never a subprocess); the runtime
+            // is only needed for run_tui's async signature.
+            let dir = match project {
+                Some(dir) => dir,
+                None => std::env::current_dir()?,
+            };
+            tokio_runtime()?.block_on(crate::tui::run_tui(&dir))?;
+            Ok(())
         }
     }
 }
