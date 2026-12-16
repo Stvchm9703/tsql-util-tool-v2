@@ -1,0 +1,80 @@
+---
+id: T5-P2C
+taskNumber: 5
+phase: 2
+minor: "C"
+title: "Parallel datasync planning"
+---
+
+# Task 2.C — Parallel datasync planning
+
+## Objective
+
+`datasync` is offline (no database): it plans one bundle per table from two snapshot directories in a sequential loop. Run the per-table work (`plan_data_change` + `write_bundle`) on up to `jobs` worker threads, with output identical to a sequential run and all-or-nothing results.
+
+Depends on: T5-P1A.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/datasync_parallel.rs
+
+### Modify
+
+- src/usecases/migrate.rs (`run_datasync` ONLY)
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError>; // unchanged signature; uses args.jobs (from T5-P1A)
+```
+
+---
+
+## Required Behaviors
+
+- Validate everything up front, before any worker starts or any file is written: every selected table has a `[[data_tables]]` keys config (same error text as today), author resolved.
+- Versions are assigned from the table's position in the selected list exactly as today (`base + index`) **before** dispatch, so file names/versions do not depend on thread timing.
+- Up to `args.jobs` tables are planned and written concurrently on OS threads (`std::thread::scope` worker pool over a shared work index; `run_datasync` stays synchronous). No async, no DB.
+- Output lines (`wrote <path> (I insert(s), U update(s), S soft-delete(s))`) are printed in table order after all workers finish, identical to a sequential run.
+- All-or-nothing: if any table fails, stop dispatching, let in-flight workers finish, delete every bundle (SQL file + its `.data/` sidecar dir) written by THIS run, and return the first error in table order. No partial bundle set remains.
+- Memory: each worker keeps `plan_data_change`'s existing bounded behavior; do not hold all plans in memory at once.
+- `jobs = 1` is exactly the old behavior (plus the up-front validation and all-or-nothing cleanup).
+
+---
+
+## Implementation Constraints
+
+- No new crates. Confirm `plan_data_change` / `write_bundle` and their inputs are `Send`-safe for scoped threads; if a type is not, restructure minimally inside `run_datasync` and report it.
+- Do not touch src/cli.rs, src/usecases/live.rs, src/backup/, src/restore/, src/tui/, src/data/ (other builders own them in this wave; data/ is read-only for you).
+- Rust edition 2024; never log row values.
+
+---
+
+## Steps
+
+- [ ] Write the expected tests (synthetic snapshots + migrate project in a temp dir); confirm they fail.
+- [ ] Implement the scoped worker pool in `run_datasync`.
+- [ ] `cargo test --test datasync_parallel`, full `cargo test`, `cargo fmt --check`, clippy clean in touched files.
+- [ ] Commit, move this entry `active.yml` → `done.yml`.
+
+---
+
+## Expected Tests
+
+- datasync_parallel_output_is_deterministic: 3+ tables, jobs=1 vs jobs=3 → identical bundle file names, versions and contents.
+- datasync_failure_leaves_no_partial_bundles: one table fails mid-run with jobs=3 → Err, output dir contains no bundle from this run.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/usecases/migrate.rs tests/datasync_parallel.rs
+git commit -m "feat: plan datasync bundles on parallel worker threads"
+```

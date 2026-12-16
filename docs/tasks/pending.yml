@@ -1,1 +1,17 @@
-tasks: []
+tasks:
+  - id: T5-P2A
+    title: "Parallel backup table pull"
+    file: docs/tasks/T5/P2-A_parallel_backup_table_pull.mdx
+    depends_on: [T5-P1A]
+  - id: T5-P2B
+    title: "Restore data load with parallel workers"
+    file: docs/tasks/T5/P2-B_restore_data_load_with_parallel_workers.mdx
+    depends_on: [T5-P1A]
+  - id: T5-P2C
+    title: "Parallel datasync planning"
+    file: docs/tasks/T5/P2-C_parallel_datasync_planning.mdx
+    depends_on: [T5-P1A]
+  - id: T5-P3A
+    title: "Document parallel jobs and restore data load"
+    file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
+    depends_on: [T5-P2A, T5-P2B, T5-P2C]

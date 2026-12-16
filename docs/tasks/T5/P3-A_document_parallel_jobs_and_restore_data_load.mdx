@@ -1,0 +1,50 @@
+---
+id: T5-P3A
+taskNumber: 5
+phase: 3
+minor: "A"
+title: "Document parallel jobs and restore data load"
+---
+
+# Task 3.A — Document parallel jobs and restore data load
+
+## Objective
+
+Update the user-facing docs for `-j/--jobs` (backup, restore, datasync), the worker limit rule, and the new restore data-load phase.
+
+Depends on: T5-P2A, T5-P2B, T5-P2C.
+
+---
+
+## Target Files
+
+### Modify
+
+- readme.md
+- docs/rust-rewrite-usage.md
+- docs/migration-guide.md
+
+---
+
+## Required Behaviors
+
+- Command lines show `[-j|--jobs N]` on backup, restore, datasync and `[--skip-data]` on restore, matching `--help` output.
+- Explain: range 1..=max(1, floor(logical cores × 0.75)), default min(4, max); for backup/restore it is also the number of DB connections (load on the source/target server scales with it); datasync uses worker threads, no DB; `migrate up` stays single-connection by design (one transaction under one app lock).
+- Restore data load: complete snapshots only, only into tables created by this run, constraints disabled during load and re-checked after, `--skip-data` to opt out.
+- Synthetic examples only.
+
+---
+
+## Steps
+
+- [ ] Verify every flag against `--help`, update the three docs, `cargo test --test release_contract` still green.
+- [ ] Commit, move this entry `active.yml` → `done.yml`.
+
+---
+
+## Suggested Commit
+
+```bash
+git add readme.md docs/rust-rewrite-usage.md docs/migration-guide.md
+git commit -m "docs: document --jobs and restore data load"
+```

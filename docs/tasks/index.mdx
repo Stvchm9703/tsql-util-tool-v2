@@ -16,6 +16,8 @@ title: Task Board
 - T4-P5A → T4-P4A — release gate needs every command to exist
 - T3-P8A → T2-P5B — depends_on re-pointed: T2-P5A superseded by fix task T2-P5B
 - T4-P3A → T2-P5B — depends_on re-pointed: T2-P5A superseded by fix task T2-P5B
+- T5-P2A/B/C → T5-P1A — P1A owns all shared edits (cli.rs, live.rs args, signatures, tokio sync) so the P2 trio touch disjoint files
+- T5-P3A → T5-P2A/B/C — docs describe the finished --jobs and restore data-load behavior
 
 ## Issues Raised {#issues-raised}
 

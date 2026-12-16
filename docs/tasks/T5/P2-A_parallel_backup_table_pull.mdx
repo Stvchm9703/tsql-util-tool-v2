@@ -1,0 +1,83 @@
+---
+id: T5-P2A
+taskNumber: 5
+phase: 2
+minor: "A"
+title: "Parallel backup table pull"
+---
+
+# Task 2.A — Parallel backup table pull
+
+## Objective
+
+Make `backup` pull table data concurrently: up to `jobs` tables at a time, each on its own session (connection), each keeping today's bounded streaming discipline (DB row stream → 10,000-row batches → Parquet `.tmp` → atomic rename). Result must be identical to a sequential backup.
+
+Depends on: T5-P1A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/backup/mod.rs (the data loop only)
+- src/backup/parquet.rs (only if needed for the concurrency; keep `BATCH_ROWS` bounded streaming)
+- tests/backup_contract.rs (add the expected tests)
+
+---
+
+## Required Public APIs
+
+```rust
+// unchanged from T5-P1A
+pub async fn backup_database<S: DbSession>(sessions: &mut [S], dest: &Path, opts: &BackupOptions) -> Result<SnapshotManifest, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Catalog extraction / descriptions / `--emit-sql` stay on `sessions[0]`, unchanged.
+- Table data: up to `sessions.len()` tables stream concurrently, one table per session at a time; a session picks the next pending table when it finishes (work queue, not fixed partitioning).
+- Memory stays bounded: per in-flight table at most one `BATCH_ROWS` buffer → peak ≈ `jobs × BATCH_ROWS` rows. Never read a whole table into memory.
+- Manifest `tables` order and contents (row counts, sha256, paths) are **identical** to a sequential run regardless of completion order (sort back to description order).
+- Fail-fast: the first table error stops dispatching new tables, waits for or drops in-flight work, removes **every** `.tmp` file of this run, writes **no** manifest, and returns that error. (Same guarantee as T2-P3A: no manifest = no partial backup.)
+- `--table-prefix` and `--skip-data` behave as before. `jobs = 1` is exactly the old sequential behavior.
+
+---
+
+## Implementation Constraints
+
+- Concurrency model: concurrent futures over disjoint `&mut S` from the slice (e.g. `futures::stream::FuturesUnordered` with a shared work queue / index counter). Do NOT `tokio::spawn` generic sessions (native async-fn-in-trait futures are not provably `Send`). Offloading Parquet encoding to `spawn_blocking` is optional — only if it stays small and keeps memory bounded.
+- Note (document as a code comment, do not change): parallel connections do not give one point-in-time snapshot; neither did the sequential backup (no snapshot transaction). Unchanged guarantee.
+- Do not touch src/cli.rs, src/usecases/, src/restore/, src/migration/, src/tui/ (other builders own them in this wave).
+- Rust edition 2024; never log row values or credentials.
+
+---
+
+## Steps
+
+- [ ] Write the expected tests (FakeSession-based, several sessions); confirm they fail.
+- [ ] Implement the concurrent work queue.
+- [ ] `cargo test --test backup_contract`, then full `cargo test`, `cargo fmt --check`, clippy clean in touched files.
+- [ ] Commit, move this entry `active.yml` → `done.yml`.
+
+---
+
+## Expected Tests
+
+- parallel_backup_matches_sequential: same fixture with 1 session vs 3 sessions → identical manifest (order, row counts, sha256).
+- parallel_backup_failure_leaves_no_manifest_or_tmp: inject a stream error on one table with 3 sessions → Err, no `manifest.toml`, no `*.tmp` left under `data/`.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/backup tests/backup_contract.rs
+git commit -m "feat: pull backup tables in parallel with bounded memory"
+```

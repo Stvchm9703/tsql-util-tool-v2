@@ -1,1 +1,6 @@
-tasks: []
+tasks:
+  - id: T5-P1A
+    title: "Parallel jobs foundation: --jobs arg, worker limit and session fan-out"
+    file: docs/tasks/T5/P1-A_parallel_jobs_foundation.mdx
+    agent: builder
+    claimed: 2026-12-16

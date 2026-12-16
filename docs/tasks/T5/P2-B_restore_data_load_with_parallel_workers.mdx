@@ -1,0 +1,89 @@
+---
+id: T5-P2B
+taskNumber: 5
+phase: 2
+minor: "B"
+title: "Restore data load with parallel workers"
+---
+
+# Task 2.B — Restore data load with parallel workers
+
+## Objective
+
+`restore` currently recreates objects only — it loads no table data. Add a data-load phase: after objects are created, load each table's complete Parquet snapshot from the backup directory (`DESC-DIR/manifest.toml` + `data/*.parquet`) with chunked bound-parameter INSERTs, up to `jobs` tables concurrently (one session per table). This restores the original tool's goal "recover the data and DDL".
+
+Depends on: T5-P1A.
+
+---
+
+## Target Files
+
+### Create
+
+- src/restore/data.rs
+
+### Modify
+
+- src/restore/mod.rs (call the data phase; extend `RestoreReport`)
+- src/usecases/live.rs (print the data-load summary in `run_restore` ONLY)
+- src/migration/runner.rs (ONLY to widen visibility of an existing chunked-insert/staging helper to `pub(crate)` if you reuse it — no behavior change)
+- tests/restore_contract.rs (add the expected tests)
+
+---
+
+## Required Public APIs
+
+```rust
+// src/restore/data.rs
+pub(crate) async fn load_table_data<S: DbSession>(sessions: &mut [S], desc_dir: &Path, created_tables: &[String], manifest: &SnapshotManifest, strict: bool) -> Result<DataLoadReport, ToolError>;
+pub struct DataLoadReport { pub loaded: Vec<(String, u64)>, pub skipped: Vec<(String, String)>, pub failed: Vec<(String, String)> }
+```
+`RestoreReport` gains `pub data: Option<DataLoadReport>` (None when `load_data` is false or no `manifest.toml` exists).
+
+---
+
+## Required Behaviors
+
+- Runs only when `RestoreOptions.load_data` is true (default; `--skip-data` disables) and `DESC-DIR/manifest.toml` exists. No manifest → no data phase, no error.
+- **Safety: load ONLY into tables this restore run created successfully** (fresh, empty). Pre-existing tables or tables that failed to create are skipped with a reason — never mix restored rows into existing data. Never DELETE anything.
+- Only `complete` snapshots are loaded; `partial` snapshots are skipped with reason `partial snapshot (not loaded)`. Verify each Parquet file's sha256 against the manifest before loading; mismatch → that table fails.
+- FK ordering is made irrelevant: before loading, `ALTER TABLE [s].[t] NOCHECK CONSTRAINT ALL` on every table to be loaded; after all loads, `ALTER TABLE [s].[t] WITH CHECK CHECK CONSTRAINT ALL` on each so constraints are re-validated and trusted. A re-validation failure is reported as a failure for that table (it never silently leaves constraints untrusted). This also covers self-referencing and cyclic FKs.
+- Each table loads in its own transaction on its worker session: a failed table rolls back to empty. `IDENTITY_INSERT ON` only around tables with identity columns, and OFF afterwards (also on failure).
+- Bounded memory: read Parquet in record batches; INSERT in chunks with bound parameters only — rows per statement = `max(1, min(1000, 2000 / column_count))` (SQL Server's 2100-parameter and 1000-row VALUES limits). Never build SQL with literal row values.
+- Concurrency: up to `sessions.len()` tables at once (work queue), concurrent futures over disjoint `&mut S` (no `tokio::spawn` of generic sessions).
+- `--strict`: first data failure stops dispatching, finishes/rolls back in-flight tables, still runs constraint re-validation for tables already loaded, returns Err (non-zero exit). Non-strict: continue, report failures, exit non-zero if any table failed (same convention as objects).
+- `run_restore` prints after the object summary: `loaded N tables (R rows), S skipped, F failed` then one line per skipped/failed table with its reason. Never print row values or credentials.
+
+---
+
+## Implementation Constraints
+
+- Reuse the existing snapshot/manifest readers (src/data/, src/backup types) and, if suitable, the chunked bound-insert logic from `migration::runner` (widen to `pub(crate)` only).
+- Do not touch src/cli.rs, src/backup/, src/usecases/migrate.rs, src/tui/ (other builders own them in this wave).
+- Rust edition 2024; SQL Server 2017 compat 140 only.
+
+---
+
+## Steps
+
+- [ ] Write the expected tests (FakeSession recording executed SQL + bound params); confirm they fail.
+- [ ] Implement data.rs and wire it into restore and run_restore output.
+- [ ] `cargo test --test restore_contract`, full `cargo test`, `cargo fmt --check`, clippy clean in touched files.
+- [ ] Commit, move this entry `active.yml` → `done.yml`.
+
+---
+
+## Expected Tests
+
+- restore_loads_complete_snapshots_with_bound_chunks: rows inserted via bound params, chunk size respects the 2100-param limit, constraints disabled before and re-checked after.
+- restore_never_loads_into_preexisting_table: a table whose CREATE failed ("already exists") is skipped, no INSERT issued for it.
+- restore_skip_data_loads_nothing.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/restore src/usecases/live.rs src/migration/runner.rs tests/restore_contract.rs
+git commit -m "feat: restore table data from snapshots with parallel workers"
+```

@@ -1,0 +1,102 @@
+---
+id: T5-P1A
+taskNumber: 5
+phase: 1
+minor: "A"
+title: "Parallel jobs foundation: --jobs arg, worker limit and session fan-out"
+---
+
+# Task 1.A — Parallel jobs foundation: `--jobs` arg, worker limit and session fan-out
+
+## Objective
+
+Lay the shared groundwork for parallel data transfer: one `-j/--jobs N` argument on `backup`, `restore` and `datasync`, a single worker-limit rule (min 1, max = 75% of logical cores), opening N SQL Server sessions for the live commands, and changing the `backup_database` / `restore_descriptions` signatures to accept a slice of sessions. **Behavior stays sequential in this task** (only the first session is used); T5-P2A/B/C add the actual parallelism inside their own modules, so they can run concurrently without touching the same files.
+
+---
+
+## Target Files
+
+### Create
+
+- src/usecases/parallel.rs
+
+### Modify
+
+- src/usecases/mod.rs (`pub mod parallel;`)
+- src/cli.rs (`-j/--jobs` on backup, restore, datasync; `--skip-data` on restore)
+- src/usecases/live.rs (open `jobs` sessions; pass them through)
+- src/usecases/migrate.rs (`DatasyncArgs.jobs` field ONLY — do not change `run_datasync`'s loop)
+- src/backup/mod.rs (`BackupOptions.jobs` + slice-of-sessions signature ONLY — keep the sequential loop)
+- src/restore/mod.rs (`RestoreOptions { strict, load_data }` + slice-of-sessions signature ONLY — keep current behavior)
+- tests/backup_contract.rs, tests/restore_contract.rs (call-site updates ONLY)
+- Cargo.toml / Cargo.lock (enable tokio feature `sync` for `Semaphore`, used by T5-P2A/B)
+
+---
+
+## Required Public APIs
+
+```rust
+// src/usecases/parallel.rs
+pub fn logical_cores() -> usize;              // std::thread::available_parallelism(), fallback 1
+pub fn max_jobs() -> usize;                   // max(1, logical_cores() * 3 / 4)  (integer floor)
+pub fn default_jobs() -> usize;               // min(4, max_jobs())
+pub fn validate_jobs(n: usize) -> Result<usize, ToolError>; // 1..=max_jobs(), else Validation error
+
+// src/backup/mod.rs — sessions[0] is the catalog session; sessions.len() == jobs
+pub async fn backup_database<S: DbSession>(sessions: &mut [S], dest: &Path, opts: &BackupOptions) -> Result<SnapshotManifest, ToolError>;
+// src/restore/mod.rs
+pub async fn restore_descriptions<S: DbSession>(sessions: &mut [S], desc_dir: &Path, opts: &RestoreOptions) -> Result<RestoreReport, ToolError>;
+```
+
+CLI surface:
+```text
+backup  -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--skip-data] [--emit-sql] [-j|--jobs N]
+restore DESC-DIR [--strict] [--skip-data] [-j|--jobs N]
+datasync SOURCE TARGET -o OUTPUT [-C PROJECT] [--table-prefix PREFIX] [-j|--jobs N]
+```
+
+---
+
+## Required Behaviors
+
+- `--jobs` default = `default_jobs()` (min(4, max)). Allowed range is `1..=max_jobs()` where `max_jobs() = max(1, floor(logical_cores * 0.75))` — e.g. 12 logical cores → max 9; 1 core → max 1.
+- Out-of-range `--jobs` (0, or above max) is rejected by clap through a custom `value_parser` (usage error, exit 2) with the message: `--jobs must be between 1 and {max} (75% of {cores} logical cores)`.
+- `--jobs` help text states the range and that for `backup`/`restore` it is also the number of database connections opened.
+- `backup`/`restore` open exactly `jobs` sessions from the same env-resolved connection config (`session_from_env` logic, credentials never printed); if any session fails to open, the command fails with the usual safe error (no partial work).
+- `restore --skip-data` is plumbed as `RestoreOptions.load_data = false` (data loading itself arrives in T5-P2B; until then the flag is accepted and has no effect — say so in its help text: "skip loading table data from the backup's Parquet snapshots").
+- With any `jobs` value, behavior and output are byte-identical to today (sequential, first session only). All existing tests stay green.
+
+---
+
+## Implementation Constraints
+
+- No new crates except enabling tokio's `sync` feature. Use `std::thread::available_parallelism()` for cores.
+- `DbSession` uses native `async fn` in trait, so futures of generic `S` are not provably `Send`: do NOT design around `tokio::spawn` of generic sessions. Slices of sessions (`&mut [S]`) are the contract.
+- Do not touch src/tui/, src/migration/, or any `run_*` logic beyond the plumbing listed.
+- Rust edition 2024. SQL Server 2017 (compat 140) only. Never log credentials or row values.
+
+---
+
+## Steps
+
+- [ ] Write the unit tests in `src/usecases/parallel.rs` (`#[cfg(test)]`): bounds math for 1, 2, 4, 12 and 64 cores via a pure helper `max_jobs_for(cores)`; validate rejects 0 and max+1.
+- [ ] Implement parallel.rs, the clap `value_parser`, plumbing, signature changes and call-site test updates.
+- [ ] `cargo test` (all green, count >= 91 + new), `cargo fmt --check`, `cargo clippy --all-targets --all-features` (no new warnings in touched files).
+- [ ] Smoke: `backup --help` / `restore --help` / `datasync --help` show `-j, --jobs`; `datasync a b -o c --jobs 0` exits 2 with the range message.
+- [ ] Commit, then move this entry `active.yml` → `done.yml`.
+
+---
+
+## Expected Tests
+
+- max_jobs_bounds (pure helper over core counts)
+- validate_jobs_rejects_out_of_range
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/usecases src/cli.rs src/backup/mod.rs src/restore/mod.rs tests/backup_contract.rs tests/restore_contract.rs Cargo.toml Cargo.lock
+git commit -m "feat: add --jobs worker limit and session fan-out foundation"
+```
