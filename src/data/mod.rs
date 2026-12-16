@@ -3,8 +3,13 @@
 
 pub mod legacy_csv;
 pub mod manifest;
+pub mod plan;
 pub mod snapshot;
 
 pub use legacy_csv::convert_legacy_csv;
 pub use manifest::*;
+pub use plan::{
+    AuditClock, DataPlan, KeyValues, PlannedOp, SnapshotRef, SoftDeletePolicy, Stamp, TablePolicy,
+    plan_data_change,
+};
 pub use snapshot::{RowStream, TypedRow, TypedValue, open_table_rows, validate_snapshot};
