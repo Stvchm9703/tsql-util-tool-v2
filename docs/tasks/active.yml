@@ -1,6 +1,1 @@
-tasks:
-  - id: T5-P3A
-    title: "Document parallel jobs and restore data load"
-    file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
-    agent: master
-    claimed: 2026-12-16
+tasks: []

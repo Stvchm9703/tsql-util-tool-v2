@@ -143,3 +143,8 @@ tasks:
     file: docs/tasks/T5/P4-B_backup_restore_archive_wiring.mdx
     completed: 2026-12-16
     commit: d882f44
+  - id: T5-P3A
+    title: "Document parallel jobs and restore data load"
+    file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
+    completed: 2026-12-16
+    commit: 7f8688c
