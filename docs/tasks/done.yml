@@ -113,3 +113,8 @@ tasks:
     file: docs/tasks/T4/P5-A_compatibility_inventory_rollout_guide_and_release_gate.mdx
     completed: 2026-12-16
     commit: da34a51ae8bc0118bc3da9b4172fc4aecfa8c04c
+  - id: T5-P1A
+    title: "Parallel jobs foundation: --jobs arg, worker limit and session fan-out"
+    file: docs/tasks/T5/P1-A_parallel_jobs_foundation.mdx
+    completed: 2026-12-16
+    commit: 1310e34
