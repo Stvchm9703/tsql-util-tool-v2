@@ -1,0 +1,170 @@
+---
+id: T2-P5B
+taskNumber: 2
+phase: 5
+minor: "B"
+title: "fix_env_load_for_backup_restore"
+plan: "docs/superpowers/plans/2026-12-16-rust-live-database.md"
+resolves: T2-P5A-I1
+---
+
+# Task 5.B — fix_env_load_for_backup_restore
+
+## Objective
+
+Fix how `.env` is loaded for the live `backup`/`restore` commands. An unquoted `DATABASE_CONNECTION` value containing a space (the normal SQL Server form, `...;User Id=sa;...`) must load, and no `.env` failure may ever show up as the misleading `DATABASE_CONNECTION is not set`. After that, finish the remaining scope of T2-P5A, which this task supersedes: verification, fmt/clippy/test, commit, and the ledger move.
+
+**THE T2-P5A IMPLEMENTATION ALREADY EXISTS AS UNCOMMITTED WIP IN THE WORKING TREE. Do NOT start over and do NOT re-scaffold.** These files are already written, and `cargo build` plus the `--help` surfaces were already verified:
+
+- `src/usecases/live.rs` (untracked): the full backup/restore use cases with the exact spec signatures
+- `src/usecases/mod.rs`: `pub mod live;`
+- `src/cli.rs`: the Backup/Restore subcommands, plus a tokio runtime built inside `cli::run`
+- `Cargo.toml` / `Cargo.lock`: `dotenvy = "0.15.7"` (that is the only diff in these two files)
+
+Your job: apply the Solution below to `session_from_env` in `src/usecases/live.rs`, then run the verification, commit, and complete.
+
+---
+
+## Source Issue
+
+- Issue: T2-P5A-I1 — docs/issues/T2-P5A-I1.md
+- Affected task: T2-P5A — docs/tasks/T2/P5-A_live_cli_use_cases_backup_and_restore.mdx (its spec is still the authority for Required Public APIs, Required Behaviors and Implementation Constraints. Read it.)
+
+## Problem
+
+`session_from_env` runs `let _ = dotenvy::dotenv();` and then `env::var("DATABASE_CONNECTION")`. If `.env` contains `DATABASE_CONNECTION=Server=h,1433;User Id=sa;Password=p` (unquoted, with a space), the command fails with `DATABASE_CONNECTION is not set (export it or add it to .env)`. That is false: the variable is in `.env`. The quoted form and space-free values work. python-dotenv, used by the tool being ported, accepts the unquoted form.
+
+## Root Cause
+
+This was confirmed against the dotenvy 0.15.7 source (`src/parse.rs`, `src/iter.rs`, `src/errors.rs`):
+
+1. In `parse_value`, an unquoted space or tab sets `expecting_end = true`. Any later character other than space, tab or `#` then returns `Error::LineParse(line, index)`. So `k=v w` is a hard parse error by design.
+2. `Iter::load` runs `for item in self { let (key, value) = item?; ... }`. It stops at the first bad line. That line and every line after it are never set; only earlier lines were already applied.
+3. `let _ = dotenvy::dotenv();` throws that `Err` away, so `env::var` fails and the code reports the generic "not set" message.
+4. Extra hazard: `Error::LineParse`'s `Display` is `Error parsing line: '<raw line>', ...`. It echoes the whole raw `.env` line, including the password. **Printing the dotenvy error verbatim (for example `format!("{e}")` or `{e:?}`) would leak credentials and is forbidden.**
+
+## Solution
+
+Change only how `session_from_env` gets the connection string, in `src/usecases/live.rs`. Combine options (a) and (b): read the value leniently when it can be recovered, and give an accurate error when it cannot. Never print the dotenvy error text.
+
+1. Replace `let _ = dotenvy::dotenv();` with a match that only records whether `.env` failed to *parse*:
+   ```rust
+   let env_parse_failed = matches!(dotenvy::dotenv(), Err(dotenvy::Error::LineParse(..)));
+   ```
+   A missing or unreadable `.env` stays best-effort and silent, as it is today.
+2. If `env::var("DATABASE_CONNECTION")` is `Ok`, use it. The real environment, and lines dotenvy loaded before the bad one, still win, as before.
+3. Otherwise, if `env_parse_failed`, do a lenient single-variable fallback:
+   - Find the `.env` file the same way dotenvy does: `env::current_dir()` and then its ancestors, taking the first `dir.join(".env")` that `is_file()`.
+   - Read it with `fs::read_to_string`. Any error means "not found".
+   - Pass the contents to a small **pure** helper, `fn dotenv_value_lenient(contents: &str, key: &str) -> Option<String>`, with python-dotenv-like rules. For each line, `trim()` it. Skip empty lines and lines starting with `#`. Strip an optional leading `export `. `split_once('=')`, then match `k.trim() == key`. For the value: `trim()` it. If it starts and ends with the same quote (`"` or `'`, length >= 2), strip the quotes and keep the inside verbatim. Otherwise cut at the first whitespace-preceded `#` (an inline comment, the python-dotenv rule `\s+#.*`) and `trim()`. Return the **first** match, the same first-wins rule as dotenvy.
+   - If it returns `Some(v)`, use `v`. Print no warning: the file is valid by python-dotenv rules.
+4. If the fallback finds nothing (or `.env` parsed fine and the variable is simply absent), return `ToolError::Validation` with an accurate message:
+   - parse failed: `DATABASE_CONNECTION is not set and .env could not be parsed (a value contains an unquoted space or other unsupported syntax); wrap the value in double quotes, e.g. DATABASE_CONNECTION="Server=host,1433;User Id=...;Password=..."`. This message is static: no file contents, no line text, no dotenvy `Display`.
+   - parse fine: keep the existing `DATABASE_CONNECTION is not set (export it or add it to .env)`.
+5. Update the `session_from_env` doc comment and the module doc line ("loaded best-effort with `dotenvy`") so they describe the lenient fallback. Keep the rest of the WIP as it is.
+6. Add a small `#[cfg(test)] mod tests` at the bottom of `src/usecases/live.rs` that covers `dotenv_value_lenient` only (pure, no DB, no env mutation). Use the issue's matrix rows plus quoting, a comment, `export`, and a missing key; see Expected Tests.
+
+No new dependencies. Do not change `cli.rs` unless clippy forces it. Do not change `SqlServerConfig` or any other module.
+
+## Recommendation
+
+- Never format third-party parser errors that can contain secrets. Map them to static messages, as this fix does with `LineParse`.
+- dotenvy also performs `$VAR` substitution in unquoted and double-quoted values. A password containing `$` is silently changed when dotenvy parses the line successfully. Users should single-quote such values. Record this as a compatibility note in the later rollout guide (T4-P5A). It is out of scope here.
+- If more env-driven settings are added later, move `.env` handling into one small shared helper (for example in `usecases`) so the TUI (T4-P3A) reuses the same lenient behavior instead of calling `dotenvy::dotenv()` again.
+
+---
+
+## Target Files
+
+### Create
+
+- none (`src/usecases/live.rs` already exists as uncommitted WIP; it is still untracked and gets added by the commit below)
+
+### Modify
+
+- src/usecases/live.rs (`session_from_env`, new `dotenv_value_lenient` helper, doc comments, `#[cfg(test)]` module)
+- src/usecases/mod.rs (WIP already done; commit only)
+- src/cli.rs (WIP already done; commit only)
+- Cargo.toml / Cargo.lock (WIP already done, dotenvy 0.15.7; commit only)
+
+---
+
+## Required Public APIs
+
+Unchanged from T2-P5A, already present in the WIP:
+
+```rust
+// usecases/live.rs
+pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>;
+pub async fn run_restore(desc_dir: &Path, strict: bool) -> Result<RestoreReport, ToolError>;
+// private helper (new)
+fn dotenv_value_lenient(contents: &str, key: &str) -> Option<String>;
+```
+
+---
+
+## Required Behaviors
+
+- All T2-P5A Required Behaviors keep holding (summary lines, non-zero exit on failures, `--strict`, no password or connection string in stderr on bad credentials).
+- With `DATABASE_CONNECTION` unset and run from the `.env` directory, `tsql-util backup -o out` gives:
+
+| `.env` content | expected output |
+| --- | --- |
+| `DATABASE_CONNECTION=x` | `connection string: missing Server` |
+| `DATABASE_CONNECTION=UserId=sa` | `connection string: missing Server` |
+| `DATABASE_CONNECTION=Server=x;Password=p` | `connection string: missing User Id` |
+| `DATABASE_CONNECTION="User Id=sa;Password=p"` | `connection string: missing Server` |
+| `DATABASE_CONNECTION=User Id=sa` | `connection string: missing Server` (now loads) |
+| `DATABASE_CONNECTION=Server=h,1433;User Id=sa;Password=p` | a connect/login error (now loads), never `is not set`, and no `p` password or full string in stderr |
+
+- A `.env` that dotenvy rejects and that has no recoverable `DATABASE_CONNECTION` line gives the parse-failure message from Solution step 4, never the plain "is not set" message.
+- A real exported `DATABASE_CONNECTION` still wins over `.env`.
+
+---
+
+## Implementation Constraints
+
+- Everything in T2-P5A's Implementation Constraints applies.
+- **Parallel builder:** another builder (T3-P6A) is finishing `src/migration/rollback.rs` and `tests/migration_down.rs` in this same checkout, with uncommitted changes in `src/migration/{history,mod,runner}.rs`. Do NOT touch, format or stage anything under `src/migration/` or `tests/`. Do NOT run plain `cargo fmt`, because it rewrites every file. Format only your files with `rustfmt --edition 2024 src/usecases/live.rs src/usecases/mod.rs src/cli.rs`. Use `cargo fmt --check` only as a read-only check, and if it reports diffs only in T3-P6A's files, note that and move on.
+- If `cargo clippy`/`cargo test` fails *only* because of T3-P6A's in-progress files, do not fix them. Report it, and confirm that your own files are warning-free and your unit tests pass (`cargo test --lib usecases::live`).
+- Cargo commands may wait on the build lock; that is expected. If git reports `index.lock exists`, wait about 10s and retry.
+- Never print, log, or put into an error any `.env` content or dotenvy error `Display`.
+
+---
+
+## Steps
+
+- [ ] Read this file, docs/issues/T2-P5A-I1.md, the T2-P5A spec, and the current `src/usecases/live.rs` WIP.
+- [ ] Implement Solution steps 1–6 in `src/usecases/live.rs`.
+- [ ] `cargo build`; `cargo run -- backup --help`; `cargo run -- restore --help`.
+- [ ] Reproduce the 6-row matrix above from a temp directory containing only `.env` (run the built binary `target/debug/tsql-util(.exe)` with `DATABASE_CONNECTION` unset), plus one rejected-`.env`-without-the-key case. Confirm the outputs.
+- [ ] Wrong-password run: exit code != 0 and neither the password nor the connection string appears in stderr.
+- [ ] `rustfmt --edition 2024 src/usecases/live.rs src/usecases/mod.rs src/cli.rs`; `cargo fmt --check`; `cargo clippy --all-targets --all-features`; `cargo test`.
+- [ ] Commit only the listed paths: `git add src/usecases src/cli.rs Cargo.toml Cargo.lock && git commit -m "feat: expose live backup and restore CLI"`. Run `git status --short` first and make sure nothing else is staged.
+- [ ] Move this task's entry (T2-P5B) from `active.yml` to `done.yml` (task-management Op 4) with `completed: 2026-12-16` and `commit:` hash. Use a precise string edit; never rewrite the whole ledger.
+
+---
+
+## Expected Tests
+
+- Manual matrix (Required Behaviors table): rows 5 and 6 now load; no row prints `DATABASE_CONNECTION is not set`.
+- Rejected `.env` without a `DATABASE_CONNECTION` line gives the parse-failure message.
+- Wrong password gives exit != 0, with no password and no connection string in stderr.
+- Unit tests in `src/usecases/live.rs` for `dotenv_value_lenient`:
+  - `DATABASE_CONNECTION=Server=h,1433;User Id=sa;Password=p` → `Server=h,1433;User Id=sa;Password=p`
+  - `DATABASE_CONNECTION=User Id=sa` → `User Id=sa`
+  - `DATABASE_CONNECTION="User Id=sa;Password=p"` → unquoted inner value
+  - `export DATABASE_CONNECTION='a b'` → `a b`
+  - `# comment` lines and other keys skipped; first occurrence wins
+  - `DATABASE_CONNECTION=a b # note` → `a b`
+  - missing key → `None`
+- `cargo fmt --check`, `cargo clippy --all-targets --all-features`, `cargo test` (all green, or failures attributable solely to T3-P6A's in-progress files, reported)
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/usecases src/cli.rs Cargo.toml Cargo.lock
+git commit -m "feat: expose live backup and restore CLI"
+```

@@ -3,8 +3,9 @@ issues:
     task: T2-P5A
     title: ".env load silently aborts on unquoted values containing spaces (dotenvy)"
     file: docs/issues/T2-P5A-I1.md
-    status: open
+    status: resolving
     created: 2026-12-16
     agent: builder
     model: glm-5.3
     effort: standard
+    fix_task: T2-P5B

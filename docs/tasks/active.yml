@@ -1,6 +1,11 @@
 tasks:
-  - id: T3-P6A
-    title: "Exact and logical down"
-    file: docs/tasks/T3/P6-A_exact_and_logical_down.mdx
+  - id: T2-P5B
+    title: "fix_env_load_for_backup_restore"
+    file: docs/tasks/T2/P5-B_fix_env_load_for_backup_restore.mdx
+    agent: builder
+    claimed: 2026-12-16
+  - id: T3-P7A
+    title: "Local diagnostics and best-effort failure history"
+    file: docs/tasks/T3/P7-A_local_diagnostics_and_best_effort_failure_history.mdx
     agent: builder
     claimed: 2026-12-16

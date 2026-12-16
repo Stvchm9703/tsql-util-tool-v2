@@ -75,3 +75,9 @@ tasks:
     file: docs/tasks/T3/P5-A_transactional_apply_up_with_bound_staging_and_phase_reports.mdx
     completed: 2026-12-16
     commit: 8856028
+
+  - id: T3-P6A
+    title: "Exact and logical down"
+    file: docs/tasks/T3/P6-A_exact_and_logical_down.mdx
+    completed: 2026-12-16
+    commit: d0a6d1f
