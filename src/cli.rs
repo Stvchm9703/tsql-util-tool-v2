@@ -1,7 +1,8 @@
-//! Thin Clap CLI for the offline commands.
+//! Thin Clap CLI for the offline and live commands.
 //!
 //! This module only parses arguments and dispatches to
-//! [`crate::usecases::offline`]; no business logic lives here.
+//! [`crate::usecases::offline`] / [`crate::usecases::live`]; no business
+//! logic lives here.
 //!
 //! Intentional differences vs the Python CLI
 //! (`C:\repos\tsql-util-tool-source\src\tsql_util\cli.py`):
@@ -24,6 +25,16 @@
 //!    scaffolded instead.
 //! 5. Exit codes: 0 success, 1 runtime error (printed as `error: ...` on
 //!    stderr), 2 usage error (Clap's default, matching argparse).
+//! 6. `backup`/`restore` (live commands) take no credentials on the
+//!    command line: the connection comes from the `DATABASE_CONNECTION`
+//!    environment variable (optionally via `.env`, loaded with
+//!    `dotenvy`), and no error path echoes the connection string or
+//!    password. The Tokio runtime is built inside this module (only for
+//!    the live commands) so `main` stays synchronous.
+//! 7. The Rust backup stack aborts on the first failing object, so
+//!    `backup` reports `(0 failed)` on success and exits non-zero on any
+//!    object failure; see `usecases::live` for the remaining
+//!    intentional differences vs the Python `backup`/`restore`.
 
 use std::fs;
 use std::io::Write as _;
@@ -32,7 +43,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::error::ToolError;
-use crate::usecases::offline;
+use crate::usecases::{live, offline};
 
 /// Offline T-SQL description, diff and generation tooling.
 #[derive(Parser)]
@@ -119,6 +130,45 @@ enum Command {
         /// Target description directory.
         target: PathBuf,
     },
+
+    /// Back up a live SQL Server database into a description tree plus
+    /// complete, validated Parquet snapshots.
+    Backup {
+        /// Directory to write the backup into (created if missing).
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Database to back up; overrides the connection string's
+        /// database. Credentials come from DATABASE_CONNECTION only.
+        #[arg(long)]
+        db_name: Option<String>,
+
+        /// Dump only tables whose `schema.name` or bare name starts with
+        /// this prefix (descriptions still cover every table).
+        #[arg(long)]
+        table_prefix: Option<String>,
+
+        /// Description-only backup: write the TOML tree but no data files
+        /// and no manifest.toml.
+        #[arg(long)]
+        skip_data: bool,
+
+        /// Also export formatted .sql sidecars under <output>/sql/.
+        #[arg(long)]
+        emit_sql: bool,
+    },
+
+    /// Recreate the objects of a description directory in the live
+    /// database, in dependency order.
+    Restore {
+        /// Description directory (as produced by `backup` or `parse`).
+        desc_dir: PathBuf,
+
+        /// Abort at the first failing object instead of collecting
+        /// failures.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 /// Parse process arguments, run the requested command and return the exit
@@ -188,5 +238,45 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             Ok(())
         }
         Command::VersionCheck { source, target } => offline::version_check(&source, &target),
+        Command::Backup {
+            output,
+            db_name,
+            table_prefix,
+            skip_data,
+            emit_sql,
+        } => {
+            let args = live::BackupArgs {
+                output,
+                db_name,
+                table_prefix,
+                skip_data,
+                emit_sql,
+            };
+            tokio_runtime()?.block_on(live::run_backup(args))?;
+            Ok(())
+        }
+        Command::Restore { desc_dir, strict } => {
+            let report = tokio_runtime()?.block_on(live::run_restore(&desc_dir, strict))?;
+            if report.failed.is_empty() {
+                Ok(())
+            } else {
+                // Non-strict collected failures: the printed report lists
+                // them; the exit code must still report the failure.
+                Err(ToolError::Db(format!(
+                    "{} object(s) failed to restore",
+                    report.failed.len()
+                )))
+            }
+        }
     }
+}
+
+/// Build the Tokio runtime for the live commands.
+///
+/// `main` stays synchronous, so the runtime is constructed here — inside
+/// `cli::run`, as the task spec allows — and only when a live command
+/// actually runs.
+fn tokio_runtime() -> Result<tokio::runtime::Runtime, ToolError> {
+    tokio::runtime::Runtime::new()
+        .map_err(|e| ToolError::Other(format!("cannot start the tokio runtime: {e}")))
 }
