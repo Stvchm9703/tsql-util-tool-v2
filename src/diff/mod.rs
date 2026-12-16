@@ -3,5 +3,7 @@
 //! `version-check`.
 
 mod changes;
+pub mod emit;
 
 pub use changes::{ObjectKind, SchemaChange, check_description_versions, diff_dirs, diff_sets};
+pub use emit::emit_schema_sql;
