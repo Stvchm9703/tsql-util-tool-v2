@@ -43,4 +43,8 @@ tasks:
     title: "Snapshot manifest and complete Parquet backup with SQL export"
     file: docs/tasks/T2/P3-A_snapshot_manifest_and_complete_parquet_backup_with_sql_export.mdx
     completed: 2026-12-16
+  - id: T3-P1A
+    title: "Validated complete and partial data snapshots with legacy conversion"
+    file: docs/tasks/T3/P1-A_validated_complete_and_partial_data_snapshots_with_legacy_conversion.mdx
+    completed: 2026-12-16
 
