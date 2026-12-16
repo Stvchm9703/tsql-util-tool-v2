@@ -6,6 +6,7 @@ pub mod db;
 pub mod description;
 pub mod diff;
 pub mod error;
+pub mod migration;
 pub mod prisma;
 pub mod restore;
 pub mod sql;

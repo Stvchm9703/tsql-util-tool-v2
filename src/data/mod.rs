@@ -2,6 +2,7 @@
 //! the backup and data-migration plans.
 
 pub mod adapters;
+pub mod bundle;
 pub mod legacy_csv;
 pub mod manifest;
 pub mod plan;
