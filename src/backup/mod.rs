@@ -1,5 +1,204 @@
-//! Live SQL Server backup: catalog extraction into a [`DescriptionSet`].
+//! Live SQL Server backup: catalog extraction into a [`DescriptionSet`] and
+//! complete, validated Parquet snapshots published atomically.
 
 mod extract;
+mod parquet;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::data::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+use crate::db::DbSession;
+use crate::description::{DescriptionSet, Engine, write_description};
+use crate::error::ToolError;
+use crate::sql::format::format_sql_or_original;
 
 pub use extract::extract_descriptions;
+
+/// Options of [`backup_database`].
+#[derive(Debug, Clone)]
+pub struct BackupOptions {
+    /// Description-only backup: no data files and no `manifest.toml`.
+    pub skip_data: bool,
+    /// Dump only tables whose `schema.name` or bare name starts with this
+    /// prefix (case-insensitive); empty selects every table.
+    pub table_prefix: String,
+    /// Also write formatted `.sql` sidecars under `<dest>/sql/`.
+    pub emit_sql: bool,
+    /// Database name of the backup (recorded with the backup run).
+    pub db_name: String,
+}
+
+/// Back up the live database behind `session` into `dest`.
+///
+/// The canonical TOML description tree is written first. Unless
+/// [`BackupOptions::skip_data`] is set, every selected table is then streamed
+/// to `<dest>/data/<schema>.<table>.parquet` through a temp file, validated
+/// (row count + SHA-256), renamed into place, and recorded as a `complete`
+/// manifest entry. `manifest.toml` is written — atomically, after a
+/// temp+rename — only after ALL selected tables succeeded, so an interrupted
+/// backup leaves no complete manifest behind. With
+/// [`BackupOptions::emit_sql`] each object's definition is additionally
+/// exported as a formatted `<dest>/sql/<schema>.<name>.sql` sidecar; the
+/// description TOML always keeps the raw SQL text.
+///
+/// Tables are dumped one by one outside a single snapshot transaction, so the
+/// manifest records `consistency = "per-table"`.
+pub async fn backup_database(
+    session: &mut impl DbSession,
+    dest: &Path,
+    opts: &BackupOptions,
+) -> Result<SnapshotManifest, ToolError> {
+    fs::create_dir_all(dest)?;
+    let set = extract_descriptions(session).await?;
+    // The description tree is the canonical record; raw SQL bodies are kept
+    // byte-for-byte by the writer.
+    write_description(dest, &set)?;
+    let engine = set.engine()?;
+
+    if opts.emit_sql {
+        emit_sql_sidecars(dest, &set, &engine)?;
+    }
+
+    let meta = set.meta.clone().unwrap_or_default();
+    let mut manifest = SnapshotManifest {
+        snapshot_format_version: 1,
+        engine: meta.engine.clone(),
+        dialect: meta.dialect.clone(),
+        tables: Vec::new(),
+    };
+
+    if opts.skip_data {
+        // Descriptions only: no data files and no complete manifest entries.
+        return Ok(manifest);
+    }
+
+    fs::create_dir_all(dest.join("data"))?;
+    for table in &set.tables {
+        if !matches_table_prefix(&opts.table_prefix, &table.schema, &table.name) {
+            continue;
+        }
+        let label = format!("{}.{}", table.schema, table.name);
+        let rel = format!("data/{label}.parquet");
+        let final_path: PathBuf = dest.join(&rel);
+        let tmp_path: PathBuf = dest.join(format!("{rel}.tmp"));
+        let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let sql = select_sql(&table.schema, &table.name, &columns);
+
+        let mut stream = session.stream_rows(&sql);
+        let dumped = parquet::write_table_parquet(&label, &columns, &tmp_path, &mut stream).await;
+        let (row_count, sha256) = match dumped {
+            Ok(v) => v,
+            Err(e) => {
+                // Never leave a half-written temp file or mark anything done.
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        fs::rename(&tmp_path, &final_path)?;
+        manifest.tables.push(TableSnapshot {
+            table: label,
+            mode: SnapshotMode::Complete,
+            format: SnapshotFormat::Parquet,
+            path: rel,
+            row_count,
+            sha256,
+        });
+    }
+
+    write_manifest(dest, &manifest)?;
+    Ok(manifest)
+}
+
+/// Write `manifest.toml` atomically: content to a temp file, then rename.
+fn write_manifest(dest: &Path, manifest: &SnapshotManifest) -> Result<(), ToolError> {
+    /// Serialized manifest document; `consistency` records that tables were
+    /// dumped per-table, not inside one snapshot transaction.
+    #[derive(Serialize)]
+    struct ManifestDoc {
+        snapshot_format_version: u32,
+        engine: String,
+        dialect: String,
+        consistency: String,
+        tables: Vec<TableSnapshot>,
+    }
+
+    let doc = ManifestDoc {
+        snapshot_format_version: manifest.snapshot_format_version,
+        engine: manifest.engine.clone(),
+        dialect: manifest.dialect.clone(),
+        consistency: "per-table".to_string(),
+        tables: manifest.tables.clone(),
+    };
+    let text = toml::to_string(&doc).map_err(|e| ToolError::Toml(e.to_string()))?;
+    let tmp = dest.join("manifest.toml.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, dest.join("manifest.toml"))?;
+    Ok(())
+}
+
+/// Export every module body (views, procedures, functions) as a formatted
+/// `.sql` sidecar. On formatter failure the file keeps the entire raw
+/// definition and a warning goes to stderr; the TOML always keeps raw SQL.
+fn emit_sql_sidecars(dest: &Path, set: &DescriptionSet, engine: &Engine) -> Result<(), ToolError> {
+    let sql_dir = dest.join("sql");
+    fs::create_dir_all(&sql_dir)?;
+    let objects: Vec<(&str, &str, &str)> = set
+        .views
+        .iter()
+        .map(|v| (v.schema.as_str(), v.name.as_str(), v.body.as_str()))
+        .chain(
+            set.procedures
+                .iter()
+                .map(|p| (p.schema.as_str(), p.name.as_str(), p.body.as_str())),
+        )
+        .chain(
+            set.functions
+                .iter()
+                .map(|f| (f.schema.as_str(), f.name.as_str(), f.body.as_str())),
+        )
+        .collect();
+    for (schema, name, body) in objects {
+        let formatted = format_sql_or_original(body, engine)?;
+        if let Some(warning) = &formatted.warning {
+            eprintln!("warning: {schema}.{name}: {warning}");
+        }
+        fs::write(sql_dir.join(format!("{schema}.{name}.sql")), &formatted.sql)?;
+    }
+    Ok(())
+}
+
+/// Case-insensitive prefix filter matching `schema.name` or the bare name.
+fn matches_table_prefix(prefix: &str, schema: &str, name: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let p = prefix.to_ascii_lowercase();
+    if name.to_ascii_lowercase().starts_with(&p) {
+        return true;
+    }
+    format!("{schema}.{name}")
+        .to_ascii_lowercase()
+        .starts_with(&p)
+}
+
+/// Bracket-quote one identifier; `]` is escaped as `]]`.
+fn quote_ident(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+/// Read-only column selection for one table.
+fn select_sql(schema: &str, name: &str, columns: &[String]) -> String {
+    let list = columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT {list} FROM {}.{}",
+        quote_ident(schema),
+        quote_ident(name)
+    )
+}

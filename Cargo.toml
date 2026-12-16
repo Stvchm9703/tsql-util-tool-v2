@@ -16,6 +16,9 @@ futures = "0.3.34"
 tiberius = { version = "0.13", default-features = false, features = ["tds73"] }
 minijinja = { version = "3.1.0", features = ["serde"] }
 regex = "1.13.2"
+arrow = "60.2.0"
+sha2 = "0.11.3"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
 
 [features]
 live-tests = []
