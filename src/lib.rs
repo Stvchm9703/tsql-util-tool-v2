@@ -5,5 +5,6 @@ pub mod description;
 pub mod diff;
 pub mod error;
 pub mod sql;
+pub mod template;
 
 pub use description::*;
