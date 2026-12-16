@@ -11,7 +11,10 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use super::state::{FieldValue, FormKind, MENU_ITEMS, Screen, UiState};
+use super::state::{
+    BackupOutcome, ConnectionSummary, FieldValue, FormKind, MENU_ITEMS, RestoreArgs,
+    RestoreOutcome, Screen, UiState,
+};
 
 /// Render the current screen: the main content plus a one-line key hint.
 pub fn draw(frame: &mut Frame, state: &UiState) {
@@ -34,6 +37,35 @@ pub fn draw(frame: &mut Frame, state: &UiState) {
         Screen::Running { title } => draw_running(frame, rows[0], title),
         Screen::Result { ok, message } => draw_result(frame, rows[0], *ok, message),
         Screen::Placeholder { name } => draw_placeholder(frame, rows[0], name),
+        Screen::BackupProgress { summary } => draw_live_progress(
+            frame,
+            rows[0],
+            " Backup ",
+            "Backing up the live database...",
+            summary.as_ref(),
+        ),
+        Screen::BackupResult { outcome } => draw_backup_result(frame, rows[0], outcome),
+        Screen::RestoreConfirm {
+            args,
+            typed,
+            summary,
+            error,
+        } => draw_restore_confirm(
+            frame,
+            rows[0],
+            args,
+            typed,
+            summary.as_ref(),
+            error.as_deref(),
+        ),
+        Screen::RestoreProgress { summary } => draw_live_progress(
+            frame,
+            rows[0],
+            " Restore ",
+            "Restoring objects into the live database...",
+            summary.as_ref(),
+        ),
+        Screen::RestoreResult { outcome } => draw_restore_result(frame, rows[0], outcome),
     }
     frame.render_widget(
         Paragraph::new(footer_hint(state.screen())).style(Style::new().add_modifier(Modifier::DIM)),
@@ -190,6 +222,209 @@ fn draw_placeholder(frame: &mut Frame, area: Rect, name: &str) {
     );
 }
 
+/// The connection-summary lines shared by the live screens. The summary
+/// is parsed from the connection string only; the password is not part
+/// of it and can never appear here.
+fn summary_lines(summary: Option<&Result<ConnectionSummary, String>>) -> Vec<Line<'static>> {
+    match summary {
+        None => vec![Line::from(Span::styled(
+            "(reading connection settings...)",
+            Style::new().fg(Color::DarkGray),
+        ))],
+        Some(Ok(info)) => vec![
+            Line::from(format!(
+                "Target server  : {} (port {})",
+                info.server, info.port
+            )),
+            Line::from(format!("Target database: {}", info.database)),
+            Line::from("The password is never displayed."),
+        ],
+        Some(Err(message)) => vec![Line::from(Span::styled(
+            format!("connection settings: {message}"),
+            Style::new().fg(Color::Red),
+        ))],
+    }
+}
+
+fn draw_live_progress(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    what: &str,
+    summary: Option<&Result<ConnectionSummary, String>>,
+) {
+    let mut lines = vec![Line::from(what), Line::from("")];
+    lines.extend(summary_lines(summary));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Esc: cancel",
+        Style::new().fg(Color::Red),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(title))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_restore_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    args: &RestoreArgs,
+    typed: &str,
+    summary: Option<&Result<ConnectionSummary, String>>,
+    error: Option<&str>,
+) {
+    let mut lines = vec![
+        Line::from(format!(
+            "Description directory: {}",
+            args.desc_dir.display()
+        )),
+        Line::from(format!(
+            "Strict: {}",
+            if args.strict {
+                "yes (abort on the first failing object)"
+            } else {
+                "no (collect failures and continue)"
+            }
+        )),
+        Line::from(""),
+    ];
+    lines.extend(summary_lines(summary));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Objects are CREATED on the target database listed above. Restore is NOT atomic: objects created before a failure remain created.",
+        Style::new().fg(Color::Yellow),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(
+        "type `yes` and press Enter to confirm  (typed: {typed}_)"
+    )));
+    if let Some(error) = error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::new().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Esc: cancel - NO database connection is made",
+        Style::new().fg(Color::Red),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Restore - confirm "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_backup_result(frame: &mut Frame, area: Rect, outcome: &BackupOutcome) {
+    let mut lines = Vec::new();
+    match outcome {
+        BackupOutcome::Cancelled => {
+            lines.push(Line::from(Span::styled(
+                "backup cancelled",
+                Style::new().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(
+                "no complete manifest was written (the manifest is published only after every selected table succeeded)",
+            ));
+        }
+        BackupOutcome::Failed(message) => {
+            lines.push(Line::from(Span::styled(
+                format!("backup failed: {message}"),
+                Style::new().fg(Color::Red),
+            )));
+        }
+        BackupOutcome::Complete(success) => {
+            lines.push(Line::from(Span::styled(
+                "backup complete",
+                Style::new().fg(Color::Green),
+            )));
+            match &success.manifest_path {
+                Some(path) => lines.push(Line::from(format!("manifest: {}", path.display()))),
+                None => lines.push(Line::from(
+                    "descriptions only: no manifest was written (skip data)",
+                )),
+            }
+            for (name, mode, rows) in &success.tables {
+                lines.push(Line::from(format!("table {name}: {mode}, {rows} rows")));
+            }
+            for warning in &success.warnings {
+                lines.push(Line::from(Span::styled(
+                    format!("warning: {warning}"),
+                    Style::new().fg(Color::Yellow),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("press any key to return to the menu"));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Backup result "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_restore_result(frame: &mut Frame, area: Rect, outcome: &RestoreOutcome) {
+    let mut lines = Vec::new();
+    match outcome {
+        RestoreOutcome::Cancelled => {
+            lines.push(Line::from(Span::styled(
+                "restore cancelled",
+                Style::new().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(
+                "restore is not atomic: objects created before the cancel remain created",
+            ));
+        }
+        RestoreOutcome::Failed(message) => {
+            lines.push(Line::from(Span::styled(
+                format!("restore failed: {message}"),
+                Style::new().fg(Color::Red),
+            )));
+            lines.push(Line::from(
+                "restore is not atomic: objects created before the failure remain created",
+            ));
+        }
+        RestoreOutcome::Complete { created, failed } => {
+            let style = if failed.is_empty() {
+                Style::new().fg(Color::Green)
+            } else {
+                Style::new().fg(Color::Yellow)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "restore finished: created {}, {} failed",
+                    created.len(),
+                    failed.len()
+                ),
+                style,
+            )));
+            for name in created {
+                lines.push(Line::from(format!("created {name}")));
+            }
+            for (name, error) in failed {
+                lines.push(Line::from(Span::styled(
+                    format!("failed {name}: {error}"),
+                    Style::new().fg(Color::Red),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("press any key to return to the menu"));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Restore result "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn footer_hint(screen: &Screen) -> &'static str {
     match screen {
         Screen::Menu { .. } => "Up/Down: move  Enter: select  q/Esc: quit",
@@ -198,6 +433,13 @@ fn footer_hint(screen: &Screen) -> &'static str {
         }
         Screen::Preview { .. } => "Enter: confirm  Esc: cancel (no files are written)",
         Screen::Running { .. } => "running the command...",
+        Screen::RestoreConfirm { .. } => {
+            "type `yes` + Enter: confirm  Esc: cancel (no connection is made)"
+        }
+        Screen::BackupProgress { .. } | Screen::RestoreProgress { .. } => "Esc: cancel",
+        Screen::BackupResult { .. } | Screen::RestoreResult { .. } => {
+            "press any key to return to the menu"
+        }
         Screen::Result { .. } => "press any key to return to the menu",
         Screen::Placeholder { .. } => "press any key to return to the menu",
     }

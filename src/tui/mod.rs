@@ -14,6 +14,7 @@ pub mod views;
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use crossterm::event::{self, Event as TerminalEvent};
@@ -21,10 +22,19 @@ use crossterm::terminal::{self as term, EnterAlternateScreen, LeaveAlternateScre
 use crossterm::{cursor, execute};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::description::DESCRIPTION_SCHEMA_VERSION;
+use crate::data::{SnapshotManifest, SnapshotMode};
+use crate::db::SqlServerConfig;
+use crate::description::{DESCRIPTION_SCHEMA_VERSION, read_description};
 use crate::error::ToolError;
+use crate::restore::RestoreReport;
+use crate::sql::format::format_sql_or_original;
+use crate::usecases::live::{self, BackupArgs};
 use crate::usecases::offline;
-use state::{OfflineCommand, UiAction, UiEvent, UiState};
+use state::{
+    BackupOutcome, BackupSuccess, ConnectionSummary, OfflineCommand, RestoreArgs, RestoreOutcome,
+    UiAction, UiEvent, UiState,
+};
+use tokio::task::JoinHandle;
 
 /// Run the interactive terminal UI rooted at `project` (the directory
 /// that relative form paths resolve against).
@@ -59,11 +69,13 @@ pub async fn run_tui(project: &Path) -> Result<(), ToolError> {
     result
 }
 
-/// The main loop: draw, answer version-probe requests, then wait for keys.
+/// The main loop: draw, answer version-probe and connection-summary
+/// requests, poll the live task, then wait for keys.
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     ui: &mut UiState,
 ) -> Result<(), ToolError> {
+    let mut running: Option<LiveTask> = None;
     loop {
         terminal
             .draw(|frame| views::draw(frame, ui))
@@ -76,6 +88,23 @@ fn event_loop(
             continue; // redraw with the warnings before reading keys
         }
 
+        // Resolve the display-only connection summary before reading any
+        // key, so the confirm screen is only ever answered after the
+        // target server/database is shown. Parse only: this never opens a
+        // database connection and never touches the password.
+        if ui.take_pending_connection() {
+            ui.handle(UiEvent::ConnectionSummary(describe_connection()));
+            continue;
+        }
+
+        // A live task may have finished while we waited for keys.
+        let done = running.as_mut().and_then(|task| task.poll_done());
+        if let Some(event) = done {
+            ui.handle(event);
+            running = None;
+            continue;
+        }
+
         if !event::poll(Duration::from_millis(250))? {
             ui.handle(UiEvent::Tick);
             continue;
@@ -86,10 +115,31 @@ fn event_loop(
         };
 
         match ui.handle(event) {
-            UiAction::Quit => return Ok(()),
+            UiAction::Quit => {
+                // Never leave a live task running against the restored
+                // terminal: its output would land on the user's shell.
+                if let Some(task) = running.take() {
+                    task.abort();
+                }
+                return Ok(());
+            }
             UiAction::RunOffline(command) => {
                 let outcome = run_offline(&command);
                 ui.handle(UiEvent::ActionFinished(outcome));
+            }
+            UiAction::RunBackup(args) => {
+                running = Some(LiveTask::spawn_backup(args));
+            }
+            UiAction::RunRestore(args) => {
+                running = Some(LiveTask::spawn_restore(args));
+            }
+            UiAction::CancelLive => {
+                if let Some(task) = running.take() {
+                    // Honest cancel: a result that landed before the
+                    // abort took effect is reported as-is (complete or
+                    // failed); only silence counts as cancelled.
+                    ui.handle(task.cancel());
+                }
             }
             UiAction::None => {}
         }
@@ -160,6 +210,208 @@ fn run_offline(command: &OfflineCommand) -> Result<String, String> {
         }
     };
     outcome.map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// live backup / restore execution
+// ---------------------------------------------------------------------------
+
+/// A live (database) task spawned on the tokio runtime, plus what the
+/// result screen needs to render its outcome.
+enum LiveTask {
+    Backup {
+        handle: JoinHandle<()>,
+        rx: Receiver<Result<SnapshotManifest, ToolError>>,
+        output: PathBuf,
+        skip_data: bool,
+        emit_sql: bool,
+    },
+    Restore {
+        handle: JoinHandle<()>,
+        rx: Receiver<Result<RestoreReport, ToolError>>,
+    },
+}
+
+impl LiveTask {
+    fn spawn_backup(args: BackupArgs) -> Self {
+        let output = args.output.clone();
+        let skip_data = args.skip_data;
+        let emit_sql = args.emit_sql;
+        let (tx, rx) = mpsc::channel();
+        // The use case prints its own summary lines; the TUI shows the
+        // returned manifest on the result screen.
+        let handle = tokio::spawn(async move {
+            let _ = tx.send(live::run_backup(args).await);
+        });
+        LiveTask::Backup {
+            handle,
+            rx,
+            output,
+            skip_data,
+            emit_sql,
+        }
+    }
+
+    fn spawn_restore(args: RestoreArgs) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = tokio::spawn(async move {
+            let _ = tx.send(live::run_restore(&args.desc_dir, args.strict).await);
+        });
+        LiveTask::Restore { handle, rx }
+    }
+
+    fn abort(&self) {
+        match self {
+            LiveTask::Backup { handle, .. } | LiveTask::Restore { handle, .. } => handle.abort(),
+        }
+    }
+
+    /// Non-blocking check for a finished task; `None` while it runs.
+    fn poll_done(&mut self) -> Option<UiEvent> {
+        match self {
+            LiveTask::Backup {
+                rx,
+                output,
+                skip_data,
+                emit_sql,
+                ..
+            } => rx.try_recv().ok().map(|result| {
+                UiEvent::BackupDone(backup_outcome(result, output, *skip_data, *emit_sql))
+            }),
+            LiveTask::Restore { rx, .. } => rx
+                .try_recv()
+                .ok()
+                .map(|result| UiEvent::RestoreDone(restore_outcome(result))),
+        }
+    }
+
+    /// Abort the task and build the done event. A result that landed
+    /// before the abort took effect is reported honestly (complete or
+    /// failed); a silent task counts as cancelled. Cancelling a backup
+    /// mid-run leaves no manifest behind: `manifest.toml` is published
+    /// only after every selected table succeeded (the T2-P3A
+    /// guarantee).
+    fn cancel(self) -> UiEvent {
+        match self {
+            LiveTask::Backup {
+                handle,
+                rx,
+                output,
+                skip_data,
+                emit_sql,
+            } => {
+                handle.abort();
+                let outcome = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(result) => backup_outcome(result, &output, skip_data, emit_sql),
+                    Err(_) => BackupOutcome::Cancelled,
+                };
+                UiEvent::BackupDone(outcome)
+            }
+            LiveTask::Restore { handle, rx } => {
+                handle.abort();
+                let outcome = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(result) => restore_outcome(result),
+                    Err(_) => RestoreOutcome::Cancelled,
+                };
+                UiEvent::RestoreDone(outcome)
+            }
+        }
+    }
+}
+
+/// Translate a finished backup result into the result-screen outcome.
+fn backup_outcome(
+    result: Result<SnapshotManifest, ToolError>,
+    output: &Path,
+    skip_data: bool,
+    emit_sql: bool,
+) -> BackupOutcome {
+    match result {
+        Ok(manifest) => BackupOutcome::Complete(BackupSuccess {
+            manifest_path: (!skip_data).then(|| output.join("manifest.toml")),
+            tables: manifest
+                .tables
+                .iter()
+                .map(|t| (t.table.clone(), mode_label(&t.mode), t.row_count))
+                .collect(),
+            warnings: if emit_sql {
+                formatter_fallback_warnings(output).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+        }),
+        Err(error) => BackupOutcome::Failed(error.to_string()),
+    }
+}
+
+/// Translate a finished restore result into the result-screen outcome.
+fn restore_outcome(result: Result<RestoreReport, ToolError>) -> RestoreOutcome {
+    match result {
+        Ok(report) => RestoreOutcome::Complete {
+            created: report.created,
+            failed: report.failed,
+        },
+        Err(error) => RestoreOutcome::Failed(error.to_string()),
+    }
+}
+
+fn mode_label(mode: &SnapshotMode) -> &'static str {
+    match mode {
+        SnapshotMode::Complete => "complete",
+        SnapshotMode::Partial => "partial",
+    }
+}
+
+/// The formatter fallback warnings `run_backup` prints to stderr: the
+/// single formatting boundary (`format_sql_or_original`) is re-asked the
+/// same question (same raw bodies, same engine, read back from the
+/// description tree the backup just wrote), which reproduces exactly the
+/// warnings the run itself produced. Presentation only; a cleaner API
+/// would return the warnings from `run_backup`.
+fn formatter_fallback_warnings(output: &Path) -> Result<Vec<String>, ToolError> {
+    let set = read_description(output)?;
+    let engine = set.engine()?;
+    let mut warnings = Vec::new();
+    let objects = set
+        .views
+        .iter()
+        .map(|v| (v.schema.as_str(), v.name.as_str(), v.body.as_str()))
+        .chain(
+            set.procedures
+                .iter()
+                .map(|p| (p.schema.as_str(), p.name.as_str(), p.body.as_str())),
+        )
+        .chain(
+            set.functions
+                .iter()
+                .map(|f| (f.schema.as_str(), f.name.as_str(), f.body.as_str())),
+        );
+    for (schema, name, body) in objects {
+        if format_sql_or_original(body, &engine)?.warning.is_some() {
+            warnings.push(format!("original SQL exported for {schema}.{name}"));
+        }
+    }
+    Ok(warnings)
+}
+
+/// Resolve the connection summary shown on the confirm/progress screens.
+///
+/// Display only: the connection string is parsed, never connected to, and
+/// `ConnectionSummary` has no password field, so no secret can be
+/// rendered. `from_connection_string` errors never echo the string. The
+/// lenient `.env` fallback of `usecases::live` is deliberately not
+/// duplicated: if the variable cannot be resolved here, the run itself
+/// reports the precise error through `usecases::live`.
+fn describe_connection() -> Result<ConnectionSummary, String> {
+    let _ = dotenvy::dotenv(); // best-effort, like the live path
+    let value = std::env::var("DATABASE_CONNECTION")
+        .map_err(|_| "DATABASE_CONNECTION is not set (export it or add it to .env)".to_string())?;
+    let cfg = SqlServerConfig::from_connection_string(&value).map_err(|error| error.to_string())?;
+    Ok(ConnectionSummary {
+        server: cfg.host,
+        port: cfg.port,
+        database: cfg.database,
+    })
 }
 
 /// One preview line per directory: its schema version, or a warning when

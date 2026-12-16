@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::usecases::live::BackupArgs;
+
 // ---------------------------------------------------------------------------
 // events, actions and commands
 // ---------------------------------------------------------------------------
@@ -27,6 +29,14 @@ pub enum UiEvent {
     VersionScanDone(Vec<String>),
     /// The event loop finished executing a confirmed offline command.
     ActionFinished(Result<String, String>),
+    /// The event loop resolved the display-only connection summary
+    /// (parsed from `DATABASE_CONNECTION`; no database connection was
+    /// made, and no secret is part of it).
+    ConnectionSummary(Result<ConnectionSummary, String>),
+    /// The event loop finished (or cancelled) the backup task.
+    BackupDone(BackupOutcome),
+    /// The event loop finished (or cancelled) the restore task.
+    RestoreDone(RestoreOutcome),
 }
 
 /// A fully resolved offline command, produced only after the user pressed
@@ -85,6 +95,15 @@ pub enum UiAction {
     /// Execute the confirmed offline command by calling
     /// `usecases::offline` directly (never a subprocess).
     RunOffline(OfflineCommand),
+    /// Spawn the confirmed backup on the tokio runtime by calling
+    /// `usecases::live::run_backup` directly (never a subprocess).
+    RunBackup(BackupArgs),
+    /// Spawn the confirmed restore on the tokio runtime by calling
+    /// `usecases::live::run_restore` directly.
+    RunRestore(RestoreArgs),
+    /// Abort the running live task; the loop answers with the matching
+    /// `BackupDone`/`RestoreDone` event.
+    CancelLive,
 }
 
 // ---------------------------------------------------------------------------
@@ -107,9 +126,9 @@ pub enum MenuItem {
     Quit,
 }
 
-/// The exact main-menu entries required by the task spec. `Backup`,
-/// `Restore`, `Datasync` and `Migrations` are placeholders filled in by
-/// later TUI tasks.
+/// The exact main-menu entries required by the task spec. `Datasync` and
+/// `Migrations` are placeholders filled in by later TUI tasks; `Backup`
+/// and `Restore` are live screens.
 pub const MENU_ITEMS: &[(MenuItem, &str)] = &[
     (MenuItem::Parse, "Parse"),
     (MenuItem::Diff, "Diff"),
@@ -177,6 +196,17 @@ const GENERATE_FIELDS: &[FieldSpec] = &[
 const INIT_TEMPLATE_FIELDS: &[FieldSpec] = &[text("Output directory")];
 const VERSION_CHECK_FIELDS: &[FieldSpec] = &[text("Source directory"), text("Target directory")];
 const PRISMA_FIELDS: &[FieldSpec] = &[text("Description directory"), text("Output file")];
+const BACKUP_FIELDS: &[FieldSpec] = &[
+    text("Output directory"),
+    text("Database name (optional; overrides the connection)"),
+    text("Table prefix (optional)"),
+    toggle("Skip data (descriptions only; no manifest)"),
+    toggle("Emit SQL sidecars (formatted; original on formatter failure)"),
+];
+const RESTORE_FIELDS: &[FieldSpec] = &[
+    text("Description directory"),
+    toggle("Strict (abort on the first failing object)"),
+];
 
 /// Which offline command an input form collects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +217,11 @@ pub enum FormKind {
     InitTemplate,
     VersionCheck,
     PrismaOutput,
+    /// Live backup through `usecases::live::run_backup`.
+    Backup,
+    /// Live restore through `usecases::live::run_restore`, behind a
+    /// mandatory typed confirmation.
+    Restore,
 }
 
 impl FormKind {
@@ -199,6 +234,8 @@ impl FormKind {
             FormKind::InitTemplate => "Init template",
             FormKind::VersionCheck => "Version check",
             FormKind::PrismaOutput => "Prisma output",
+            FormKind::Backup => "Backup",
+            FormKind::Restore => "Restore",
         }
     }
 
@@ -211,6 +248,8 @@ impl FormKind {
             FormKind::InitTemplate => INIT_TEMPLATE_FIELDS,
             FormKind::VersionCheck => VERSION_CHECK_FIELDS,
             FormKind::PrismaOutput => PRISMA_FIELDS,
+            FormKind::Backup => BACKUP_FIELDS,
+            FormKind::Restore => RESTORE_FIELDS,
         }
     }
 
@@ -234,6 +273,77 @@ impl FormKind {
 pub enum FieldValue {
     Text(String),
     Bool(bool),
+}
+
+// ---------------------------------------------------------------------------
+// live backup / restore payloads
+// ---------------------------------------------------------------------------
+
+/// Display-only summary of the live connection target, parsed from
+/// `DATABASE_CONNECTION`. The struct deliberately has no password field,
+/// so a connection secret can never be rendered.
+#[derive(Debug, Clone)]
+pub struct ConnectionSummary {
+    /// Server host name or address.
+    pub server: String,
+    /// TDS port (1433 by default).
+    pub port: u16,
+    /// Target database name.
+    pub database: String,
+}
+
+/// A restore collected by the Restore form; it only becomes live after
+/// the user typed `yes` on the confirm screen.
+#[derive(Debug, Clone)]
+pub struct RestoreArgs {
+    /// Description directory to restore from.
+    pub desc_dir: PathBuf,
+    /// Abort on the first failing object instead of collecting failures.
+    pub strict: bool,
+}
+
+/// Terminal state of a backup run: cancelled, failed or complete.
+#[derive(Debug, Clone)]
+pub enum BackupOutcome {
+    /// Esc was pressed while the backup ran. No complete manifest was
+    /// written: the manifest is published only after every selected
+    /// table succeeded, so an interrupted backup leaves none behind.
+    Cancelled,
+    /// The backup task returned an error.
+    Failed(String),
+    /// The backup finished.
+    Complete(BackupSuccess),
+}
+
+/// What the backup result screen shows about a finished backup.
+#[derive(Debug, Clone)]
+pub struct BackupSuccess {
+    /// Path of `manifest.toml`; `None` when `skip data` left no manifest.
+    pub manifest_path: Option<PathBuf>,
+    /// One entry per dumped table: `(schema.table,
+    /// "complete"/"partial", row count)`.
+    pub tables: Vec<(String, &'static str, u64)>,
+    /// Formatter fallback warnings, e.g. `original SQL exported for
+    /// dbo.proc`.
+    pub warnings: Vec<String>,
+}
+
+/// Terminal state of a restore run: cancelled, failed or complete.
+#[derive(Debug, Clone)]
+pub enum RestoreOutcome {
+    /// Esc was pressed while the restore ran. Restore is NOT atomic:
+    /// objects created before the cancel remain created.
+    Cancelled,
+    /// The restore task returned an error.
+    Failed(String),
+    /// The restore finished (possibly with per-object failures when
+    /// strict is off).
+    Complete {
+        /// Qualified names of the created objects, in creation order.
+        created: Vec<String>,
+        /// Failures as (object, error text).
+        failed: Vec<(String, String)>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +378,29 @@ pub enum Screen {
     Result { ok: bool, message: String },
     /// Placeholder for a menu action that a later TUI task implements.
     Placeholder { name: &'static str },
+    /// A backup task runs on the tokio runtime. `summary` is the
+    /// display-only connection summary while it is still pending.
+    BackupProgress {
+        summary: Option<Result<ConnectionSummary, String>>,
+    },
+    /// Terminal state of a backup run.
+    BackupResult { outcome: BackupOutcome },
+    /// Mandatory confirmation before any restore. `typed` holds the
+    /// confirmation input; only typing `yes` plus Enter starts the
+    /// restore. `summary` is the parsed (never connected) target and
+    /// carries no password. Cancelling here makes NO connection.
+    RestoreConfirm {
+        args: RestoreArgs,
+        typed: String,
+        summary: Option<Result<ConnectionSummary, String>>,
+        error: Option<String>,
+    },
+    /// A restore task runs on the tokio runtime.
+    RestoreProgress {
+        summary: Option<Result<ConnectionSummary, String>>,
+    },
+    /// Terminal state of a restore run.
+    RestoreResult { outcome: RestoreOutcome },
 }
 
 /// Terminal-independent UI state.
@@ -310,6 +443,31 @@ impl UiState {
                 self.screen = Screen::Result { ok, message };
                 UiAction::None
             }
+            UiEvent::ConnectionSummary(summary) => {
+                match &mut self.screen {
+                    Screen::BackupProgress { summary: slot }
+                    | Screen::RestoreProgress { summary: slot }
+                    | Screen::RestoreConfirm { summary: slot, .. }
+                        if slot.is_none() =>
+                    {
+                        *slot = Some(summary);
+                    }
+                    _ => {}
+                }
+                UiAction::None
+            }
+            UiEvent::BackupDone(outcome) => {
+                if matches!(self.screen, Screen::BackupProgress { .. }) {
+                    self.screen = Screen::BackupResult { outcome };
+                }
+                UiAction::None
+            }
+            UiEvent::RestoreDone(outcome) => {
+                if matches!(self.screen, Screen::RestoreProgress { .. }) {
+                    self.screen = Screen::RestoreResult { outcome };
+                }
+                UiAction::None
+            }
             UiEvent::Key(key) => {
                 // Windows reports key presses AND releases; only react to
                 // presses so characters are not doubled.
@@ -334,6 +492,20 @@ impl UiState {
             Screen::Preview { scan, .. } => scan.take(),
             _ => None,
         }
+    }
+
+    /// Whether the current screen still wants the display-only
+    /// connection summary. Called by the event loop BEFORE reading keys;
+    /// the loop answers with [`UiEvent::ConnectionSummary`]. Resolving it
+    /// parses `DATABASE_CONNECTION` but never opens a database
+    /// connection.
+    pub(crate) fn take_pending_connection(&mut self) -> bool {
+        matches!(
+            &self.screen,
+            Screen::BackupProgress { summary: None }
+                | Screen::RestoreConfirm { summary: None, .. }
+                | Screen::RestoreProgress { summary: None }
+        )
     }
 
     /// The screen to draw.
@@ -441,21 +613,28 @@ fn step(screen: Screen, key: KeyEvent, base: &Path) -> (Screen, UiAction) {
                     UiAction::None,
                 )
             }
-            KeyCode::Enter => match build_preview(kind, &values, base) {
-                Ok(preview) => (preview, UiAction::None),
-                Err(message) => {
-                    error = Some(message);
-                    (
-                        Screen::Form {
-                            kind,
-                            values,
-                            cursor,
-                            error,
-                        },
-                        UiAction::None,
-                    )
+            KeyCode::Enter => {
+                let built = match kind {
+                    FormKind::Backup => build_backup(&values, base),
+                    FormKind::Restore => build_restore_confirm(&values, base),
+                    _ => build_preview(kind, &values, base).map(|screen| (screen, UiAction::None)),
+                };
+                match built {
+                    Ok((screen, action)) => (screen, action),
+                    Err(message) => {
+                        error = Some(message);
+                        (
+                            Screen::Form {
+                                kind,
+                                values,
+                                cursor,
+                                error,
+                            },
+                            UiAction::None,
+                        )
+                    }
                 }
-            },
+            }
             _ => (
                 Screen::Form {
                     kind,
@@ -499,6 +678,86 @@ fn step(screen: Screen, key: KeyEvent, base: &Path) -> (Screen, UiAction) {
         // Any key returns from the result screen to the menu.
         Screen::Result { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
         Screen::Placeholder { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
+
+        // Esc aborts the running backup; the loop answers with a
+        // `BackupDone` event that moves to the result screen. Other keys
+        // are ignored while the task runs.
+        Screen::BackupProgress { summary } => match key.code {
+            KeyCode::Esc => (Screen::BackupProgress { summary }, UiAction::CancelLive),
+            _ => (Screen::BackupProgress { summary }, UiAction::None),
+        },
+        Screen::BackupResult { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
+
+        // Cancel before the typed confirmation: NO database connection
+        // was (or will be) made.
+        Screen::RestoreConfirm {
+            args,
+            mut typed,
+            summary,
+            mut error,
+        } => match key.code {
+            KeyCode::Esc => (Screen::Menu { selected: 0 }, UiAction::None),
+            KeyCode::Backspace => {
+                typed.pop();
+                error = None;
+                (
+                    Screen::RestoreConfirm {
+                        args,
+                        typed,
+                        summary,
+                        error,
+                    },
+                    UiAction::None,
+                )
+            }
+            KeyCode::Char(c) => {
+                typed.push(c);
+                error = None;
+                (
+                    Screen::RestoreConfirm {
+                        args,
+                        typed,
+                        summary,
+                        error,
+                    },
+                    UiAction::None,
+                )
+            }
+            // The restore only starts after the mandatory typed `yes`.
+            KeyCode::Enter => {
+                if typed.trim().eq_ignore_ascii_case("yes") {
+                    (
+                        Screen::RestoreProgress { summary },
+                        UiAction::RunRestore(args),
+                    )
+                } else {
+                    error = Some("type `yes` to confirm the restore".to_string());
+                    (
+                        Screen::RestoreConfirm {
+                            args,
+                            typed,
+                            summary,
+                            error,
+                        },
+                        UiAction::None,
+                    )
+                }
+            }
+            _ => (
+                Screen::RestoreConfirm {
+                    args,
+                    typed,
+                    summary,
+                    error,
+                },
+                UiAction::None,
+            ),
+        },
+        Screen::RestoreProgress { summary } => match key.code {
+            KeyCode::Esc => (Screen::RestoreProgress { summary }, UiAction::CancelLive),
+            _ => (Screen::RestoreProgress { summary }, UiAction::None),
+        },
+        Screen::RestoreResult { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
     }
 }
 
@@ -513,7 +772,9 @@ fn select_menu_item(selected: usize) -> (Screen, UiAction) {
         MenuItem::InitTemplate => open_form(FormKind::InitTemplate),
         MenuItem::VersionCheck => open_form(FormKind::VersionCheck),
         MenuItem::PrismaOutput => open_form(FormKind::PrismaOutput),
-        MenuItem::Backup | MenuItem::Restore | MenuItem::Datasync | MenuItem::Migrations => {
+        MenuItem::Backup => open_form(FormKind::Backup),
+        MenuItem::Restore => open_form(FormKind::Restore),
+        MenuItem::Datasync | MenuItem::Migrations => {
             (Screen::Placeholder { name: label }, UiAction::None)
         }
     }
@@ -654,6 +915,12 @@ fn build_preview(kind: FormKind, values: &[FieldValue], base: &Path) -> Result<S
             ];
             Ok(preview(command, lines, Some(vec![desc_dir])))
         }
+        // Live forms are routed to their own screens before
+        // `build_preview` is ever called; these arms exist only to keep
+        // the match exhaustive.
+        FormKind::Backup | FormKind::Restore => {
+            unreachable!("live forms do not build an offline preview")
+        }
     }
 }
 
@@ -664,6 +931,72 @@ fn preview(command: OfflineCommand, lines: Vec<String>, scan: Option<Vec<PathBuf
         warnings: Vec::new(),
         scan,
     }
+}
+
+/// Validate the Backup form and start the backup: the progress screen
+/// plus the arguments the event loop passes to
+/// `usecases::live::run_backup`. Fails (keeping the form open with an
+/// error) when the output directory is empty.
+fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction), String> {
+    let output = match values.first() {
+        Some(FieldValue::Text(value)) if !value.trim().is_empty() => {
+            let path = Path::new(value.trim());
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.join(path)
+            }
+        }
+        _ => return Err("'Output directory' must not be empty".to_string()),
+    };
+    let optional = |index: usize| -> Option<String> {
+        match values.get(index) {
+            Some(FieldValue::Text(value)) => {
+                let value = value.trim();
+                (!value.is_empty()).then(|| value.to_string())
+            }
+            _ => None,
+        }
+    };
+    let flag = |index: usize| matches!(values.get(index), Some(FieldValue::Bool(true)));
+    let args = BackupArgs {
+        output,
+        db_name: optional(1),
+        table_prefix: optional(2),
+        skip_data: flag(3),
+        emit_sql: flag(4),
+    };
+    Ok((
+        Screen::BackupProgress { summary: None },
+        UiAction::RunBackup(args),
+    ))
+}
+
+/// Validate the Restore form and open the mandatory confirmation screen.
+/// No action is returned: no database connection happens before the user
+/// typed `yes`.
+fn build_restore_confirm(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction), String> {
+    let desc_dir = match values.first() {
+        Some(FieldValue::Text(value)) if !value.trim().is_empty() => {
+            let path = Path::new(value.trim());
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.join(path)
+            }
+        }
+        _ => return Err("'Description directory' must not be empty".to_string()),
+    };
+    let strict = matches!(values.get(1), Some(FieldValue::Bool(true)));
+    Ok((
+        Screen::RestoreConfirm {
+            args: RestoreArgs { desc_dir, strict },
+            typed: String::new(),
+            summary: None,
+            error: None,
+        },
+        UiAction::None,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -786,12 +1119,9 @@ mod tests {
 
     #[test]
     fn live_menu_entries_are_placeholders() {
-        for (offset, name) in [
-            (6usize, "Backup"),
-            (7, "Restore"),
-            (8, "Datasync"),
-            (9, "Migrations"),
-        ] {
+        // Backup and Restore are real screens now; only Datasync and
+        // Migrations stay placeholders until their later tasks.
+        for (offset, name) in [(8usize, "Datasync"), (9, "Migrations")] {
             let mut ui = UiState::new(Path::new(BASE));
             for _ in 0..offset {
                 ui.handle(press(KeyCode::Down));
@@ -875,6 +1205,294 @@ mod tests {
         match ui.screen() {
             Screen::Result { ok, .. } => assert!(!*ok),
             other => panic!("expected a result, got {other:?}"),
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // live backup / restore screens
+    // -------------------------------------------------------------------
+
+    /// Open the Backup form (menu offset 6) and fill every field; both
+    /// toggles are switched on.
+    fn backup_form(output: &str, db_name: &str, prefix: &str) -> UiState {
+        let mut ui = UiState::new(Path::new(BASE));
+        for _ in 0..6 {
+            ui.handle(press(KeyCode::Down)); // onto "Backup"
+        }
+        ui.handle(press(KeyCode::Enter));
+        type_text(&mut ui, output);
+        ui.handle(press(KeyCode::Tab));
+        type_text(&mut ui, db_name);
+        ui.handle(press(KeyCode::Tab));
+        type_text(&mut ui, prefix);
+        ui.handle(press(KeyCode::Tab));
+        ui.handle(press(KeyCode::Char(' '))); // skip data on
+        ui.handle(press(KeyCode::Tab));
+        ui.handle(press(KeyCode::Char(' '))); // emit sql on
+        ui
+    }
+
+    /// Open the Restore form (menu offset 7), fill the directory and
+    /// move to the confirmation screen.
+    fn restore_confirm(dir: &str, strict: bool) -> UiState {
+        let mut ui = UiState::new(Path::new(BASE));
+        for _ in 0..7 {
+            ui.handle(press(KeyCode::Down)); // onto "Restore"
+        }
+        ui.handle(press(KeyCode::Enter));
+        type_text(&mut ui, dir);
+        if strict {
+            ui.handle(press(KeyCode::Tab));
+            ui.handle(press(KeyCode::Char(' ')));
+        }
+        ui.handle(press(KeyCode::Enter));
+        ui
+    }
+
+    #[test]
+    fn backup_form_starts_run_backup_with_the_collected_options() {
+        let mut ui = backup_form("out", "mydb", "dbo.A");
+        let UiAction::RunBackup(args) = ui.handle(press(KeyCode::Enter)) else {
+            panic!("expected RunBackup after confirm");
+        };
+        assert_eq!(args.output, PathBuf::from(r"C:\proj\out"));
+        assert_eq!(args.db_name.as_deref(), Some("mydb"));
+        assert_eq!(args.table_prefix.as_deref(), Some("dbo.A"));
+        assert!(args.skip_data);
+        assert!(args.emit_sql);
+        assert!(matches!(ui.screen(), Screen::BackupProgress { .. }));
+    }
+
+    #[test]
+    fn backup_empty_output_keeps_the_form_with_an_error() {
+        let mut ui = UiState::new(Path::new(BASE));
+        for _ in 0..6 {
+            ui.handle(press(KeyCode::Down)); // onto "Backup"
+        }
+        ui.handle(press(KeyCode::Enter));
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        match ui.screen() {
+            Screen::Form { error: Some(_), .. } => {}
+            other => panic!("expected a form error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backup_progress_escape_cancels_and_the_result_says_cancelled() {
+        let mut ui = backup_form("out", "", "");
+        assert!(matches!(
+            ui.handle(press(KeyCode::Enter)),
+            UiAction::RunBackup(_)
+        ));
+        assert!(matches!(
+            ui.handle(press(KeyCode::Esc)),
+            UiAction::CancelLive
+        ));
+        // The loop aborts the task and answers:
+        assert!(matches!(
+            ui.handle(UiEvent::BackupDone(BackupOutcome::Cancelled)),
+            UiAction::None
+        ));
+        match ui.screen() {
+            Screen::BackupResult { outcome } => {
+                // Cancelled, NOT complete — and a cancelled backup has no
+                // manifest to show.
+                assert!(matches!(outcome, BackupOutcome::Cancelled));
+            }
+            other => panic!("expected a backup result, got {other:?}"),
+        }
+        ui.handle(press(KeyCode::Enter));
+        assert!(matches!(ui.screen(), Screen::Menu { .. }));
+    }
+
+    #[test]
+    fn backup_complete_result_carries_manifest_modes_and_warnings() {
+        let mut ui = backup_form("out", "", "");
+        ui.handle(press(KeyCode::Enter)); // RunBackup
+        let done = BackupOutcome::Complete(BackupSuccess {
+            manifest_path: Some(PathBuf::from(r"C:\proj\out\manifest.toml")),
+            tables: vec![
+                ("dbo.A".to_string(), "complete", 7),
+                ("dbo.B".to_string(), "partial", 0),
+            ],
+            warnings: vec!["original SQL exported for dbo.proc1".to_string()],
+        });
+        ui.handle(UiEvent::BackupDone(done));
+        match ui.screen() {
+            Screen::BackupResult { outcome } => match outcome {
+                BackupOutcome::Complete(success) => {
+                    assert_eq!(
+                        success.manifest_path.as_deref(),
+                        Some(Path::new(r"C:\proj\out\manifest.toml"))
+                    );
+                    assert_eq!(success.tables.len(), 2);
+                    assert_eq!(success.tables[0].0, "dbo.A");
+                    assert_eq!(success.tables[0].1, "complete");
+                    assert_eq!(success.tables[0].2, 7);
+                    assert_eq!(success.tables[1].1, "partial");
+                    assert_eq!(
+                        success.warnings,
+                        vec!["original SQL exported for dbo.proc1".to_string()]
+                    );
+                }
+                other => panic!("expected a complete backup, got {other:?}"),
+            },
+            other => panic!("expected a backup result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backup_done_without_a_running_backup_is_ignored() {
+        let mut ui = UiState::new(Path::new(BASE));
+        ui.handle(UiEvent::BackupDone(BackupOutcome::Failed("x".to_string())));
+        assert!(matches!(ui.screen(), Screen::Menu { .. }));
+        ui.handle(UiEvent::RestoreDone(RestoreOutcome::Failed(
+            "y".to_string(),
+        )));
+        assert!(matches!(ui.screen(), Screen::Menu { .. }));
+    }
+
+    #[test]
+    fn restore_confirm_shows_the_summary_and_cancel_makes_no_connection() {
+        let mut ui = restore_confirm("desc", true);
+        assert!(matches!(
+            ui.screen(),
+            Screen::RestoreConfirm { error: None, .. }
+        ));
+        assert!(ui.take_pending_connection());
+        ui.handle(UiEvent::ConnectionSummary(Ok(ConnectionSummary {
+            server: "srv".to_string(),
+            port: 1433,
+            database: "demo".to_string(),
+        })));
+        assert!(!ui.take_pending_connection()); // consumed exactly once
+        match ui.screen() {
+            Screen::RestoreConfirm {
+                args,
+                summary,
+                error,
+                ..
+            } => {
+                assert_eq!(args.desc_dir, PathBuf::from(r"C:\proj\desc"));
+                assert!(args.strict);
+                assert!(error.is_none());
+                let Ok(info) = summary.as_ref().expect("the summary arrived") else {
+                    unreachable!("expected a resolved summary");
+                };
+                assert_eq!(info.server, "srv");
+                assert_eq!(info.database, "demo");
+            }
+            other => panic!("expected a confirm screen, got {other:?}"),
+        }
+        // Cancel before the typed confirmation: back to the menu, and no
+        // RunRestore action was ever requested — no connection happened.
+        assert!(matches!(ui.handle(press(KeyCode::Esc)), UiAction::None));
+        assert!(matches!(ui.screen(), Screen::Menu { .. }));
+    }
+
+    #[test]
+    fn restore_requires_typing_yes() {
+        let mut ui = restore_confirm("desc", false);
+        // Empty input keeps the confirm screen.
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        assert!(matches!(
+            ui.screen(),
+            Screen::RestoreConfirm { error: Some(_), .. }
+        ));
+        // Typing "no" is not enough.
+        type_text(&mut ui, "no");
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        assert!(matches!(
+            ui.screen(),
+            Screen::RestoreConfirm { error: Some(_), .. }
+        ));
+        // "YES" (any case) is.
+        for _ in 0..2 {
+            ui.handle(press(KeyCode::Backspace));
+        }
+        type_text(&mut ui, "YES");
+        let UiAction::RunRestore(args) = ui.handle(press(KeyCode::Enter)) else {
+            panic!("expected RunRestore after typing yes");
+        };
+        assert_eq!(args.desc_dir, PathBuf::from(r"C:\proj\desc"));
+        assert!(!args.strict);
+        assert!(matches!(ui.screen(), Screen::RestoreProgress { .. }));
+    }
+
+    #[test]
+    fn restore_progress_escape_cancels_and_the_result_says_cancelled() {
+        let mut ui = restore_confirm("desc", false);
+        type_text(&mut ui, "yes");
+        assert!(matches!(
+            ui.handle(press(KeyCode::Enter)),
+            UiAction::RunRestore(_)
+        ));
+        assert!(matches!(
+            ui.handle(press(KeyCode::Esc)),
+            UiAction::CancelLive
+        ));
+        assert!(matches!(
+            ui.handle(UiEvent::RestoreDone(RestoreOutcome::Cancelled)),
+            UiAction::None
+        ));
+        match ui.screen() {
+            Screen::RestoreResult { outcome } => {
+                assert!(matches!(outcome, RestoreOutcome::Cancelled));
+            }
+            other => panic!("expected a restore result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restore_complete_result_lists_created_and_failed_objects() {
+        let mut ui = restore_confirm("desc", false);
+        type_text(&mut ui, "yes");
+        ui.handle(press(KeyCode::Enter)); // RunRestore
+        ui.handle(UiEvent::RestoreDone(RestoreOutcome::Complete {
+            created: vec!["dbo.a".to_string(), "dbo.b".to_string()],
+            failed: vec![("dbo.c".to_string(), "already exists".to_string())],
+        }));
+        match ui.screen() {
+            Screen::RestoreResult { outcome } => match outcome {
+                RestoreOutcome::Complete { created, failed } => {
+                    assert_eq!(created, &vec!["dbo.a".to_string(), "dbo.b".to_string()]);
+                    assert_eq!(failed.len(), 1);
+                    assert_eq!(failed[0].0, "dbo.c");
+                }
+                other => panic!("expected a complete restore, got {other:?}"),
+            },
+            other => panic!("expected a restore result, got {other:?}"),
+        }
+        ui.handle(press(KeyCode::Enter)); // back to the menu
+        assert!(matches!(ui.screen(), Screen::Menu { .. }));
+    }
+
+    #[test]
+    fn failed_live_results_show_the_error() {
+        // backup
+        let mut ui = backup_form("out", "", "");
+        ui.handle(press(KeyCode::Enter)); // RunBackup
+        ui.handle(UiEvent::BackupDone(BackupOutcome::Failed(
+            "connection refused".to_string(),
+        )));
+        match ui.screen() {
+            Screen::BackupResult { outcome } => {
+                assert!(matches!(outcome, BackupOutcome::Failed(_)));
+            }
+            other => panic!("expected a backup result, got {other:?}"),
+        }
+        // restore
+        let mut ui = restore_confirm("desc", false);
+        type_text(&mut ui, "yes");
+        ui.handle(press(KeyCode::Enter)); // RunRestore
+        ui.handle(UiEvent::RestoreDone(RestoreOutcome::Failed(
+            "connection refused".to_string(),
+        )));
+        match ui.screen() {
+            Screen::RestoreResult { outcome } => {
+                assert!(matches!(outcome, RestoreOutcome::Failed(_)));
+            }
+            other => panic!("expected a restore result, got {other:?}"),
         }
     }
 }
