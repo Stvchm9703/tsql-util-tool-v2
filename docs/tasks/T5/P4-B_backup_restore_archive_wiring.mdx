@@ -41,6 +41,7 @@ restore DESC-DIR|BACKUP.7z [--strict] [--skip-data] [-j|--jobs N]
 - Backup failure (no manifest) → no archive is ever created (existing no-partial-backup guarantee).
 - `restore` with a path where `is_7z_archive` is true: unpack into a fresh unique dir under `std::env::temp_dir()`, print `extracted N files from <archive>`, run the normal restore (objects + T5-P2B data load, manifest sha256 verified as usual) from it, and delete the temp dir afterwards on success AND on failure. Directories behave exactly as before.
 - Credentials never enter archives (backups contain none) and are never printed.
+- Housekeeping in src/cli.rs (added by master): remove the now-stale help wording left by T5-P1A — `datasync --jobs` "(planning stays sequential for now)" and `restore --skip-data` "(accepted now; data loading arrives with a later update and has no effect until then)" — since T5-P2B/P2C deliver both.
 
 ---
 
