@@ -15,7 +15,9 @@ pub struct HistoryEvent {
     pub version: String,
     /// `up` or `down`.
     pub direction: String,
-    /// `succeeded` or `failed`.
+    /// `succeeded`, `failed`, or `logical`; the `logical` label is a
+    /// down-only marker that inserted rows were soft-deleted rather than
+    /// physically reversed.
     pub outcome: String,
     /// Author identity (config/CLI supplied, never a credential).
     pub author: String,
@@ -50,11 +52,16 @@ pub async fn append_history(
             event.direction
         )));
     }
-    if !matches!(event.outcome.as_str(), "succeeded" | "failed") {
+    if !matches!(event.outcome.as_str(), "succeeded" | "failed" | "logical") {
         return Err(ToolError::Validation(format!(
             "unknown history outcome: {}",
             event.outcome
         )));
+    }
+    if event.outcome == "logical" && event.direction != "down" {
+        return Err(ToolError::Validation(
+            "logical outcome is only valid for a down attempt".into(),
+        ));
     }
     if event.run_id.trim().is_empty() {
         return Err(ToolError::Validation(

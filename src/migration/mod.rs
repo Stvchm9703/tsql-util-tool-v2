@@ -12,6 +12,7 @@ pub mod config;
 pub mod file;
 pub mod history;
 pub mod repository;
+pub mod rollback;
 pub mod runner;
 pub mod tracker;
 
@@ -24,6 +25,7 @@ pub use history::{HistoryEvent, append_history};
 pub use repository::{
     AppliedMigration, MigrationState, MigrationStatus, compute_status, discover_migrations,
 };
+pub use rollback::apply_down;
 pub use runner::{AttemptReport, Counts, MigrationFailure, apply_up};
 pub use tracker::{ensure_tracking_schema, record_applied};
 

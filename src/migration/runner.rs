@@ -49,7 +49,7 @@ use crate::migration::repository::legacy_up_checksum;
 use crate::migration::tracker::record_applied;
 
 /// Upper bound of rows buffered while streaming one sidecar file.
-const READ_BATCH_ROWS: usize = 5000;
+pub(crate) const READ_BATCH_ROWS: usize = 5000;
 /// Upper bound of bound parameters per staging INSERT (SQL Server caps a
 /// single request at 2100 parameters).
 const PARAM_BUDGET: usize = 2000;
@@ -482,7 +482,7 @@ async fn verify_before_images(
 }
 
 /// Read and parse the bundle manifest next to the sidecar files.
-fn read_manifest(data_dir: &Path) -> Result<BundleManifest, ToolError> {
+pub(crate) fn read_manifest(data_dir: &Path) -> Result<BundleManifest, ToolError> {
     let bytes = fs::read(data_dir.join("manifest.toml"))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| ToolError::Validation(format!("bundle manifest is not UTF-8: {e}")))?;
@@ -492,7 +492,7 @@ fn read_manifest(data_dir: &Path) -> Result<BundleManifest, ToolError> {
 
 /// Re-verify every sidecar digest and the full bundle checksum from disk,
 /// so a bundle edited after `read_migration` fails before any write.
-fn verify_bundle(
+pub(crate) fn verify_bundle(
     bundle: &MigrationBundle,
     data_dir: &Path,
     manifest: &BundleManifest,
@@ -525,7 +525,7 @@ fn verify_bundle(
 
 /// Take the exclusive, transaction-owned application lock so two runners
 /// cannot apply at once.
-async fn acquire_applock(session: &mut impl DbSession) -> Result<(), ToolError> {
+pub(crate) async fn acquire_applock(session: &mut impl DbSession) -> Result<(), ToolError> {
     let sql = format!(
         "EXEC sp_getapplock @Resource = N'{APPLOCK_RESOURCE}', \
          @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0"
@@ -618,7 +618,7 @@ async fn stage_bundle(
 /// Stream one sidecar Parquet file and insert its rows into a session temp
 /// table with bound parameters, in chunks bounded by both the row budget
 /// and the server parameter budget. The whole file is never in memory.
-async fn stage_rows(
+pub(crate) async fn stage_rows(
     session: &mut impl DbSession,
     stage_table: &str,
     columns: &[String],
@@ -661,7 +661,7 @@ async fn stage_rows(
 /// Split generated SQL into statements at `;` outside string literals,
 /// dropping whole-line comments. The generated up section contains no
 /// other `;` occurrences.
-fn split_statements(sql: &str) -> Vec<String> {
+pub(crate) fn split_statements(sql: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut in_string = false;
@@ -698,7 +698,7 @@ fn split_statements(sql: &str) -> Vec<String> {
 }
 
 /// First ~60 characters of a statement, for a fail-closed error message.
-fn truncate(text: &str) -> &str {
+pub(crate) fn truncate(text: &str) -> &str {
     match text.char_indices().nth(60) {
         Some((index, _)) => &text[..index],
         None => text,
@@ -710,7 +710,10 @@ fn truncate(text: &str) -> &str {
 // ---------------------------------------------------------------------------
 
 /// Open a streaming Parquet reader with a bounded batch size.
-fn open_reader(path: &Path, batch_rows: usize) -> Result<ParquetRecordBatchReader, ToolError> {
+pub(crate) fn open_reader(
+    path: &Path,
+    batch_rows: usize,
+) -> Result<ParquetRecordBatchReader, ToolError> {
     let file = File::open(path).map_err(|_| {
         ToolError::Validation(format!(
             "bundle sidecar is missing: {}",
@@ -726,7 +729,7 @@ fn open_reader(path: &Path, batch_rows: usize) -> Result<ParquetRecordBatchReade
 }
 
 /// Column names of one sidecar file (schema only, no rows read).
-fn sidecar_columns(
+pub(crate) fn sidecar_columns(
     data_dir: &Path,
     manifest: &BundleManifest,
     name: &str,
@@ -745,7 +748,7 @@ fn sidecar_columns(
 }
 
 /// Path of one named sidecar file, validated manifest-relative.
-fn sidecar_path(
+pub(crate) fn sidecar_path(
     data_dir: &Path,
     manifest: &BundleManifest,
     name: &str,
@@ -760,7 +763,7 @@ fn sidecar_path(
 }
 
 /// One Parquet cell as a bound parameter value.
-fn cell_value(array: &ArrayRef, row: usize) -> Result<DbValue, ToolError> {
+pub(crate) fn cell_value(array: &ArrayRef, row: usize) -> Result<DbValue, ToolError> {
     if array.is_null(row) {
         return Ok(DbValue::Null);
     }
@@ -851,7 +854,7 @@ fn values_equal(live: &DbValue, staged: &DbValue) -> bool {
 }
 
 /// Migration version from the bundle's file name.
-fn bundle_version(bundle: &MigrationBundle) -> Result<String, ToolError> {
+pub(crate) fn bundle_version(bundle: &MigrationBundle) -> Result<String, ToolError> {
     bundle
         .sql_path
         .file_name()
@@ -894,7 +897,7 @@ fn success_history_event(
 }
 
 /// Short error category for the report (diagnostics live elsewhere).
-fn error_category(error: &ToolError) -> String {
+pub(crate) fn error_category(error: &ToolError) -> String {
     match error {
         ToolError::Io(_) => "io",
         ToolError::Toml(_) => "toml",
@@ -911,7 +914,7 @@ fn error_category(error: &ToolError) -> String {
 
 /// Plain `[A-Za-z0-9_.#]` identifier, the same contract the bundle writer
 /// enforces, so no interpolated name can carry injection syntax.
-fn validate_name(kind: &str, name: &str) -> Result<(), ToolError> {
+pub(crate) fn validate_name(kind: &str, name: &str) -> Result<(), ToolError> {
     let ok = !name.is_empty()
         && name
             .bytes()
@@ -925,7 +928,7 @@ fn validate_name(kind: &str, name: &str) -> Result<(), ToolError> {
     }
 }
 
-fn unix_now() -> (u64, u64) {
+pub(crate) fn unix_now() -> (u64, u64) {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => (duration.as_secs(), u64::from(duration.subsec_nanos())),
         Err(_) => (0, 0),
@@ -933,7 +936,7 @@ fn unix_now() -> (u64, u64) {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` UTC text of a Unix timestamp.
-fn format_timestamp(secs: u64) -> String {
+pub(crate) fn format_timestamp(secs: u64) -> String {
     let (year, month, day) = civil_from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
     format!(
@@ -945,7 +948,7 @@ fn format_timestamp(secs: u64) -> String {
 }
 
 /// Unique run id: UTC `YYYYMMDD_HHMMSS` stamp plus a nanosecond suffix.
-fn format_run_id(secs: u64, nanos: u64) -> String {
+pub(crate) fn format_run_id(secs: u64, nanos: u64) -> String {
     let (year, month, day) = civil_from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
     format!(
