@@ -1,11 +1,11 @@
 tasks:
-  - id: T3-P7A
-    title: "Local diagnostics and best-effort failure history"
-    file: docs/tasks/T3/P7-A_local_diagnostics_and_best_effort_failure_history.mdx
+  - id: T3-P8A
+    title: "Migration authoring, datasync and migrate CLI"
+    file: docs/tasks/T3/P8-A_migration_authoring_datasync_and_migrate_cli.mdx
     agent: builder
     claimed: 2026-12-16
-  - id: T4-P2A
-    title: "TUI shell and offline operations"
-    file: docs/tasks/T4/P2-A_tui_shell_and_offline_operations.mdx
+  - id: T4-P3A
+    title: "TUI live backup and restore screens"
+    file: docs/tasks/T4/P3-A_tui_live_backup_and_restore_screens.mdx
     agent: builder
     claimed: 2026-12-16

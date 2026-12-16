@@ -83,3 +83,13 @@ tasks:
     file: docs/tasks/T2/P5-B_fix_env_load_for_backup_restore.mdx
     completed: 2026-12-16
     commit: 57fe50d
+  - id: T4-P2A
+    title: "TUI shell and offline operations"
+    file: docs/tasks/T4/P2-A_tui_shell_and_offline_operations.mdx
+    completed: 2026-12-16
+    commit: 11b56ea497d43e9e60d61a1c0765c3a33bdd9a87
+  - id: T3-P7A
+    title: "Local diagnostics and best-effort failure history"
+    file: docs/tasks/T3/P7-A_local_diagnostics_and_best_effort_failure_history.mdx
+    completed: 2026-12-16
+    commit: 729bd0c4ac8bd64297cdb10dd381e33b5315ff57
