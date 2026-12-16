@@ -3,6 +3,10 @@
 
 use crate::db::{DbSession, DbValue};
 use crate::error::ToolError;
+use crate::migration::MigrationBundle;
+use crate::migration::config::MigrationConfig;
+use crate::migration::repository::legacy_up_checksum;
+use crate::migration::runner::AttemptReport;
 
 /// One durable history event. There is deliberately NO error-text field:
 /// failure details never enter `__migration_history` (they live in the
@@ -35,6 +39,36 @@ pub struct HistoryEvent {
     pub updated: i64,
     /// Rows soft-deleted by the attempt (never hard-deleted).
     pub soft_deleted: i64,
+}
+
+/// The concise `failed` history event of a failed attempt: summary
+/// fields only. Detailed, sanitized errors live exclusively in the
+/// local diagnostic file (`_diagnostics/<run-id>.json`) — error text
+/// never enters this row.
+pub fn failure_history_event(
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    report: &AttemptReport,
+) -> HistoryEvent {
+    HistoryEvent {
+        run_id: report.run_id.clone(),
+        version: report.version.clone(),
+        direction: report.direction.clone(),
+        outcome: "failed".to_string(),
+        author: cfg.default_author.clone(),
+        started_at: report.started_at.clone(),
+        finished_at: report.finished_at.clone(),
+        checksum_kind: if bundle.checksum == legacy_up_checksum(bundle) {
+            "legacy-up"
+        } else {
+            "bundle-sha256"
+        }
+        .to_string(),
+        checksum: bundle.checksum.clone(),
+        inserted: report.counts.inserted,
+        updated: report.counts.updated,
+        soft_deleted: report.counts.soft_deleted,
+    }
 }
 
 /// Append one history event: a single INSERT, nothing else. The table is

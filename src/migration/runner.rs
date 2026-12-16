@@ -41,10 +41,11 @@ use crate::description::Engine;
 use crate::error::ToolError;
 use crate::migration::MigrationBundle;
 use crate::migration::config::MigrationConfig;
+use crate::migration::diagnostics;
 use crate::migration::file::{
     bundle_checksum, hex_digest, parse_migration_filename, validate_relative,
 };
-use crate::migration::history::{HistoryEvent, append_history};
+use crate::migration::history::{HistoryEvent, append_history, failure_history_event};
 use crate::migration::repository::legacy_up_checksum;
 use crate::migration::tracker::record_applied;
 
@@ -152,6 +153,40 @@ pub async fn apply_up(
         }),
         Err((phase, source)) => Err(failed(session, ctx, &phase, source).await),
     }
+}
+
+/// Apply one migration bundle (up) as a tool-managed run of the project
+/// at `project`.
+///
+/// Identical to [`apply_up`], plus the failure trace required by the
+/// diagnostics contract: when the attempt fails, the rollback has
+/// already happened when the failure is returned, and this wrapper then
+/// writes the redacted local diagnostic to
+/// `{project}/_diagnostics/<run-id>.json` (printed to stderr instead if
+/// the file write fails) and attempts a concise `failed` history row in
+/// a NEW transaction. A failed history attempt is ignored — the local
+/// file is the record — and no history success is claimed. Detailed
+/// errors never reach the database.
+pub async fn apply_up_in_project(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_up(session, bundle, cfg).await {
+        Ok(report) => return Ok(report),
+        Err(failure) => failure,
+    };
+    let event = failure_history_event(bundle, cfg, &failure.report);
+    diagnostics::record_failure(
+        project,
+        session,
+        &event,
+        &failure.report,
+        &failure.source.to_string(),
+    )
+    .await;
+    Err(failure)
 }
 
 /// Run every phase; on error, report the failing phase.

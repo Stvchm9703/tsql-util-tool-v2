@@ -9,6 +9,7 @@
 //! runnable in SSMS.
 
 pub mod config;
+pub mod diagnostics;
 pub mod file;
 pub mod history;
 pub mod repository;
@@ -20,13 +21,14 @@ pub use config::{
     MigrationConfig, SoftDeletePolicyDefaults, read_migration_config,
     validate_config_against_description,
 };
+pub use diagnostics::write_diagnostic;
 pub use file::read_migration;
-pub use history::{HistoryEvent, append_history};
+pub use history::{HistoryEvent, append_history, failure_history_event};
 pub use repository::{
     AppliedMigration, MigrationState, MigrationStatus, compute_status, discover_migrations,
 };
-pub use rollback::apply_down;
-pub use runner::{AttemptReport, Counts, MigrationFailure, apply_up};
+pub use rollback::{apply_down, apply_down_in_project};
+pub use runner::{AttemptReport, Counts, MigrationFailure, apply_up, apply_up_in_project};
 pub use tracker::{ensure_tracking_schema, record_applied};
 
 // `write_bundle` lives with the data-sidecar writer in `crate::data::bundle`

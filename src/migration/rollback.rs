@@ -30,7 +30,8 @@ use crate::description::Engine;
 use crate::error::ToolError;
 use crate::migration::MigrationBundle;
 use crate::migration::config::MigrationConfig;
-use crate::migration::history::{HistoryEvent, append_history};
+use crate::migration::diagnostics;
+use crate::migration::history::{HistoryEvent, append_history, failure_history_event};
 use crate::migration::repository::legacy_up_checksum;
 use crate::migration::runner::{
     AttemptReport, Counts, MigrationFailure, READ_BATCH_ROWS, acquire_applock, bundle_version,
@@ -119,6 +120,40 @@ pub async fn apply_down(
         }),
         Err((phase, source)) => Err(failed(session, ctx, &phase, source).await),
     }
+}
+
+/// Roll one migration bundle back (down) as a tool-managed run of the
+/// project at `project`.
+///
+/// Identical to [`apply_down`], plus the failure trace required by the
+/// diagnostics contract: when the attempt fails, the rollback has
+/// already happened when the failure is returned, and this wrapper then
+/// writes the redacted local diagnostic to
+/// `{project}/_diagnostics/<run-id>.json` (printed to stderr instead if
+/// the file write fails) and attempts a concise `failed` history row in
+/// a NEW transaction. A failed history attempt is ignored — the local
+/// file is the record — and no history success is claimed. Detailed
+/// errors never reach the database.
+pub async fn apply_down_in_project(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_down(session, bundle, cfg).await {
+        Ok(report) => return Ok(report),
+        Err(failure) => failure,
+    };
+    let event = failure_history_event(bundle, cfg, &failure.report);
+    diagnostics::record_failure(
+        project,
+        session,
+        &event,
+        &failure.report,
+        &failure.source.to_string(),
+    )
+    .await;
+    Err(failure)
 }
 
 /// Run every down phase; on error, report the failing phase.
