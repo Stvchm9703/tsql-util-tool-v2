@@ -21,6 +21,11 @@ use crate::description::{
 use crate::error::ToolError;
 use crate::sql::batch::split_go_batches;
 
+mod data;
+
+pub use data::DataLoadReport;
+use data::{load_table_data, read_snapshot_manifest};
+
 /// Result of a restore run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -28,6 +33,10 @@ pub struct RestoreReport {
     pub created: Vec<String>,
     /// Failures as (object, error text).
     pub failed: Vec<(String, String)>,
+    /// Outcome of the data-load phase, when it ran: `None` when
+    /// [`RestoreOptions::load_data`] is false or no `manifest.toml`
+    /// exists in the source directory.
+    pub data: Option<DataLoadReport>,
 }
 
 /// Options of [`restore_descriptions`].
@@ -36,9 +45,8 @@ pub struct RestoreOptions {
     /// Abort at the first failing object instead of collecting failures
     /// in the report.
     pub strict: bool,
-    /// Load table data from the backup's Parquet snapshots. Plumbing
-    /// for a later update: the flag is accepted today, but data loading
-    /// is not implemented yet, so it has no effect.
+    /// Load table data from the backup's Parquet snapshots after the
+    /// objects are created; `--skip-data` disables the data phase.
     pub load_data: bool,
 }
 
@@ -118,6 +126,26 @@ pub async fn restore_descriptions<S: DbSession>(
                 }
                 report.failed.push((obj.qn.clone(), e.to_string()));
             }
+        }
+    }
+
+    // Data phase: after the objects, load the complete snapshots of the
+    // tables THIS run created, when a snapshot manifest is present. A
+    // missing `manifest.toml` is not an error: there is simply no data
+    // phase. Only the first session is used when there is no data to load.
+    if opts.load_data {
+        let manifest_path = source.join("manifest.toml");
+        if manifest_path.is_file() {
+            let manifest = read_snapshot_manifest(&manifest_path)?;
+            let created_tables: Vec<String> = set
+                .tables
+                .iter()
+                .map(|t| format!("{}.{}", t.schema, t.name))
+                .filter(|qn| report.created.contains(qn))
+                .collect();
+            report.data = Some(
+                load_table_data(sessions, source, &created_tables, &manifest, opts.strict).await?,
+            );
         }
     }
     Ok(report)

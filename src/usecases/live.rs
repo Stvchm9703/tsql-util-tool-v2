@@ -115,8 +115,8 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
 /// Restore is NOT atomic: objects created before a failure stay created
 /// (see [`crate::restore`]). `jobs` database sessions are opened before
 /// any work (a failure to open any of them aborts with no partial
-/// restore); the restore stack is sequential for now and uses only the
-/// first session.
+/// restore); the object phase is sequential on the first session, and the
+/// data phase loads tables concurrently, one session per table.
 pub async fn run_restore(
     desc_dir: &Path,
     jobs: usize,
@@ -134,6 +134,22 @@ pub async fn run_restore(
     }
     for (name, err) in &report.failed {
         println!("  failed {name}: {err}");
+    }
+    if let Some(data) = &report.data {
+        let rows: u64 = data.loaded.iter().map(|(_, n)| *n).sum();
+        println!(
+            "loaded {} tables ({} rows), {} skipped, {} failed",
+            data.loaded.len(),
+            rows,
+            data.skipped.len(),
+            data.failed.len()
+        );
+        for (name, reason) in &data.skipped {
+            println!("  skipped {name}: {reason}");
+        }
+        for (name, err) in &data.failed {
+            println!("  failed {name}: {err}");
+        }
     }
     Ok(report)
 }

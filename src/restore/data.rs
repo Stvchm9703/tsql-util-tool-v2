@@ -1,0 +1,463 @@
+//! Data-load phase of a restore: load each table's complete Parquet
+//! snapshot into the tables this restore run just created.
+//!
+//! # Contract
+//!
+//! - Only tables **created by the current run** are loaded (fresh, empty
+//!   tables); anything pre-existing or failed-to-create is skipped with a
+//!   reason, never mixed into, and nothing is ever deleted.
+//! - Only `complete` Parquet snapshots are loaded (`partial` is skipped);
+//!   each file's SHA-256 is verified against the manifest before the
+//!   table's transaction starts, and the streamed row count must match.
+//! - FK ordering is made irrelevant: `NOCHECK CONSTRAINT ALL` before the
+//!   load, `WITH CHECK CHECK CONSTRAINT ALL` after every load, so
+//!   constraints end re-validated and trusted (covering self-referencing
+//!   and cyclic FKs). A re-validation failure is reported for its table.
+//! - Each table loads in one transaction on its own worker session, so a
+//!   failed table rolls back to empty. `IDENTITY_INSERT` is bracketed
+//!   ON ... OFF around identity tables, also on failure.
+//! - Bounded memory: rows stream in Parquet record batches and are
+//!   inserted as chunks with bound parameters only —
+//!   `max(1, min(1000, 2000 / columns))` rows per statement (SQL Server's
+//!   2100-parameter and 1000-row VALUES limits). No SQL is ever built
+//!   with literal row values.
+//! - Concurrency: up to `sessions.len()` tables load at once, as
+//!   concurrent futures over disjoint `&mut S` from the session slice
+//!   (a shared work index; no `tokio::spawn` of generic sessions).
+//!
+//! Error messages name tables and columns only — never row values.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use futures::stream::{FuturesUnordered, StreamExt};
+
+use crate::data::manifest::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+use crate::data::snapshot::{TypedValue, open_table_rows, sha256_file};
+use crate::db::{DbSession, DbValue};
+use crate::description::{TableDescription, read_description};
+use crate::error::ToolError;
+
+/// Bound-parameter budget per INSERT statement (SQL Server caps at 2100).
+const PARAM_BUDGET: usize = 2000;
+/// Row-tuple budget per INSERT statement (SQL Server caps at 1000).
+const ROW_BUDGET: usize = 1000;
+
+/// Outcome of the data-load phase.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataLoadReport {
+    /// Successfully loaded tables as `(qualified name, inserted rows)`.
+    pub loaded: Vec<(String, u64)>,
+    /// Skipped tables as `(qualified name, reason)`; nothing was inserted.
+    pub skipped: Vec<(String, String)>,
+    /// Failed tables as `(qualified name, error text)`; each rolled back.
+    pub failed: Vec<(String, String)>,
+}
+
+/// One table scheduled for loading.
+struct LoadItem {
+    /// Qualified name `schema.name`.
+    qn: String,
+    schema: String,
+    name: String,
+    /// The manifest entry (re-opened later for the row stream).
+    entry: TableSnapshot,
+    /// Insertable columns (computed columns excluded), in order.
+    insert_columns: Vec<String>,
+    /// Whether the table has an identity column.
+    identity: bool,
+}
+
+/// One worker's result for one table.
+struct LoadOutcome {
+    qn: String,
+    result: Result<u64, String>,
+}
+
+/// Read and check a snapshot's `manifest.toml` (format version must be 1).
+pub(crate) fn read_snapshot_manifest(path: &Path) -> Result<SnapshotManifest, ToolError> {
+    let text = std::fs::read_to_string(path)?;
+    let manifest: SnapshotManifest =
+        toml::from_str(&text).map_err(|e| ToolError::Toml(e.to_string()))?;
+    if manifest.snapshot_format_version != 1 {
+        return Err(ToolError::Validation(format!(
+            "unsupported snapshot format version {}",
+            manifest.snapshot_format_version
+        )));
+    }
+    Ok(manifest)
+}
+
+/// Load the complete snapshots of `created_tables` from the snapshot rooted
+/// at `desc_dir`, up to `sessions.len()` tables concurrently (one session
+/// per table, one transaction per table).
+///
+/// With `strict` the first data failure stops dispatching new tables
+/// (in-flight tables still finish or roll back), constraints are
+/// re-validated for the tables already loaded, and an [`Err`] naming the
+/// first failed table is returned. Without `strict` failures are collected
+/// in the report and the caller decides the exit code.
+pub(crate) async fn load_table_data<S: DbSession>(
+    sessions: &mut [S],
+    desc_dir: &Path,
+    created_tables: &[String],
+    manifest: &SnapshotManifest,
+    strict: bool,
+) -> Result<DataLoadReport, ToolError> {
+    if sessions.is_empty() {
+        return Err(ToolError::Validation(
+            "data load requires at least one database session".into(),
+        ));
+    }
+    let set = read_description(desc_dir)?;
+    let tables: HashMap<String, &TableDescription> = set
+        .tables
+        .iter()
+        .map(|t| (format!("{}.{}", t.schema, t.name), t))
+        .collect();
+
+    // Classify every manifest entry before touching any session: a table
+    // is only loadable when THIS run created it and its snapshot is
+    // complete. Never mix restored rows into existing data.
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    let mut items: Vec<LoadItem> = Vec::new();
+    for entry in &manifest.tables {
+        if items.iter().any(|i| i.qn == entry.table) {
+            continue; // duplicate manifest entry; the first one wins
+        }
+        let Some(desc) = tables.get(&entry.table) else {
+            skipped.push((entry.table.clone(), "no table description".into()));
+            continue;
+        };
+        if !created_tables.contains(&entry.table) {
+            skipped.push((
+                entry.table.clone(),
+                "table not created by this restore run".into(),
+            ));
+            continue;
+        }
+        if entry.mode != SnapshotMode::Complete {
+            skipped.push((entry.table.clone(), "partial snapshot (not loaded)".into()));
+            continue;
+        }
+        if entry.format != SnapshotFormat::Parquet {
+            skipped.push((
+                entry.table.clone(),
+                "unsupported snapshot mode/format pair".into(),
+            ));
+            continue;
+        }
+        let insert_columns: Vec<String> = desc
+            .columns
+            .iter()
+            .filter(|c| c.computed.is_none())
+            .map(|c| c.name.clone())
+            .collect();
+        if insert_columns.is_empty() {
+            skipped.push((entry.table.clone(), "no insertable columns".into()));
+            continue;
+        }
+        items.push(LoadItem {
+            qn: entry.table.clone(),
+            schema: desc.schema.clone(),
+            name: desc.name.clone(),
+            entry: entry.clone(),
+            identity: desc.columns.iter().any(|c| c.identity.is_some()),
+            insert_columns,
+        });
+    }
+
+    // Work queue: concurrent futures over disjoint `&mut S`, one worker per
+    // session, pulling tables from a shared index.
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut workers = FuturesUnordered::new();
+    for session in sessions.iter_mut() {
+        workers.push(load_worker(session, desc_dir, &items, &next, &stop, strict));
+    }
+    let mut results: HashMap<String, Result<u64, String>> = HashMap::new();
+    while let Some(batch) = workers.next().await {
+        for outcome in batch {
+            results.insert(outcome.qn, outcome.result);
+        }
+    }
+    drop(workers);
+
+    // Assemble the report in manifest order for deterministic output.
+    let mut loaded: Vec<(String, u64)> = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for entry in &manifest.tables {
+        let Some(item) = items.iter().find(|i| i.qn == entry.table) else {
+            continue;
+        };
+        match results.get(&item.qn) {
+            Some(Ok(rows)) => loaded.push((item.qn.clone(), *rows)),
+            Some(Err(e)) => failed.push((item.qn.clone(), e.clone())),
+            // Never dispatched (a strict run stopped early): the caller
+            // gets an Err below, so no report entry is needed.
+            None => {}
+        }
+    }
+
+    // Re-validate constraints (trusted again) for every loaded table. A
+    // re-validation failure is reported for its table, never hidden.
+    let Some(session) = sessions.first_mut() else {
+        return Err(ToolError::Validation(
+            "data load requires at least one database session".into(),
+        ));
+    };
+    for (qn, _) in &loaded {
+        let Some(item) = items.iter().find(|i| i.qn == *qn) else {
+            continue;
+        };
+        let sql = format!(
+            "ALTER TABLE [{}].[{}] WITH CHECK CHECK CONSTRAINT ALL",
+            item.schema, item.name
+        );
+        if let Err(e) = session.execute(&sql, &[]).await {
+            failed.push((qn.clone(), format!("constraint re-validation failed: {e}")));
+        }
+    }
+
+    if strict && !failed.is_empty() {
+        let (qn, reason) = &failed[0];
+        return Err(ToolError::Db(format!(
+            "data load failed for {qn}: {reason}"
+        )));
+    }
+    Ok(DataLoadReport {
+        loaded,
+        skipped,
+        failed,
+    })
+}
+
+/// One worker's loop: pull tables from the shared index and load them on
+/// `session`, one table (and one transaction) at a time. In strict mode the
+/// first failure stops further dispatching; in-flight tables still finish.
+async fn load_worker<'a, S: DbSession>(
+    session: &'a mut S,
+    desc_dir: &'a Path,
+    items: &'a [LoadItem],
+    next: &'a AtomicUsize,
+    stop: &'a AtomicBool,
+    strict: bool,
+) -> Vec<LoadOutcome> {
+    let mut out = Vec::new();
+    loop {
+        if strict && stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(item) = items.get(index) else {
+            break;
+        };
+        let result = load_one(session, desc_dir, item).await;
+        if result.is_err() && strict {
+            stop.store(true, Ordering::Relaxed);
+        }
+        out.push(LoadOutcome {
+            qn: item.qn.clone(),
+            result: result.map_err(|e| e.to_string()),
+        });
+    }
+    out
+}
+
+/// Load one table on its worker session: verify the snapshot file, then one
+/// transaction holding the whole load, so a failure rolls back to empty.
+async fn load_one<S: DbSession>(
+    session: &mut S,
+    desc_dir: &Path,
+    item: &LoadItem,
+) -> Result<u64, ToolError> {
+    // Fail closed before touching the database: the file must exist under
+    // the snapshot root and match the manifest's digest.
+    let path = safe_join(desc_dir, &item.entry.path)?;
+    let digest = sha256_file(&path)
+        .map_err(|e| ToolError::Validation(format!("data file unreadable: {e}")))?;
+    if digest != item.entry.sha256 {
+        return Err(ToolError::Validation(
+            "SHA-256 mismatch against the manifest".into(),
+        ));
+    }
+
+    let table_sql = format!("[{}].[{}]", item.schema, item.name);
+    session.begin().await?;
+    match run_load(session, desc_dir, item, &table_sql).await {
+        Ok(total) => match session.commit().await {
+            Ok(()) => Ok(total),
+            Err(e) => {
+                let _ = session.rollback().await;
+                Err(e)
+            }
+        },
+        Err(e) => {
+            // Roll back to empty: the inserts and the NOCHECK undo together,
+            // leaving the table empty and its constraints trusted.
+            let _ = session.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// NOCHECK CONSTRAINT ALL, optional IDENTITY_INSERT ON, the chunked bound
+/// inserts, and IDENTITY_INSERT OFF (which also runs when the inserts
+/// failed, before the error surfaces).
+async fn run_load<S: DbSession>(
+    session: &mut S,
+    desc_dir: &Path,
+    item: &LoadItem,
+    table_sql: &str,
+) -> Result<u64, ToolError> {
+    session
+        .execute(
+            &format!("ALTER TABLE {table_sql} NOCHECK CONSTRAINT ALL"),
+            &[],
+        )
+        .await?;
+    if item.identity {
+        session
+            .execute(&format!("SET IDENTITY_INSERT {table_sql} ON"), &[])
+            .await?;
+    }
+    let inserted = stream_insert(session, desc_dir, item, table_sql).await;
+    if !item.identity {
+        return inserted;
+    }
+    // OFF also on failure; a failed load error wins over a failed OFF.
+    match (
+        inserted,
+        session
+            .execute(&format!("SET IDENTITY_INSERT {table_sql} OFF"), &[])
+            .await,
+    ) {
+        (Ok(total), Ok(_)) => Ok(total),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+    }
+}
+
+/// Stream the snapshot rows and insert them in bound-parameter chunks.
+/// A whole file is never in memory.
+async fn stream_insert<S: DbSession>(
+    session: &mut S,
+    desc_dir: &Path,
+    item: &LoadItem,
+    table_sql: &str,
+) -> Result<u64, ToolError> {
+    let ncols = item.insert_columns.len();
+    let rows_per_stmt = rows_per_statement(ncols);
+    let column_list = item
+        .insert_columns
+        .iter()
+        .map(|c| format!("[{c}]"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Snapshot cells match columns by name, so a reordered or partly
+    // missing file is an error, never a silently wrong insert.
+    let slot: HashMap<&str, usize> = item
+        .insert_columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.as_str(), i))
+        .collect();
+
+    let mut rows = open_table_rows(desc_dir, &item.entry)?;
+    let mut total: u64 = 0;
+    let mut chunk: Vec<Vec<DbValue>> = Vec::with_capacity(rows_per_stmt);
+    for row in rows.by_ref() {
+        let row = row?;
+        let mut params = vec![DbValue::Null; ncols];
+        let mut filled = vec![false; ncols];
+        for (name, value) in &row.values {
+            if let Some(&i) = slot.get(name.as_str()) {
+                params[i] = db_value(value);
+                filled[i] = true;
+            }
+        }
+        if let Some(missing) = filled.iter().position(|f| !*f) {
+            return Err(ToolError::Validation(format!(
+                "column {} missing from the snapshot",
+                item.insert_columns[missing]
+            )));
+        }
+        chunk.push(params);
+        total += 1;
+        if chunk.len() >= rows_per_stmt {
+            flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
+            chunk.clear();
+        }
+    }
+    if total != item.entry.row_count {
+        return Err(ToolError::Validation(format!(
+            "streamed {total} rows, the manifest declares {}",
+            item.entry.row_count
+        )));
+    }
+    if !chunk.is_empty() {
+        flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
+    }
+    Ok(total)
+}
+
+/// Execute one multi-row INSERT with bound parameters only.
+async fn flush_chunk<S: DbSession>(
+    session: &mut S,
+    table_sql: &str,
+    column_list: &str,
+    ncols: usize,
+    chunk: &[Vec<DbValue>],
+) -> Result<(), ToolError> {
+    let mut tuples = Vec::with_capacity(chunk.len());
+    let mut params = Vec::with_capacity(chunk.len() * ncols);
+    for (r, row) in chunk.iter().enumerate() {
+        let placeholders = (0..ncols)
+            .map(|c| format!("@P{}", r * ncols + c + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tuples.push(format!("({placeholders})"));
+        params.extend(row.iter().cloned());
+    }
+    let sql = format!(
+        "INSERT INTO {table_sql} ({column_list}) VALUES {}",
+        tuples.join(", ")
+    );
+    session.execute(&sql, &params).await?;
+    Ok(())
+}
+
+/// Rows per INSERT statement: SQL Server caps a statement at 2100 bound
+/// parameters and a VALUES list at 1000 row tuples. `columns` is >= 1.
+fn rows_per_statement(columns: usize) -> usize {
+    (PARAM_BUDGET / columns).clamp(1, ROW_BUDGET)
+}
+
+/// One snapshot cell as a bound parameter value.
+fn db_value(value: &TypedValue) -> DbValue {
+    match value {
+        TypedValue::Null => DbValue::Null,
+        TypedValue::Bool(b) => DbValue::Bool(*b),
+        TypedValue::Int(n) => DbValue::I64(*n),
+        TypedValue::Float(f) => DbValue::F64(*f),
+        TypedValue::Text(s) => DbValue::Text(s.clone()),
+        TypedValue::Bytes(b) => DbValue::Bytes(b.clone()),
+    }
+}
+
+/// Resolve a manifest-relative data path, rejecting escapes from the root.
+fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, ToolError> {
+    let p = Path::new(rel);
+    if rel.is_empty() || p.is_absolute() {
+        return Err(ToolError::PathEscape(format!(
+            "invalid data file path {rel}"
+        )));
+    }
+    if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(ToolError::PathEscape(format!(
+            "data file path escapes root: {rel}"
+        )));
+    }
+    Ok(root.join(p))
+}

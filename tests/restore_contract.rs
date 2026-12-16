@@ -5,17 +5,18 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use common::FakeSession;
+use tsql_util_tool_v2::db::DbValue;
 use tsql_util_tool_v2::description::{
-    Column, DescriptionSet, MetaDescription, ProcedureDescription, TableDescription,
+    Column, DescriptionSet, Identity, MetaDescription, ProcedureDescription, TableDescription,
     ViewDescription, write_description,
 };
 use tsql_util_tool_v2::restore::{RestoreOptions, restore_descriptions};
 
-/// Restore options with the given strictness and data loading enabled
-/// (the field has no effect until data loading lands).
+/// Restore options with the given strictness and data loading enabled.
 fn opts(strict: bool) -> RestoreOptions {
     RestoreOptions {
         strict,
@@ -163,5 +164,287 @@ async fn cycle_is_reported() {
         restore_descriptions(&mut [session], &root, &opts(true))
             .await
             .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Data-load phase
+// ---------------------------------------------------------------------------
+
+/// `dbo.users` with an identity `id` column, so the data phase must bracket
+/// the inserts with SET IDENTITY_INSERT ON/OFF.
+fn identity_users_set() -> DescriptionSet {
+    DescriptionSet {
+        meta: Some(MetaDescription::default()),
+        tables: vec![TableDescription {
+            schema: "dbo".into(),
+            name: "users".into(),
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    data_type: "int".into(),
+                    nullable: false,
+                    identity: Some(Identity {
+                        seed: 1,
+                        increment: 1,
+                    }),
+                    ..Column::default()
+                },
+                Column {
+                    name: "name".into(),
+                    data_type: "nvarchar(50)".into(),
+                    ..Column::default()
+                },
+            ],
+            ..TableDescription::default()
+        }],
+        ..DescriptionSet::default()
+    }
+}
+
+/// Two tables (`dbo.users`, `dbo.logs`), both with `id`/`name` columns.
+fn two_table_set() -> DescriptionSet {
+    let mut set = identity_users_set();
+    set.tables.push(TableDescription {
+        schema: "dbo".into(),
+        name: "logs".into(),
+        columns: vec![
+            Column {
+                name: "id".into(),
+                data_type: "int".into(),
+                nullable: false,
+                ..Column::default()
+            },
+            Column {
+                name: "name".into(),
+                data_type: "nvarchar(50)".into(),
+                ..Column::default()
+            },
+        ],
+        ..TableDescription::default()
+    });
+    set
+}
+
+/// Write a two-column (`id` Int64, `name` Utf8) Parquet snapshot with `rows`
+/// rows (`id = i`, `name = "row{i}"`) at `path`; returns the file's SHA-256
+/// hex digest.
+fn write_snapshot_parquet(path: &Path, rows: i64) -> String {
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use sha2::{Digest, Sha256};
+
+    let ids: Vec<i64> = (0..rows).collect();
+    let names: Vec<String> = (0..rows).map(|i| format!("row{i}")).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(names)),
+        ],
+    )
+    .expect("record batch");
+    let file = std::fs::File::create(path).expect("create parquet file");
+    let mut writer = ArrowWriter::try_new(file, schema, None).expect("parquet writer");
+    writer.write(&batch).expect("write parquet batch");
+    writer.close().expect("close parquet writer");
+
+    let bytes = std::fs::read(path).expect("read parquet back");
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Write one table's data file under `<root>/data/` and return the
+/// `(qualified name, sha256, row count)` manifest entry for it.
+fn snapshot_entry(root: &Path, table: &str, rows: i64) -> (String, String, u64) {
+    std::fs::create_dir_all(root.join("data")).expect("create data dir");
+    let sha = write_snapshot_parquet(&root.join("data").join(format!("{table}.parquet")), rows);
+    (table.to_string(), sha, rows as u64)
+}
+
+/// Write `<root>/manifest.toml` listing the given complete Parquet snapshots.
+fn write_manifest(root: &Path, entries: &[(String, String, u64)]) {
+    let mut text =
+        String::from("snapshot_format_version = 1\nengine = \"sqlserver\"\ndialect = \"tsql\"\n");
+    for (name, sha, rows) in entries {
+        text.push_str(&format!(
+            "\n[[tables]]\nname = \"{name}\"\nmode = \"complete\"\nformat = \"parquet\"\
+             \npath = \"data/{name}.parquet\"\nrow_count = {rows}\nsha256 = \"{sha}\"\n"
+        ));
+    }
+    std::fs::write(root.join("manifest.toml"), text).expect("write manifest");
+}
+
+#[tokio::test]
+async fn restore_loads_complete_snapshots_with_bound_chunks() {
+    let root = temp_root("dataload");
+    write_description(&root, &identity_users_set()).expect("write description tree");
+    let entry = snapshot_entry(&root, "dbo.users", 2500);
+    write_manifest(&root, &[entry]);
+
+    let mut sessions = [FakeSession::new()];
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("restore with data load must succeed");
+
+    let data = report.data.as_ref().expect("data phase must run");
+    assert_eq!(data.loaded, vec![("dbo.users".to_string(), 2500)]);
+    assert_eq!(data.skipped, Vec::new());
+    assert_eq!(data.failed, Vec::new());
+
+    let calls = &sessions[0].calls;
+    let nocheck = calls
+        .iter()
+        .position(|(q, _)| q.contains("NOCHECK CONSTRAINT ALL"))
+        .expect("constraints disabled before loading");
+    let inserts: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (q, _))| q.contains("INSERT INTO [dbo].[users]"))
+        .map(|(i, _)| i)
+        .collect();
+    // 2500 rows, 2 columns -> chunk size max(1, min(1000, 2000 / 2)) = 1000
+    // rows per statement: three statements, at most 2000 bound params each.
+    assert_eq!(inserts.len(), 3, "expected 3 chunked INSERT statements");
+    let rows_per_stmt: Vec<usize> = inserts.iter().map(|&i| calls[i].1.len() / 2).collect();
+    assert_eq!(rows_per_stmt, vec![1000, 1000, 500]);
+    for &i in &inserts {
+        assert!(
+            calls[i].1.len() <= 2100,
+            "at most 2100 bound parameters per statement"
+        );
+    }
+    assert!(nocheck < inserts[0], "NOCHECK runs before the first insert");
+
+    // Bound parameters only: placeholders in SQL, values in the param list.
+    assert!(calls[inserts[0]].0.contains("@P1"));
+    assert!(
+        !calls[inserts[0]].0.contains("row1"),
+        "no literal row values"
+    );
+    assert!(matches!(calls[inserts[0]].1[0], DbValue::I64(0)));
+
+    // Identity insert is bracketed ON ... OFF around the inserts.
+    let on = calls
+        .iter()
+        .position(|(q, _)| q.contains("SET IDENTITY_INSERT") && q.contains("ON"))
+        .expect("identity insert ON");
+    let off = calls
+        .iter()
+        .position(|(q, _)| q.contains("SET IDENTITY_INSERT") && q.contains("OFF"))
+        .expect("identity insert OFF");
+    assert!(on < inserts[0]);
+    assert!(off > *inserts.last().expect("at least one insert"));
+
+    // Constraints are re-validated (trusted again) after the commit.
+    let commit = calls
+        .iter()
+        .position(|(q, _)| q == "COMMIT TRANSACTION")
+        .expect("per-table transaction commit");
+    let recheck = calls
+        .iter()
+        .position(|(q, _)| q.contains("WITH CHECK CHECK CONSTRAINT ALL"))
+        .expect("constraint re-validation");
+    assert!(recheck > commit);
+
+    // Never any DELETE.
+    assert!(
+        !calls
+            .iter()
+            .any(|(q, _)| q.to_ascii_uppercase().contains("DELETE"))
+    );
+}
+
+#[tokio::test]
+async fn restore_never_loads_into_preexisting_table() {
+    let root = temp_root("preexisting");
+    write_description(&root, &two_table_set()).expect("write description tree");
+    let users = snapshot_entry(&root, "dbo.users", 5);
+    let logs = snapshot_entry(&root, "dbo.logs", 3);
+    write_manifest(&root, &[users, logs]);
+
+    let mut sessions = [FakeSession::new()];
+    // The first CREATE TABLE fails ("exists"). read_description returns
+    // tables alphabetically, so the first CREATE is dbo.logs.
+    sessions[0].fail_at = Some(0);
+
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("non-strict restore continues past the failure");
+    assert!(
+        report.failed.iter().any(|(name, _)| name == "dbo.logs"),
+        "the preexisting table's CREATE is a reported object failure: \
+         failed={:?} first_call={:?}",
+        report.failed,
+        sessions[0].calls.first().map(|(q, _)| q.clone())
+    );
+
+    let data = report.data.as_ref().expect("data phase must run");
+    assert_eq!(data.loaded, vec![("dbo.users".to_string(), 5)]);
+    assert!(
+        data.skipped
+            .iter()
+            .any(|(name, reason)| name == "dbo.logs" && reason.contains("not created")),
+        "the table this run did not create is skipped with a reason: {data:?}"
+    );
+    assert_eq!(data.failed, Vec::new());
+
+    // No INSERT (and no DELETE) ever touches the table that was not created.
+    assert!(
+        !sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q.contains("INSERT INTO [dbo].[logs]"))
+    );
+    assert!(
+        !sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q.to_ascii_uppercase().contains("DELETE"))
+    );
+}
+
+#[tokio::test]
+async fn restore_skip_data_loads_nothing() {
+    let root = temp_root("skipdata");
+    write_description(&root, &identity_users_set()).expect("write description tree");
+    let entry = snapshot_entry(&root, "dbo.users", 5);
+    write_manifest(&root, &[entry]);
+
+    let mut sessions = [FakeSession::new()];
+    let skip = RestoreOptions {
+        strict: false,
+        load_data: false,
+    };
+    let report = restore_descriptions(&mut sessions, &root, &skip)
+        .await
+        .expect("restore without data loading must succeed");
+
+    assert!(
+        report.data.is_none(),
+        "--skip-data leaves no data phase in the report"
+    );
+    assert!(
+        !sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q.contains("INSERT INTO"))
+    );
+    assert!(
+        !sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q.contains("CONSTRAINT"))
     );
 }
