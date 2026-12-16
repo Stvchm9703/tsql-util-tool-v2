@@ -118,3 +118,23 @@ tasks:
     file: docs/tasks/T5/P1-A_parallel_jobs_foundation.mdx
     completed: 2026-12-16
     commit: 1310e34
+  - id: T5-P4A
+    title: "7z archive module: pack and safe unpack"
+    file: docs/tasks/T5/P4-A_7z_archive_module.mdx
+    completed: 2026-12-16
+    commit: 05a7c2b
+  - id: T5-P2A
+    title: "Parallel backup table pull"
+    file: docs/tasks/T5/P2-A_parallel_backup_table_pull.mdx
+    completed: 2026-12-16
+    commit: 6fc4655
+  - id: T5-P2B
+    title: "Restore data load with parallel workers"
+    file: docs/tasks/T5/P2-B_restore_data_load_with_parallel_workers.mdx
+    completed: 2026-12-16
+    commit: 2dda9eb
+  - id: T5-P2C
+    title: "Parallel datasync planning"
+    file: docs/tasks/T5/P2-C_parallel_datasync_planning.mdx
+    completed: 2026-12-16
+    commit: 715e7ee

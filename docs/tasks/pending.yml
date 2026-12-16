@@ -1,8 +1,4 @@
 tasks:
-  - id: T5-P4B
-    title: "Backup --archive and restore from .7z"
-    file: docs/tasks/T5/P4-B_backup_restore_archive_wiring.mdx
-    depends_on: [T5-P4A, T5-P2B]
   - id: T5-P3A
     title: "Document parallel jobs and restore data load"
     file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
