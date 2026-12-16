@@ -19,4 +19,20 @@ tasks:
     title: "SQL Server driver proof and transactional DbSession"
     file: docs/tasks/T2/P1-A_sql_server_driver_proof_and_transactional_dbsession.mdx
     completed: 2026-12-16
+  - id: T1-P4A
+    title: "SQL Server schema emitter"
+    file: docs/tasks/T1/P4-A_sql_server_schema_emitter.mdx
+    completed: 2026-12-16
+  - id: T1-P6A
+    title: "Template generation with safe output paths"
+    file: docs/tasks/T1/P6-A_template_generation_with_safe_output_paths.mdx
+    completed: 2026-12-16
+  - id: T2-P2A
+    title: "Extract catalog objects and raw SQL definitions"
+    file: docs/tasks/T2/P2-A_extract_catalog_objects_and_raw_sql_definitions.mdx
+    completed: 2026-12-16
+  - id: T2-P4A
+    title: "Restore objects in dependency order"
+    file: docs/tasks/T2/P4-A_restore_objects_in_dependency_order.mdx
+    completed: 2026-12-16
 
