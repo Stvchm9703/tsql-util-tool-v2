@@ -104,13 +104,13 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
     // exists (pack_dir refuses too, but only after the backup ran, so
     // this check keeps the database out of a doomed run).
     let archive_path = opts.archive.then(|| archive_path_for(&opts.output));
-    if let Some(path) = &archive_path {
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(ToolError::Validation(format!(
-                "archive already exists: {}",
-                path.display()
-            )));
-        }
+    if let Some(path) = &archive_path
+        && fs::symlink_metadata(path).is_ok()
+    {
+        return Err(ToolError::Validation(format!(
+            "archive already exists: {}",
+            path.display()
+        )));
     }
     // `jobs` sessions are opened before any work; if any of them fails
     // to open the command aborts with no partial backup on disk.
