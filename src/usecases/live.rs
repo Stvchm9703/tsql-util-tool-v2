@@ -52,7 +52,7 @@ use crate::data::SnapshotManifest;
 use crate::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
 use crate::description::{DescriptionSet, TypeDescription, read_description};
 use crate::error::ToolError;
-use crate::restore::{RestoreReport, restore_descriptions};
+use crate::restore::{RestoreOptions, RestoreReport, restore_descriptions};
 
 /// Arguments of [`run_backup`], as parsed from the `backup` subcommand.
 #[derive(Debug, Clone)]
@@ -68,6 +68,9 @@ pub struct BackupArgs {
     pub skip_data: bool,
     /// Also export formatted `.sql` sidecars under `<output>/sql/`.
     pub emit_sql: bool,
+    /// Number of parallel workers (also the number of database sessions
+    /// opened for the run).
+    pub jobs: usize,
 }
 
 /// Back up the live database behind `DATABASE_CONNECTION` (or
@@ -84,14 +87,17 @@ pub struct BackupArgs {
 /// dumped — returns an [`Err`] and no success line is printed, so the
 /// caller exits non-zero without any credential in the error text.
 pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError> {
-    let (mut session, database) = session_from_env(opts.db_name.as_deref()).await?;
+    // `jobs` sessions are opened before any work; if any of them fails
+    // to open the command aborts with no partial backup on disk.
+    let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), opts.jobs).await?;
     let backup_opts = BackupOptions {
         skip_data: opts.skip_data,
         table_prefix: opts.table_prefix.clone().unwrap_or_default(),
         emit_sql: opts.emit_sql,
         db_name: database,
+        jobs: opts.jobs,
     };
-    let manifest = backup_database(&mut session, &opts.output, &backup_opts).await?;
+    let manifest = backup_database(&mut sessions, &opts.output, &backup_opts).await?;
     print_backup_summary(&opts.output, &manifest)?;
     Ok(manifest)
 }
@@ -107,10 +113,17 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
 /// non-zero whenever the report lists any failure.
 ///
 /// Restore is NOT atomic: objects created before a failure stay created
-/// (see [`crate::restore`]).
-pub async fn run_restore(desc_dir: &Path, strict: bool) -> Result<RestoreReport, ToolError> {
-    let (mut session, _) = session_from_env(None).await?;
-    let report = restore_descriptions(&mut session, desc_dir, strict).await?;
+/// (see [`crate::restore`]). `jobs` database sessions are opened before
+/// any work (a failure to open any of them aborts with no partial
+/// restore); the restore stack is sequential for now and uses only the
+/// first session.
+pub async fn run_restore(
+    desc_dir: &Path,
+    jobs: usize,
+    opts: &RestoreOptions,
+) -> Result<RestoreReport, ToolError> {
+    let (mut sessions, _) = sessions_from_env(None, jobs).await?;
+    let report = restore_descriptions(&mut sessions, desc_dir, opts).await?;
     println!(
         "created {} objects, {} failed",
         report.created.len(),
@@ -137,7 +150,7 @@ pub(crate) fn connection_configured() -> bool {
     env::var("DATABASE_CONNECTION").is_ok_and(|value| !value.trim().is_empty())
 }
 
-/// Connect to SQL Server using `DATABASE_CONNECTION`.
+/// Resolve the SQL Server connection config from `DATABASE_CONNECTION`.
 ///
 /// `.env` is loaded best-effort first (a missing or unreadable `.env` is
 /// not an error), so credentials can live in a project `.env` file. A
@@ -155,13 +168,13 @@ pub(crate) fn connection_configured() -> bool {
 /// [`SqlServerConfig::from_connection_string`], which never echoes any
 /// part of it in its errors.
 ///
-/// `db_name`, when given, overrides the connection string's database; the
-/// returned [`SqlServerSession`] connects straight into that database.
-/// The second return value is the effective database name (for
+/// `db_name`, when given, overrides the connection string's database; a
+/// session built from the returned [`SqlServerConfig`] connects straight
+/// into that database, whose name is the config's `database` field (for
 /// [`BackupOptions::db_name`]).
-pub(crate) async fn session_from_env(
+pub(crate) fn connection_config_from_env(
     db_name: Option<&str>,
-) -> Result<(SqlServerSession, String), ToolError> {
+) -> Result<SqlServerConfig, ToolError> {
     // Best effort: a missing or unreadable .env simply falls back to the
     // environment; only a *parse* failure is remembered. The error value is
     // deliberately dropped: its Display echoes the raw .env line.
@@ -201,9 +214,41 @@ pub(crate) async fn session_from_env(
     if let Some(name) = db_name.filter(|n| !n.is_empty()) {
         cfg.database = name.to_string();
     }
+    Ok(cfg)
+}
+
+/// Connect to SQL Server using `DATABASE_CONNECTION`; see
+/// [`connection_config_from_env`] for the `.env` handling and error
+/// contract (no credential can appear in any error text).
+///
+/// The second return value is the effective database name (for
+/// [`BackupOptions::db_name`]).
+pub(crate) async fn session_from_env(
+    db_name: Option<&str>,
+) -> Result<(SqlServerSession, String), ToolError> {
+    let cfg = connection_config_from_env(db_name)?;
     let database = cfg.database.clone();
     let session = connect_sqlserver(&cfg).await?;
     Ok((session, database))
+}
+
+/// Open `count` sessions from the env-resolved connection config (the
+/// same resolution and error contract as [`session_from_env`]).
+///
+/// All sessions are opened before any work starts, so a failure to open
+/// any of them aborts the command with no partial work; credentials
+/// never appear in the error text.
+pub(crate) async fn sessions_from_env(
+    db_name: Option<&str>,
+    count: usize,
+) -> Result<(Vec<SqlServerSession>, String), ToolError> {
+    let cfg = connection_config_from_env(db_name)?;
+    let database = cfg.database.clone();
+    let mut sessions = Vec::with_capacity(count);
+    for _ in 0..count {
+        sessions.push(connect_sqlserver(&cfg).await?);
+    }
+    Ok((sessions, database))
 }
 
 /// Extract `key` from `.env` `contents` with lenient, python-dotenv-like

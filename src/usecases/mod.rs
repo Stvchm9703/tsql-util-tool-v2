@@ -6,3 +6,4 @@
 pub mod live;
 pub mod migrate;
 pub mod offline;
+pub mod parallel;

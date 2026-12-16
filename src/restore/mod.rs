@@ -30,6 +30,18 @@ pub struct RestoreReport {
     pub failed: Vec<(String, String)>,
 }
 
+/// Options of [`restore_descriptions`].
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreOptions {
+    /// Abort at the first failing object instead of collecting failures
+    /// in the report.
+    pub strict: bool,
+    /// Load table data from the backup's Parquet snapshots. Plumbing
+    /// for a later update: the flag is accepted today, but data loading
+    /// is not implemented yet, so it has no effect.
+    pub load_data: bool,
+}
+
 /// One object scheduled for restore.
 struct RestoreObject {
     /// Qualified name `schema.name`.
@@ -55,17 +67,24 @@ const RANK_INDEX: u8 = 7;
 /// Recreate every object described under `source` (a description directory),
 /// in dependency order, through `session`.
 ///
-/// With `strict = true` the run stops at the first failure and returns an
-/// `Err` naming the object and the database error — success is never reported
-/// after a failure. With `strict = false` failures are collected in
-/// [`RestoreReport::failed`] and the run continues.
+/// With [`RestoreOptions::strict`] the run stops at the first failure and
+/// returns an `Err` naming the object and the database error — success is
+/// never reported after a failure. With `strict = false` failures are
+/// collected in [`RestoreReport::failed`] and the run continues.
 ///
 /// A dependency cycle is an `Err` naming the objects in the cycle.
-pub async fn restore_descriptions(
-    session: &mut impl DbSession,
+pub async fn restore_descriptions<S: DbSession>(
+    sessions: &mut [S],
     source: &Path,
-    strict: bool,
+    opts: &RestoreOptions,
 ) -> Result<RestoreReport, ToolError> {
+    // Sequential for now: only the primary session (sessions[0]) is
+    // used; the remaining sessions are reserved for parallel work.
+    let Some(session) = sessions.first_mut() else {
+        return Err(ToolError::Validation(
+            "restore requires at least one database session".into(),
+        ));
+    };
     let set = read_description(source)?;
     let mut report = RestoreReport::default();
 
@@ -77,7 +96,7 @@ pub async fn restore_descriptions(
         match run_ddl(session, &ddl).await {
             Ok(()) => report.created.push(format!("schema {schema}")),
             Err(e) => {
-                if strict {
+                if opts.strict {
                     return Err(ToolError::Db(format!("schema {schema}: {e}")));
                 }
                 report
@@ -94,7 +113,7 @@ pub async fn restore_descriptions(
         match run_ddl(session, &obj.ddl).await {
             Ok(()) => report.created.push(obj.qn.clone()),
             Err(e) => {
-                if strict {
+                if opts.strict {
                     return Err(ToolError::Db(format!("{}: {e}", obj.qn)));
                 }
                 report.failed.push((obj.qn.clone(), e.to_string()));

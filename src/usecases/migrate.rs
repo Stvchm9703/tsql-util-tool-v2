@@ -704,6 +704,9 @@ pub struct DatasyncArgs {
     /// Plan only tables whose qualified or bare name starts with this
     /// prefix.
     pub table_prefix: Option<String>,
+    /// Number of parallel workers (plumbing for later parallel planning;
+    /// the loop stays sequential for now).
+    pub jobs: usize,
 }
 
 /// Plan the keyed data change between two validated snapshots and write

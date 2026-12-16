@@ -133,6 +133,7 @@ fn opts() -> BackupOptions {
         table_prefix: String::new(),
         emit_sql: false,
         db_name: "contract".to_string(),
+        jobs: 1,
     }
 }
 
@@ -150,7 +151,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn interrupted_backup_has_no_complete_manifest() {
     let dest = scratch("interrupted");
-    let mut fake = BackupFake::new(
+    let fake = BackupFake::new(
         vec![("computed_definition", items_column_rows())],
         vec![(
             "[dbo].[items]",
@@ -162,7 +163,7 @@ async fn interrupted_backup_has_no_complete_manifest() {
             ],
         )],
     );
-    let result = backup_database(&mut fake, &dest, &opts()).await;
+    let result = backup_database(&mut [fake], &dest, &opts()).await;
     assert!(result.is_err());
     // No manifest may exist: the backup never became complete.
     assert!(!dest.join("manifest.toml").exists());
@@ -171,7 +172,7 @@ async fn interrupted_backup_has_no_complete_manifest() {
 #[tokio::test]
 async fn unsupported_or_lossy_value_fails() {
     let dest = scratch("lossy");
-    let mut fake = BackupFake::new(
+    let fake = BackupFake::new(
         vec![("computed_definition", items_column_rows())],
         vec![(
             "[dbo].[items]",
@@ -183,7 +184,7 @@ async fn unsupported_or_lossy_value_fails() {
             ]))],
         )],
     );
-    let result = backup_database(&mut fake, &dest, &opts()).await;
+    let result = backup_database(&mut [fake], &dest, &opts()).await;
     assert!(result.is_err());
     assert!(!dest.join("manifest.toml").exists());
 }
@@ -194,7 +195,7 @@ async fn format_failed_backup_sql_is_raw() {
     // Unterminated string literal: the formatter cannot parse this, so the
     // fallback must keep the entire raw definition.
     let raw = "CREATE PROCEDURE bad\nAS\nSELECT 'unterminated\n";
-    let mut fake = BackupFake::new(
+    let fake = BackupFake::new(
         vec![(
             "object_kind",
             vec![row(&[
@@ -209,7 +210,7 @@ async fn format_failed_backup_sql_is_raw() {
     let mut options = opts();
     options.emit_sql = true;
     options.skip_data = true;
-    backup_database(&mut fake, &dest, &options).await.unwrap();
+    backup_database(&mut [fake], &dest, &options).await.unwrap();
     let sidecar = dest.join("sql/dbo.bad.sql");
     assert!(sidecar.exists(), "sql sidecar must exist");
     let content = std::fs::read_to_string(&sidecar).unwrap();
@@ -221,8 +222,8 @@ async fn format_failed_backup_sql_is_raw() {
 #[tokio::test]
 async fn empty_table_complete_has_valid_manifest() {
     let dest = scratch("empty_table");
-    let mut fake = BackupFake::new(vec![("computed_definition", items_column_rows())], vec![]);
-    let manifest = backup_database(&mut fake, &dest, &opts()).await.unwrap();
+    let fake = BackupFake::new(vec![("computed_definition", items_column_rows())], vec![]);
+    let manifest = backup_database(&mut [fake], &dest, &opts()).await.unwrap();
     assert_eq!(manifest.tables.len(), 1);
     let entry = &manifest.tables[0];
     assert_eq!(entry.table, "dbo.items");

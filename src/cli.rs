@@ -43,10 +43,12 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::error::ToolError;
+use crate::restore::RestoreOptions;
 use crate::usecases::migrate::{
     ConvertCsvArgs, DatasyncArgs, DownArgs, HistoryArgs, InitArgs, LoadArgs, NewArgs, StatusArgs,
     UpArgs,
 };
+use crate::usecases::parallel::{default_jobs, jobs_value_parser};
 use crate::usecases::{live, migrate, offline};
 
 /// Offline T-SQL description, diff and generation tooling.
@@ -160,6 +162,12 @@ enum Command {
         /// Also export formatted .sql sidecars under <output>/sql/.
         #[arg(long)]
         emit_sql: bool,
+
+        /// Parallel workers, 1 to max(1, 75% of this machine's logical
+        /// cores); default 4 capped by that max. For backup this is
+        /// also the number of database connections opened.
+        #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
+        jobs: usize,
     },
 
     /// Recreate the objects of a description directory in the live
@@ -172,6 +180,18 @@ enum Command {
         /// failures.
         #[arg(long)]
         strict: bool,
+
+        /// Skip loading table data from the backup's Parquet snapshots
+        /// (accepted now; data loading arrives with a later update and
+        /// has no effect until then).
+        #[arg(long)]
+        skip_data: bool,
+
+        /// Parallel workers, 1 to max(1, 75% of this machine's logical
+        /// cores); default 4 capped by that max. For restore this is
+        /// also the number of database connections opened.
+        #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
+        jobs: usize,
     },
 
     /// Author and apply auditable migrations (see `migrate --help`).
@@ -202,6 +222,12 @@ enum Command {
         /// this prefix.
         #[arg(long)]
         table_prefix: Option<String>,
+
+        /// Parallel workers, 1 to max(1, 75% of this machine's logical
+        /// cores); default 4 capped by that max (planning stays
+        /// sequential for now).
+        #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
+        jobs: usize,
     },
 
     /// Convert a legacy complete CSV snapshot into validated Parquet.
@@ -400,6 +426,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             table_prefix,
             skip_data,
             emit_sql,
+            jobs,
         } => {
             let args = live::BackupArgs {
                 output,
@@ -407,12 +434,25 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 table_prefix,
                 skip_data,
                 emit_sql,
+                jobs,
             };
             tokio_runtime()?.block_on(live::run_backup(args))?;
             Ok(())
         }
-        Command::Restore { desc_dir, strict } => {
-            let report = tokio_runtime()?.block_on(live::run_restore(&desc_dir, strict))?;
+        Command::Restore {
+            desc_dir,
+            strict,
+            skip_data,
+            jobs,
+        } => {
+            let report = tokio_runtime()?.block_on(live::run_restore(
+                &desc_dir,
+                jobs,
+                &RestoreOptions {
+                    strict,
+                    load_data: !skip_data,
+                },
+            ))?;
             if report.failed.is_empty() {
                 Ok(())
             } else {
@@ -491,12 +531,14 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             output,
             project,
             table_prefix,
+            jobs,
         } => migrate::run_datasync(DatasyncArgs {
             source,
             target,
             output,
             project: cwd_dir(project)?,
             table_prefix,
+            jobs,
         }),
         Command::ConvertCsv {
             source_csv,

@@ -1609,6 +1609,9 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         table_prefix: optional(2),
         skip_data: flag(3),
         emit_sql: flag(4),
+        // The TUI form has no worker-count input yet; the default
+        // worker limit applies (behavior stays sequential for now).
+        jobs: crate::usecases::parallel::default_jobs(),
     };
     Ok((
         Screen::BackupProgress { summary: None },

@@ -29,9 +29,14 @@ pub struct BackupOptions {
     pub emit_sql: bool,
     /// Database name of the backup (recorded with the backup run).
     pub db_name: String,
+    /// Number of parallel workers (matches `sessions.len()`); plumbing
+    /// for parallel table dumps — the current implementation is
+    /// sequential and uses only the first session.
+    pub jobs: usize,
 }
 
-/// Back up the live database behind `session` into `dest`.
+/// Back up the live database behind `sessions[0]` (the catalog session)
+/// into `dest`; `sessions.len()` equals [`BackupOptions::jobs`].
 ///
 /// The canonical TOML description tree is written first. Unless
 /// [`BackupOptions::skip_data`] is set, every selected table is then streamed
@@ -46,13 +51,20 @@ pub struct BackupOptions {
 ///
 /// Tables are dumped one by one outside a single snapshot transaction, so the
 /// manifest records `consistency = "per-table"`.
-pub async fn backup_database(
-    session: &mut impl DbSession,
+pub async fn backup_database<S: DbSession>(
+    sessions: &mut [S],
     dest: &Path,
     opts: &BackupOptions,
 ) -> Result<SnapshotManifest, ToolError> {
+    // Sequential for now: only the catalog session (sessions[0]) is
+    // used; the remaining sessions are reserved for parallel dumps.
+    let Some(session) = sessions.first_mut() else {
+        return Err(ToolError::Validation(
+            "backup requires at least one database session".into(),
+        ));
+    };
     fs::create_dir_all(dest)?;
-    let set = extract_descriptions(session).await?;
+    let set = extract_descriptions(&mut *session).await?;
     // The description tree is the canonical record; raw SQL bodies are kept
     // byte-for-byte by the writer.
     write_description(dest, &set)?;

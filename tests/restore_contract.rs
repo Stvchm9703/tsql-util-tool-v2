@@ -12,7 +12,16 @@ use tsql_util_tool_v2::description::{
     Column, DescriptionSet, MetaDescription, ProcedureDescription, TableDescription,
     ViewDescription, write_description,
 };
-use tsql_util_tool_v2::restore::restore_descriptions;
+use tsql_util_tool_v2::restore::{RestoreOptions, restore_descriptions};
+
+/// Restore options with the given strictness and data loading enabled
+/// (the field has no effect until data loading lands).
+fn opts(strict: bool) -> RestoreOptions {
+    RestoreOptions {
+        strict,
+        load_data: true,
+    }
+}
 
 /// A fresh temp directory for one test's description tree.
 fn temp_root(tag: &str) -> PathBuf {
@@ -61,8 +70,8 @@ async fn restore_modules_in_valid_batches() {
     let root = temp_root("batches");
     write_description(&root, &batch_set()).expect("write description tree");
 
-    let mut session = FakeSession::new();
-    let report = restore_descriptions(&mut session, &root, false)
+    let mut sessions = [FakeSession::new()];
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
         .await
         .expect("restore must succeed");
 
@@ -72,7 +81,7 @@ async fn restore_modules_in_valid_batches() {
         vec!["dbo.users".to_string(), "dbo.get_users".to_string()]
     );
 
-    let sqls: Vec<&str> = session.calls.iter().map(|(q, _)| q.as_str()).collect();
+    let sqls: Vec<&str> = sessions[0].calls.iter().map(|(q, _)| q.as_str()).collect();
     let table_at = sqls
         .iter()
         .position(|q| q.contains("CREATE TABLE") && q.contains("[users]"))
@@ -105,10 +114,10 @@ async fn strict_restore_aborts_on_error() {
     let root = temp_root("strict");
     write_description(&root, &batch_set()).expect("write description tree");
 
-    let mut session = FakeSession::new();
-    session.fail_at = Some(0); // the first call (table DDL) fails
+    let mut sessions = [FakeSession::new()];
+    sessions[0].fail_at = Some(0); // the first call (table DDL) fails
 
-    let err = restore_descriptions(&mut session, &root, true)
+    let err = restore_descriptions(&mut sessions, &root, &opts(true))
         .await
         .unwrap_err();
     let msg = err.to_string();
@@ -118,7 +127,7 @@ async fn strict_restore_aborts_on_error() {
     );
     // Aborted at the first failure: the procedure is never attempted.
     assert!(
-        !session
+        !sessions[0]
             .calls
             .iter()
             .any(|(q, _)| q.contains("CREATE PROCEDURE"))
@@ -149,9 +158,9 @@ async fn cycle_is_reported() {
     };
     write_description(&root, &set).expect("write description tree");
 
-    let mut session = FakeSession::new();
+    let session = FakeSession::new();
     assert!(
-        restore_descriptions(&mut session, &root, true)
+        restore_descriptions(&mut [session], &root, &opts(true))
             .await
             .is_err()
     );

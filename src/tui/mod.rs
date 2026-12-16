@@ -34,7 +34,7 @@ use crate::migration::{
     MigrationBundle, MigrationConfig, MigrationKind, MigrationState, RollbackKind, compute_status,
     discover_migrations, ensure_tracking_schema, read_migration_config,
 };
-use crate::restore::RestoreReport;
+use crate::restore::{RestoreOptions, RestoreReport};
 use crate::sql::format::format_sql_or_original;
 use crate::usecases::live::{self, BackupArgs, connection_configured, session_from_env};
 use crate::usecases::migrate::{
@@ -42,6 +42,7 @@ use crate::usecases::migrate::{
     run_datasync, run_down, run_init, run_load, run_new, run_up,
 };
 use crate::usecases::offline;
+use crate::usecases::parallel::default_jobs;
 use state::{
     BackupOutcome, BackupSuccess, ConnectionSummary, HistoryRowView, HistoryView, MigrateArgs,
     MigrateOutcome, MigrationPreview, MigrationPreviewEntry, OfflineCommand, RestoreArgs,
@@ -285,9 +286,24 @@ impl LiveTask {
     }
 
     fn spawn_restore(args: RestoreArgs) -> Self {
+        let strict = args.strict;
+        let desc_dir = args.desc_dir;
         let (tx, rx) = mpsc::channel();
         let handle = tokio::spawn(async move {
-            let _ = tx.send(live::run_restore(&args.desc_dir, args.strict).await);
+            // The TUI form has no worker-count input yet; the default
+            // worker limit applies (behavior stays sequential for now).
+            let _ = tx.send(
+                live::run_restore(
+                    &desc_dir,
+                    default_jobs(),
+                    &RestoreOptions {
+                        strict,
+                        // The TUI restore form has no --skip-data toggle.
+                        load_data: true,
+                    },
+                )
+                .await,
+            );
         });
         LiveTask::Restore { handle, rx }
     }
@@ -489,6 +505,8 @@ async fn run_migrate(args: MigrateArgs) -> Result<MigrateOutcome, ToolError> {
             output,
             project,
             table_prefix,
+            // The TUI form has no worker-count input yet.
+            jobs: default_jobs(),
         })
         .map(|()| MigrateOutcome::Done("data sync bundle(s) written".into())),
         MigrateArgs::ConvertCsv {
