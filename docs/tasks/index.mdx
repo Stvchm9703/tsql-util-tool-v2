@@ -17,7 +17,9 @@ title: Task Board
 - T3-P8A → T2-P5B — depends_on re-pointed: T2-P5A superseded by fix task T2-P5B
 - T4-P3A → T2-P5B — depends_on re-pointed: T2-P5A superseded by fix task T2-P5B
 - T5-P2A/B/C → T5-P1A — P1A owns all shared edits (cli.rs, live.rs args, signatures, tokio sync) so the P2 trio touch disjoint files
-- T5-P3A → T5-P2A/B/C — docs describe the finished --jobs and restore data-load behavior
+- T5-P3A → T5-P2A/B/C, T5-P4B — docs describe the finished --jobs, restore data-load and 7z archive behavior
+- T5-P4A → T5-P1A — both edit Cargo.toml; P4A otherwise only creates new files so it runs alongside P2A/B/C
+- T5-P4B → T5-P4A, T5-P2B — wiring edits live.rs run_restore, which P2B also edits
 
 ## Issues Raised {#issues-raised}
 

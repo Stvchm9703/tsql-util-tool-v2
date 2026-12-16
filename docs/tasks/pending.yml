@@ -11,7 +11,15 @@ tasks:
     title: "Parallel datasync planning"
     file: docs/tasks/T5/P2-C_parallel_datasync_planning.mdx
     depends_on: [T5-P1A]
+  - id: T5-P4A
+    title: "7z archive module: pack and safe unpack"
+    file: docs/tasks/T5/P4-A_7z_archive_module.mdx
+    depends_on: [T5-P1A]
+  - id: T5-P4B
+    title: "Backup --archive and restore from .7z"
+    file: docs/tasks/T5/P4-B_backup_restore_archive_wiring.mdx
+    depends_on: [T5-P4A, T5-P2B]
   - id: T5-P3A
     title: "Document parallel jobs and restore data load"
     file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
-    depends_on: [T5-P2A, T5-P2B, T5-P2C]
+    depends_on: [T5-P2A, T5-P2B, T5-P2C, T5-P4B]

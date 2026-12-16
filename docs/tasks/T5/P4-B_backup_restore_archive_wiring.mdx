@@ -1,0 +1,74 @@
+---
+id: T5-P4B
+taskNumber: 5
+phase: 4
+minor: "B"
+title: "Backup --archive and restore from .7z"
+---
+
+# Task 4.B — Backup `--archive` and restore from `.7z`
+
+## Objective
+
+Wire the 7z module into the live commands: `backup --archive` turns the finished backup directory into one `<OUTPUT>.7z` file, and `restore` accepts a `.7z` backup in place of a directory (extracts to a temp dir, restores, always cleans up). Restore-side detection lives in the use case so the TUI gets it automatically.
+
+Depends on: T5-P4A, T5-P2B (both edit src/usecases/live.rs / restore flow).
+
+---
+
+## Target Files
+
+### Modify
+
+- src/cli.rs (`--archive` on backup; restore help text mentions `.7z`)
+- src/usecases/live.rs (`BackupArgs.archive`; archive step in `run_backup`; extract step in `run_restore`)
+- src/tui/state.rs (call-site ONLY: set `archive: false` where `BackupArgs` is built; no new TUI toggle)
+
+---
+
+## Required Public APIs
+
+```text
+backup  -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive]
+restore DESC-DIR|BACKUP.7z [--strict] [--skip-data] [-j|--jobs N]
+```
+
+---
+
+## Required Behaviors
+
+- `backup --archive`: run the normal backup into OUTPUT; only after it fully succeeds (manifest written), `pack_dir(OUTPUT, OUTPUT.7z)`, then verify the archive by unpacking it into a temp dir and comparing file count, total bytes **and** every manifest sha256 against the unpacked Parquet files; only then remove the OUTPUT directory. Print `archived N files (B bytes) to <OUTPUT>.7z`. If `<OUTPUT>.7z` already exists, refuse **before** connecting to the database. Any archive/verify failure → keep the OUTPUT directory intact, remove the partial archive, exit non-zero.
+- Backup failure (no manifest) → no archive is ever created (existing no-partial-backup guarantee).
+- `restore` with a path where `is_7z_archive` is true: unpack into a fresh unique dir under `std::env::temp_dir()`, print `extracted N files from <archive>`, run the normal restore (objects + T5-P2B data load, manifest sha256 verified as usual) from it, and delete the temp dir afterwards on success AND on failure. Directories behave exactly as before.
+- Credentials never enter archives (backups contain none) and are never printed.
+
+---
+
+## Implementation Constraints
+
+- Use only `crate::archive` APIs; no external 7z binary.
+- Do not touch src/backup/, src/restore/, src/archive.rs, src/usecases/migrate.rs.
+- Rust edition 2024.
+
+---
+
+## Steps
+
+- [ ] Implement, then verify: `cargo build`; `backup --help` shows `--archive`; offline check — create a synthetic backup-shaped dir, call the restore extract path via a tiny `#[cfg(test)]` unit test in live.rs only if it needs no DB (otherwise document); full `cargo test`; `cargo fmt --check`; clippy clean in touched files.
+- [ ] Live gate (real backup → archive → restore) only with a disposable SQL Server 2017; otherwise report `LIVE GATE BLOCKED: no test database`.
+- [ ] Commit, move this entry `active.yml` → `done.yml`.
+
+---
+
+## Expected Tests
+
+- None required beyond keeping the suite green (the archive module itself is tested in T5-P4A); verification by the steps above.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/cli.rs src/usecases/live.rs src/tui/state.rs
+git commit -m "feat: archive backups to 7z and restore from 7z"
+```

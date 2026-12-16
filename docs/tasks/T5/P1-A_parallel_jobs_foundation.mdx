@@ -29,6 +29,7 @@ Lay the shared groundwork for parallel data transfer: one `-j/--jobs N` argument
 - src/backup/mod.rs (`BackupOptions.jobs` + slice-of-sessions signature ONLY — keep the sequential loop)
 - src/restore/mod.rs (`RestoreOptions { strict, load_data }` + slice-of-sessions signature ONLY — keep current behavior)
 - tests/backup_contract.rs, tests/restore_contract.rs (call-site updates ONLY)
+- src/tui/state.rs, src/tui/mod.rs (call-site updates ONLY: the TUI builds `BackupArgs` and calls `run_restore` directly — default jobs, `load_data: true`; added by master after planning)
 - Cargo.toml / Cargo.lock (enable tokio feature `sync` for `Semaphore`, used by T5-P2A/B)
 
 ---
@@ -97,6 +98,6 @@ datasync SOURCE TARGET -o OUTPUT [-C PROJECT] [--table-prefix PREFIX] [-j|--jobs
 ## Suggested Commit
 
 ```bash
-git add src/usecases src/cli.rs src/backup/mod.rs src/restore/mod.rs tests/backup_contract.rs tests/restore_contract.rs Cargo.toml Cargo.lock
+git add src/usecases src/cli.rs src/backup/mod.rs src/restore/mod.rs src/tui tests/backup_contract.rs tests/restore_contract.rs Cargo.toml Cargo.lock
 git commit -m "feat: add --jobs worker limit and session fan-out foundation"
 ```

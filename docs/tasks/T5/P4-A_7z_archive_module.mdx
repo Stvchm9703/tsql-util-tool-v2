@@ -1,0 +1,83 @@
+---
+id: T5-P4A
+taskNumber: 5
+phase: 4
+minor: "A"
+title: "7z archive module: pack and safe unpack"
+---
+
+# Task 4.A — 7z archive module: pack and safe unpack
+
+## Objective
+
+Add a self-contained, pure-Rust 7z module (no external `7z.exe`) that packs a backup directory into a single `.7z` file and safely unpacks one. Wiring into `backup`/`restore` is T5-P4B; this task only creates the module and its tests, so it can run in parallel with T5-P2A/B/C.
+
+Depends on: T5-P1A (Cargo.toml is edited there; avoid concurrent Cargo.toml edits).
+
+---
+
+## Target Files
+
+### Create
+
+- src/archive.rs
+- tests/archive_roundtrip.rs
+
+### Modify
+
+- src/lib.rs (`pub mod archive;`)
+- Cargo.toml / Cargo.lock (`cargo add sevenz-rust2` — pure Rust, LZMA2; pick the current release and confirm the API on docs.rs, do not invent it)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct ArchiveSummary { pub files: u64, pub bytes: u64 }
+pub fn is_7z_archive(path: &Path) -> bool;                                          // regular file starting with 7z magic 37 7A BC AF 27 1C
+pub fn pack_dir(src_dir: &Path, archive_path: &Path) -> Result<ArchiveSummary, ToolError>;
+pub fn unpack(archive_path: &Path, dest_dir: &Path) -> Result<ArchiveSummary, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `pack_dir`: archives every regular file under `src_dir` with relative, forward-slash entry names in **sorted** order (deterministic); LZMA2 compression; writes `<archive_path>.tmp` then renames (atomic publish); refuses to overwrite an existing `archive_path`; streams file contents (never loads a whole Parquet file into memory); refuses symlinks. The output must be a standard 7z file readable by 7-Zip.
+- `unpack` (archives are untrusted input): `dest_dir` must not exist or must be empty; reject — before writing anything for that entry — entry names that are absolute, contain a drive/UNC prefix, a `..` component, or a backslash-escaped equivalent, and reject duplicate names and symlink entries; every written path must canonicalize inside `dest_dir`; stream entries to disk. On any error, remove everything this call wrote under `dest_dir` and return the error.
+- Integrity stays with the existing layer: after unpack, the backup's `manifest.toml` sha256 values are what callers verify (T5-P4B / restore); this module does not invent a second checksum format.
+- No encryption/password support (out of scope; credentials never go into archives anyway).
+
+---
+
+## Implementation Constraints
+
+- Only touch the files listed. Do not touch src/cli.rs, src/usecases/, src/backup/, src/restore/, src/tui/ (other builders own them in this wave).
+- Rust edition 2024; public functions return `Result<_, ToolError>`.
+
+---
+
+## Steps
+
+- [ ] Write the expected tests (synthetic temp trees only); confirm they fail.
+- [ ] Implement src/archive.rs.
+- [ ] `cargo test --test archive_roundtrip`, full `cargo test`, `cargo fmt --check`, clippy clean in your files.
+- [ ] If `7z` / `7z.exe` happens to be on PATH, list your test archive with it once and report the result (optional cross-check).
+- [ ] Commit, move this entry `active.yml` → `done.yml`.
+
+---
+
+## Expected Tests
+
+- pack_unpack_roundtrip_is_byte_identical: tree with `manifest.toml`, `tables/a.toml`, `data/dbo.T.parquet` (synthetic bytes, ~1 MB) → pack → unpack → same relative paths and bytes; entry order sorted.
+- unpack_rejects_path_traversal: an archive containing an entry named `../evil.txt` (build it with the crate's writer) → Err, and no file exists outside `dest_dir`.
+- pack_refuses_existing_archive.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/archive.rs src/lib.rs tests/archive_roundtrip.rs Cargo.toml Cargo.lock
+git commit -m "feat: add pure-Rust 7z pack and safe unpack"
+```

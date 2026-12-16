@@ -12,7 +12,7 @@ title: "Document parallel jobs and restore data load"
 
 Update the user-facing docs for `-j/--jobs` (backup, restore, datasync), the worker limit rule, and the new restore data-load phase.
 
-Depends on: T5-P2A, T5-P2B, T5-P2C.
+Depends on: T5-P2A, T5-P2B, T5-P2C, T5-P4B.
 
 ---
 
@@ -31,6 +31,7 @@ Depends on: T5-P2A, T5-P2B, T5-P2C.
 - Command lines show `[-j|--jobs N]` on backup, restore, datasync and `[--skip-data]` on restore, matching `--help` output.
 - Explain: range 1..=max(1, floor(logical cores × 0.75)), default min(4, max); for backup/restore it is also the number of DB connections (load on the source/target server scales with it); datasync uses worker threads, no DB; `migrate up` stays single-connection by design (one transaction under one app lock).
 - Restore data load: complete snapshots only, only into tables created by this run, constraints disabled during load and re-checked after, `--skip-data` to opt out.
+- 7z archives: `backup --archive` produces one verified `<OUTPUT>.7z` (directory removed only after verification); `restore` accepts a `.7z` backup directly (temp extraction, always cleaned up); pure Rust, no 7-Zip install needed, output readable by 7-Zip.
 - Synthetic examples only.
 
 ---
