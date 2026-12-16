@@ -28,6 +28,15 @@ pub enum SnapshotFormat {
     Csv,
 }
 
+/// Provenance of a table snapshot converted from a legacy complete CSV.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnapshotProvenance {
+    /// File name of the legacy source CSV (no path components).
+    pub source_file: String,
+    /// SHA-256 hex digest of the legacy source CSV bytes.
+    pub source_sha256: String,
+}
+
 /// One published, validated table snapshot entry.
 ///
 /// The TOML key of [`TableSnapshot::table`] is `name`, matching the
@@ -47,6 +56,10 @@ pub struct TableSnapshot {
     pub row_count: u64,
     /// SHA-256 hex digest of the data file bytes.
     pub sha256: String,
+    /// Provenance when this entry was produced by an explicit, confirmed
+    /// conversion of a legacy complete CSV snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SnapshotProvenance>,
 }
 
 /// Contents of a snapshot directory's `manifest.toml`.

@@ -105,6 +105,7 @@ pub async fn backup_database(
             path: rel,
             row_count,
             sha256,
+            provenance: None,
         });
     }
 

@@ -19,6 +19,11 @@ regex = "1.13.2"
 arrow = "60.2.0"
 sha2 = "0.11.3"
 parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
+csv = "1"
+base64 = "0.23"
+
+[dev-dependencies]
+sha2 = "0.11.3"
 
 [features]
 live-tests = []

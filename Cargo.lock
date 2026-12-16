@@ -1936,6 +1936,8 @@ name = "tsql-util-tool-v2"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "base64",
+ "csv",
  "futures",
  "hashbrown",
  "minijinja",
