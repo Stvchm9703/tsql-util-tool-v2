@@ -5,8 +5,10 @@ mod extract;
 mod parquet;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
+use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 
 use crate::data::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
@@ -29,9 +31,9 @@ pub struct BackupOptions {
     pub emit_sql: bool,
     /// Database name of the backup (recorded with the backup run).
     pub db_name: String,
-    /// Number of parallel workers (matches `sessions.len()`); plumbing
-    /// for parallel table dumps — the current implementation is
-    /// sequential and uses only the first session.
+    /// Number of parallel table-pull workers; matches `sessions.len()`
+    /// (one connection per worker). `1` dumps tables sequentially on the
+    /// catalog session; the catalog itself always uses `sessions[0]`.
     pub jobs: usize,
 }
 
@@ -39,32 +41,36 @@ pub struct BackupOptions {
 /// into `dest`; `sessions.len()` equals [`BackupOptions::jobs`].
 ///
 /// The canonical TOML description tree is written first. Unless
-/// [`BackupOptions::skip_data`] is set, every selected table is then streamed
-/// to `<dest>/data/<schema>.<table>.parquet` through a temp file, validated
-/// (row count + SHA-256), renamed into place, and recorded as a `complete`
-/// manifest entry. `manifest.toml` is written — atomically, after a
-/// temp+rename — only after ALL selected tables succeeded, so an interrupted
+/// [`BackupOptions::skip_data`] is set, every selected table is then
+/// streamed to `<dest>/data/<schema>.<table>.parquet` through a temp
+/// file, validated (row count + SHA-256), renamed into place, and
+/// recorded as a `complete` manifest entry. Table data is pulled
+/// concurrently: up to `sessions.len()` tables stream at a time, one per
+/// session, each session taking the next pending table from a shared
+/// work queue; a single session reproduces the old sequential dump
+/// exactly. The manifest is written — atomically, after a temp+rename —
+/// only after ALL selected tables succeeded, so an interrupted or failed
 /// backup leaves no complete manifest behind. With
 /// [`BackupOptions::emit_sql`] each object's definition is additionally
 /// exported as a formatted `<dest>/sql/<schema>.<name>.sql` sidecar; the
 /// description TOML always keeps the raw SQL text.
 ///
-/// Tables are dumped one by one outside a single snapshot transaction, so the
-/// manifest records `consistency = "per-table"`.
+/// NOTE: parallel connections do not give one point-in-time snapshot;
+/// neither did the sequential backup (no snapshot transaction is
+/// taken). The guarantee is unchanged, and the manifest records
+/// `consistency = "per-table"`.
 pub async fn backup_database<S: DbSession>(
     sessions: &mut [S],
     dest: &Path,
     opts: &BackupOptions,
 ) -> Result<SnapshotManifest, ToolError> {
-    // Sequential for now: only the catalog session (sessions[0]) is
-    // used; the remaining sessions are reserved for parallel dumps.
-    let Some(session) = sessions.first_mut() else {
+    let Some(catalog) = sessions.first_mut() else {
         return Err(ToolError::Validation(
             "backup requires at least one database session".into(),
         ));
     };
     fs::create_dir_all(dest)?;
-    let set = extract_descriptions(&mut *session).await?;
+    let set = extract_descriptions(&mut *catalog).await?;
     // The description tree is the canonical record; raw SQL bodies are kept
     // byte-for-byte by the writer.
     write_description(dest, &set)?;
@@ -88,41 +94,155 @@ pub async fn backup_database<S: DbSession>(
     }
 
     fs::create_dir_all(dest.join("data"))?;
-    for table in &set.tables {
-        if !matches_table_prefix(&opts.table_prefix, &table.schema, &table.name) {
-            continue;
-        }
-        let label = format!("{}.{}", table.schema, table.name);
-        let rel = format!("data/{label}.parquet");
-        let final_path: PathBuf = dest.join(&rel);
-        let tmp_path: PathBuf = dest.join(format!("{rel}.tmp"));
-        let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-        let sql = select_sql(&table.schema, &table.name, &columns);
 
-        let mut stream = session.stream_rows(&sql);
-        let dumped = parquet::write_table_parquet(&label, &columns, &tmp_path, &mut stream).await;
-        let (row_count, sha256) = match dumped {
-            Ok(v) => v,
-            Err(e) => {
-                // Never leave a half-written temp file or mark anything done.
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e);
+    // Work queue in description order: each worker records its result into
+    // the slot of the table it pulled, so the manifest ends up identical
+    // to a sequential run regardless of completion order.
+    struct TableTask {
+        label: String,
+        rel: String,
+        columns: Vec<String>,
+        sql: String,
+    }
+    let tasks: Vec<TableTask> = set
+        .tables
+        .iter()
+        .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
+        .map(|t| {
+            let label = format!("{}.{}", t.schema, t.name);
+            let rel = format!("data/{label}.parquet");
+            let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+            TableTask {
+                sql: select_sql(&t.schema, &t.name, &columns),
+                label,
+                rel,
+                columns,
             }
-        };
-        fs::rename(&tmp_path, &final_path)?;
-        manifest.tables.push(TableSnapshot {
-            table: label,
-            mode: SnapshotMode::Complete,
-            format: SnapshotFormat::Parquet,
-            path: rel,
-            row_count,
-            sha256,
-            provenance: None,
+        })
+        .collect();
+
+    #[derive(Debug)]
+    struct WorkState {
+        next: usize,
+        first_err: Option<ToolError>,
+        results: Vec<Option<TableSnapshot>>,
+    }
+    let shared = Arc::new(Mutex::new(WorkState {
+        next: 0,
+        first_err: None,
+        results: vec![None; tasks.len()],
+    }));
+
+    // Concurrency model: concurrent futures over disjoint `&mut S`
+    // borrowed from the slice (FuturesUnordered + a shared next-table
+    // index). The sessions are never `tokio::spawn`ed: native
+    // async-fn-in-trait futures of a generic `S` are not provably `Send`,
+    // and everything here is polled on the current task.
+    // NOTE (unchanged guarantee): parallel connections give no single
+    // point-in-time snapshot; neither did the sequential backup (no
+    // snapshot transaction is taken).
+    let mut workers = FuturesUnordered::new();
+    for session in sessions.iter_mut().take(opts.jobs.max(1)) {
+        let shared = Arc::clone(&shared);
+        let tasks = &tasks;
+        workers.push(async move {
+            loop {
+                // Fail-fast: stop dispatching the moment a table failed.
+                let index = {
+                    let mut g = shared.lock().expect("backup work queue");
+                    if g.first_err.is_some() || g.next >= tasks.len() {
+                        break;
+                    }
+                    let index = g.next;
+                    g.next += 1;
+                    index
+                };
+                let task = &tasks[index];
+                let tmp_path = dest.join(format!("{}.tmp", task.rel));
+                let final_path = dest.join(&task.rel);
+                // Bounded streaming is per table: at most one BATCH_ROWS
+                // buffer per in-flight table, so peak memory stays
+                // proportional to the number of workers.
+                let mut stream = session.stream_rows(&task.sql);
+                let dumped = parquet::write_table_parquet(
+                    &task.label,
+                    &task.columns,
+                    &tmp_path,
+                    &mut stream,
+                )
+                .await;
+                let outcome: Result<TableSnapshot, ToolError> = match dumped {
+                    Ok((row_count, sha256)) => match fs::rename(&tmp_path, &final_path) {
+                        Ok(()) => Ok(TableSnapshot {
+                            table: task.label.clone(),
+                            mode: SnapshotMode::Complete,
+                            format: SnapshotFormat::Parquet,
+                            path: task.rel.clone(),
+                            row_count,
+                            sha256,
+                            provenance: None,
+                        }),
+                        Err(e) => Err(ToolError::from(e)),
+                    },
+                    Err(e) => {
+                        // Never leave a half-written temp file behind.
+                        let _ = fs::remove_file(&tmp_path);
+                        Err(e)
+                    }
+                };
+                let mut g = shared.lock().expect("backup work queue");
+                match outcome {
+                    Ok(entry) => g.results[index] = Some(entry),
+                    Err(e) => {
+                        if g.first_err.is_none() {
+                            g.first_err = Some(e);
+                        }
+                    }
+                }
+                if g.first_err.is_some() {
+                    break;
+                }
+            }
         });
     }
+    while workers.next().await.is_some() {}
+
+    let state = Arc::try_unwrap(shared)
+        .expect("all backup workers finished")
+        .into_inner()
+        .expect("backup work queue");
+
+    if let Some(err) = state.first_err {
+        // Fail-fast: write no manifest and remove every temp file of this
+        // run; without a manifest no partial backup is published.
+        remove_tmp_files(dest);
+        return Err(err);
+    }
+
+    // Description order again: slot `i` belongs to task `i`.
+    manifest.tables = state
+        .results
+        .into_iter()
+        .map(|slot| slot.expect("every pulled table completed"))
+        .collect();
 
     write_manifest(dest, &manifest)?;
     Ok(manifest)
+}
+
+/// Remove every temp file of a failed run: `data/*.tmp` plus a stale
+/// manifest temp. Never panics on missing directories.
+fn remove_tmp_files(dest: &Path) {
+    let _ = fs::remove_file(dest.join("manifest.toml.tmp"));
+    let Ok(entries) = fs::read_dir(dest.join("data")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Write `manifest.toml` atomically: content to a temp file, then rename.

@@ -5,7 +5,7 @@
 
 use std::pin::Pin;
 
-use futures::{Stream, stream};
+use futures::{Stream, StreamExt, stream};
 use tsql_util_tool_v2::backup::{BackupOptions, backup_database};
 use tsql_util_tool_v2::db::{DbRow, DbSession, DbValue};
 use tsql_util_tool_v2::error::ToolError;
@@ -24,6 +24,9 @@ enum FakeItem {
 struct BackupFake {
     responses: Vec<(&'static str, Vec<DbRow>)>,
     streams: Vec<(&'static str, Vec<FakeItem>)>,
+    /// Suspend once per row, so concurrent workers actually interleave
+    /// like they would over real network-backed streams.
+    slow: bool,
 }
 
 impl BackupFake {
@@ -31,7 +34,11 @@ impl BackupFake {
         responses: Vec<(&'static str, Vec<DbRow>)>,
         streams: Vec<(&'static str, Vec<FakeItem>)>,
     ) -> Self {
-        Self { responses, streams }
+        Self {
+            responses,
+            streams,
+            slow: false,
+        }
     }
 }
 
@@ -62,10 +69,19 @@ impl DbSession for BackupFake {
     ) -> Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>> {
         for (marker, rows) in &self.streams {
             if sql.contains(marker) {
-                let items = rows.iter().map(|item| match item {
-                    FakeItem::Row(r) => Ok(r.clone()),
-                    FakeItem::Fail(msg) => Err(ToolError::Db(msg.to_string())),
-                });
+                let items: Vec<Result<DbRow, ToolError>> = rows
+                    .iter()
+                    .map(|item| match item {
+                        FakeItem::Row(r) => Ok(r.clone()),
+                        FakeItem::Fail(msg) => Err(ToolError::Db(msg.to_string())),
+                    })
+                    .collect();
+                if self.slow {
+                    return Box::pin(stream::iter(items).then(|item| async move {
+                        tokio::task::yield_now().await;
+                        item
+                    }));
+                }
                 return Box::pin(stream::iter(items));
             }
         }
@@ -260,4 +276,177 @@ async fn empty_table_complete_has_valid_manifest() {
     assert_eq!(tables[0]["row_count"].as_integer(), Some(0));
     assert_eq!(tables[0]["sha256"].as_str(), Some(digest.as_str()));
     assert_eq!(parsed["consistency"].as_str(), Some("per-table"));
+}
+
+// ---------------------------------------------------------------------------
+// Parallel table pull (work queue over several sessions).
+// ---------------------------------------------------------------------------
+
+/// One 12-field catalog column row, mirroring the extractor's shape.
+#[allow(clippy::too_many_arguments)]
+fn col_row(
+    schema: &str,
+    table: &str,
+    column: &str,
+    type_name: &str,
+    max_length: i64,
+    precision: i64,
+    scale: i64,
+    is_nullable: bool,
+    identity: bool,
+    default: Option<&str>,
+) -> DbRow {
+    row(&[
+        ("schema_name", text(schema)),
+        ("object_name", text(table)),
+        ("column_name", text(column)),
+        ("type_name", text(type_name)),
+        ("max_length", int(max_length)),
+        ("precision", int(precision)),
+        ("scale", int(scale)),
+        ("is_nullable", bit(is_nullable)),
+        ("identity_seed", if identity { int(1) } else { null() }),
+        ("identity_increment", if identity { int(1) } else { null() }),
+        (
+            "default_definition",
+            match default {
+                Some(d) => text(d),
+                None => null(),
+            },
+        ),
+        ("computed_definition", null()),
+    ])
+}
+
+/// Catalog rows for `dbo.orders` (identity id, int amount, nullable note).
+fn orders_column_rows() -> Vec<DbRow> {
+    vec![
+        col_row("dbo", "orders", "id", "int", 4, 10, 0, false, true, None),
+        col_row(
+            "dbo", "orders", "amount", "int", 4, 10, 0, false, false, None,
+        ),
+        col_row(
+            "dbo", "orders", "note", "nvarchar", 100, 0, 0, true, false, None,
+        ),
+    ]
+}
+
+/// Catalog columns of the two-table fixture, in description order
+/// (`dbo.items` first, `dbo.orders` second).
+fn two_table_columns() -> Vec<DbRow> {
+    let mut columns = items_column_rows();
+    columns.extend(orders_column_rows());
+    columns
+}
+
+fn items_stream_items() -> Vec<FakeItem> {
+    vec![
+        FakeItem::Row(row(&[("id", int(1)), ("name", text("a"))])),
+        FakeItem::Row(row(&[("id", int(2)), ("name", text("b"))])),
+    ]
+}
+
+fn orders_stream_items() -> Vec<FakeItem> {
+    vec![
+        FakeItem::Row(row(&[
+            ("id", int(7)),
+            ("amount", int(5)),
+            ("note", text("x")),
+        ])),
+        FakeItem::Row(row(&[("id", int(8)), ("amount", int(6)), ("note", null())])),
+    ]
+}
+
+/// Fully working session: catalog plus both data streams. `slow` suspends
+/// between rows so parallel workers interleave.
+fn working_fake(slow: bool) -> BackupFake {
+    let fake = BackupFake::new(
+        vec![("computed_definition", two_table_columns())],
+        vec![
+            ("[dbo].[items]", items_stream_items()),
+            ("[dbo].[orders]", orders_stream_items()),
+        ],
+    );
+    let mut fake = fake;
+    fake.slow = slow;
+    fake
+}
+
+/// Worker session whose every data stream dies mid-stream: whichever
+/// table this session pulls is guaranteed to fail the run.
+fn broken_worker_fake() -> BackupFake {
+    BackupFake::new(
+        vec![("computed_definition", two_table_columns())],
+        vec![(
+            "[dbo].",
+            vec![FakeItem::Fail("worker connection lost mid-stream")],
+        )],
+    )
+}
+
+#[tokio::test]
+async fn parallel_backup_matches_sequential() {
+    // The same fixture dumped with one session (sequential) and with three
+    // sessions (concurrent work queue) must yield identical manifests.
+    let dest_seq = scratch("parallel_seq");
+    let mut one = [working_fake(false)];
+    let mut options = opts();
+    options.jobs = 1;
+    let seq = backup_database(&mut one, &dest_seq, &options)
+        .await
+        .unwrap();
+
+    let dest_par = scratch("parallel_run");
+    // Slow streams force the three workers to actually interleave tables.
+    let mut three = [working_fake(true), working_fake(true), working_fake(true)];
+    let mut options = opts();
+    options.jobs = 3;
+    let par = backup_database(&mut three, &dest_par, &options)
+        .await
+        .unwrap();
+
+    assert_eq!(seq.tables.len(), 2);
+    assert_eq!(par.tables.len(), seq.tables.len());
+    for (s, p) in seq.tables.iter().zip(par.tables.iter()) {
+        assert_eq!(s.table, p.table);
+        assert_eq!(s.path, p.path);
+        assert_eq!(s.row_count, p.row_count);
+        assert_eq!(s.sha256, p.sha256);
+        assert_eq!(s.mode, p.mode);
+        assert_eq!(s.format, p.format);
+    }
+    // Manifest order is description order regardless of completion order.
+    assert_eq!(par.tables[0].table, "dbo.items");
+    assert_eq!(par.tables[1].table, "dbo.orders");
+    // Both runs published every data file.
+    for rel in ["data/dbo.items.parquet", "data/dbo.orders.parquet"] {
+        assert!(dest_seq.join(rel).exists(), "{rel} missing (sequential)");
+        assert!(dest_par.join(rel).exists(), "{rel} missing (parallel)");
+    }
+}
+
+#[tokio::test]
+async fn parallel_backup_failure_leaves_no_manifest_or_tmp() {
+    // Three sessions; the worker connections die mid-stream, so the first
+    // table pulled through a worker session fails the whole run.
+    let dest = scratch("parallel_fail");
+    let mut sessions = [
+        working_fake(true),
+        broken_worker_fake(),
+        broken_worker_fake(),
+    ];
+    let mut options = opts();
+    options.jobs = 3;
+    let result = backup_database(&mut sessions, &dest, &options).await;
+    assert!(result.is_err());
+    // No manifest may exist: the backup never became complete.
+    assert!(!dest.join("manifest.toml").exists());
+    // No temp file of this run survives the failure.
+    let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(dest.join("data"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "tmp files left behind: {leftovers:?}");
 }
