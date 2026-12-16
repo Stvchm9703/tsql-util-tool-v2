@@ -1,0 +1,105 @@
+---
+id: T3-P3A
+taskNumber: 3
+phase: 3
+minor: "A"
+title: "Immutable SQL and data-sidecar migration bundle"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 3.A — Immutable SQL and data-sidecar migration bundle
+
+## Objective
+
+Write a `DataPlan` as a migration bundle: an inspectable `<UTC timestamp>_<slug>.sql` file (header + staging + separate UPDATE / INSERT / soft-delete UPDATE statements, with NO row values) and a same-name `.data/` directory holding `manifest.toml`, `upserts.parquet`, `removed_keys.parquet`, `before.parquet`, each with SHA-256. Also parse such a migration back and validate it. Legacy migration files (`-- migrate:up/down`) must still parse.
+
+Depends on: T3-P2A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/data/bundle.rs
+- src/migration/mod.rs
+- src/migration/file.rs
+- tests/migration_bundle.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod migration;`)
+- Cargo.toml
+
+---
+
+## Required Public APIs
+
+```rust
+pub enum MigrationKind { Schema, Data, Mixed }
+pub enum RollbackKind { Exact, Logical, Irreversible }
+pub struct MigrationMeta { pub version: String /* 20261216_120000 */, pub author: String, pub engine: Engine, pub kind: MigrationKind, pub rollback: RollbackKind }
+pub struct MigrationBundle { pub sql_path: PathBuf, pub up_sql: String, pub down_sql: Option<String>, pub checksum: String, pub sidecars: Vec<PathBuf> }
+
+pub fn write_bundle(plan: &DataPlan, root: &Path, meta: &MigrationMeta) -> Result<MigrationBundle, ToolError>;
+pub fn read_migration(path: &Path) -> Result<MigrationBundle, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- SQL header (comment lines BEFORE `-- migrate:up`): `-- migration-format: 2`, `-- version:`, `-- author:`, `-- engine: sqlserver`, `-- dialect: tsql`, `-- kind:`, `-- rollback:`, `-- data-bundle: <relative manifest path>`. Header `version` MUST equal the file-name timestamp, else `read_migration` -> Err; duplicate versions -> Err.
+- Staging is done by the Rust runner via typed temp tables and bound parameters, so the SQL text contains `#stage_*` table definitions and the three DML statements but never row payloads. Add a test asserting a sensitive fixture value is absent from the SQL.
+- New-format checksum = SHA-256 over the canonical (UTF-8, LF) SQL + manifest + the ordered sidecar digests. Legacy files: checksum stays SHA-256 of the up-section only. `read_migration` validates every sidecar digest; one flipped byte -> Err BEFORE any DB call.
+- Files are written to temp names then renamed; the SQL file is published LAST. Paths in manifest are relative and validated (no `..`).
+- SQLCMD syntax (`:r`, `$(var)`) in bundle SQL is rejected.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 3:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\migrate\` (file naming, section parser, checksum) and `tests\migrate\`.
+- A migration `.sql` file alone is NOT runnable in SSMS — document this in the file header (`-- requires: tsql-util runner and .data bundle`).
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test migration_bundle`
+- `cargo test --test data_plan`
+
+---
+
+## Expected Tests
+
+- bundle_checksum_detects_change: flip one byte in a sidecar -> `assert!(read_migration(&tampered_sql_path).is_err())`.
+- header_must_match_filename.
+- sql_file_contains_no_row_values.
+- legacy_file_still_parses: old-style file with `-- migrate:up/down` reads and its checksum equals SHA-256 of the up section.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/data src/migration src/lib.rs tests/migration_bundle.rs Cargo.toml Cargo.lock
+git commit -m "feat: generate immutable data migration bundles"
+```

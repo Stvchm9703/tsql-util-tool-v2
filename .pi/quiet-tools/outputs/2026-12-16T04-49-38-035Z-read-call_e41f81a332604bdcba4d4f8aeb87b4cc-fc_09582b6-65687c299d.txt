@@ -1,0 +1,262 @@
+---
+name: task-management
+description: Manage all task and issue state for the multi-agent workflow through the sharded stores at docs/tasks/ and docs/issues/ — per-task MDX spec files, the pending.yml / active.yml / done.yml ledgers, the index.mdx coordination board, factual issue reports, and the issues.yml issue ledger. ALWAYS use this skill for any task-state or issue-state operation - creating tasks, claiming the next task, marking work complete, running the pre-planning conflict check, recording dependencies, filing issue reports (issue-trace), authoring fix tasks, closing issues, deferring ideas to someday, listing status, or answering "what's next". Trigger whenever a user or agent mentions tasks, the task board, the task queue, pending/active/done, issues, the issue tracker, fix tasks, TASKS.md, or files under docs/tasks/ or docs/issues/. Never read or write the ledgers, board, or issue files ad hoc — every state operation goes through the procedures in this skill.
+---
+
+# Task Management — Sharded Task Store
+
+This skill defines the ONLY sanctioned way to read and write task state. Task
+state lives in `docs/tasks/`, split so that no operation ever requires reading
+or rewriting the whole store.
+
+```
+docs/tasks/
+├── index.mdx                          # coordination board (deps, issues, someday)
+├── pending.yml                        # ordered queue of unclaimed tasks
+├── active.yml                         # tasks currently claimed by builders
+├── done.yml                           # completed tasks
+└── T{TaskNumber}/
+    └── P{Phase}-{Minor}_{Title}.mdx   # one spec file per implementation unit
+```
+
+Issue state (issue-trace) lives beside it:
+
+```
+docs/issues/
+├── issues.yml     # issue ledger (status: open | resolving | resolved)
+└── {issue-id}.md  # one factual issue report per issue, id = {task-id}-I{k}
+```
+
+## Id and Naming Convention
+
+- Canonical id: `T{TaskNumber}-P{Phase}{Minor}` — e.g. `T1-P2A`. This id is the
+  join key across all ledgers and the board.
+- `TaskNumber` — integer, one per top-level feature/request.
+- `Phase` — integer phase within the task.
+- `Minor` — uppercase letter for parallel units inside a phase (`A`, `B`, …).
+- File `Title` — snake_case ASCII derived from the human title: lowercase,
+  replace every non-alphanumeric run with a single `_`, trim leading/trailing
+  `_`. "Heading Limit-Detector!" → `heading_limit_detector`.
+- Spec file path: `docs/tasks/T{n}/P{p}-{m}_{title}.mdx`. The path is derived
+  from frontmatter fields — never stored inside the file.
+
+## Invariants — enforce on every operation
+
+1. The three YAML ledgers are the **single source of truth for task state**.
+   Task MDX files carry identity and specification only — NEVER a status field.
+2. Every state transition is a **move, not a copy**. An id exists in exactly
+   one ledger at any time:
+   - claim: remove from `pending.yml`, append to `active.yml`
+   - complete: remove from `active.yml`, append to `done.yml`
+3. `pending.yml` is ordered: the **top entry is the next task to claim**.
+4. `depends_on` in `pending.yml` is the machine-checkable dependency record;
+   `index.mdx#task-dependencies` holds only the one-line narrative per edge.
+5. All three ledgers must always parse as YAML. An empty ledger is
+   `tasks: []` — never an empty file, never markdown link lists.
+6. Board (`index.mdx`) lines are one line each. Anything longer belongs in a
+   `docs/issues/` issue file with a pointer line on the board.
+7. If a legacy `TASKS.md` exists at the repo root, do NOT write to it and do
+   NOT dual-track. Tell the user to run the migration prompt first, then stop.
+8. `docs/issues/issues.yml` is the single source of truth for issue state
+   (`open` → `resolving` → `resolved`). Issue files are **factual records** —
+   they NEVER contain a Solution or Recommendation; fix design lives only in
+   fix tasks (Op 9).
+9. A `pending.yml` entry with `blocked_by` pointing at an unresolved issue is
+   not claimable. Entries may carry `model` / `effort` requirements; an agent
+   must not claim beyond its own configuration.
+
+## Ledger Entry Schemas
+
+```yaml
+# pending.yml
+tasks:
+  - id: T1-P2A
+    title: Heading Limit Detector
+    file: docs/tasks/T1/P2-A_heading_limit_detector.mdx
+    depends_on: []              # ids that must be in done.yml before claiming
+    # optional (pending.yml only):
+    # blocked_by: T1-P2A-I1     — released after an issue; unclaimable until resolved
+    # model: opus               — required model (fix tasks, Op 9)
+    # effort: high              — required effort level
+    # resolves: T1-P2A-I1       — issue this fix task resolves
+    # supersedes: T1-P2A        — fix task replaces the original's remaining scope
+
+# active.yml
+tasks:
+  - id: T1-P2A
+    title: Heading Limit Detector
+    file: docs/tasks/T1/P2-A_heading_limit_detector.mdx
+    agent: builder
+    claimed: 2026-07-16
+
+# done.yml
+tasks:
+  - id: T1-P2A
+    title: Heading Limit Detector
+    file: docs/tasks/T1/P2-A_heading_limit_detector.mdx
+    completed: 2026-07-16
+    commit: abc1234             # optional
+```
+
+Fields not listed for a ledger must not appear in it (e.g. no `claimed` in
+`done.yml`, no `depends_on` outside `pending.yml`).
+
+Issue ledger schema:
+
+```yaml
+# docs/issues/issues.yml
+issues:
+  - id: T1-P2A-I1
+    task: T1-P2A
+    title: short problem title
+    file: docs/issues/T1-P2A-I1.md
+    status: open                # open | resolving | resolved
+    created: 2026-07-18
+    agent: builder              # agent that hit the issue
+    model: sonnet
+    effort: standard            # if configured
+    fix_task: T1-P2C            # set by Op 9
+    resolved: 2026-07-19        # set by Op 10
+```
+
+---
+
+# Operations
+
+Each operation lists its exact steps and tool-call cost. Do not add reads or
+writes beyond what the operation specifies — agents run under hard tool
+budgets.
+
+## Op 1 — Bootstrap (store missing)
+
+When `docs/tasks/` does not exist:
+
+1. Create `pending.yml`, `active.yml`, `done.yml`, each containing exactly:
+   ```yaml
+   tasks: []
+   ```
+2. Create `index.mdx`:
+   ```mdx
+   ---
+   title: Task Board
+   ---
+
+   # Task Board
+
+   ## Task Dependencies {#task-dependencies}
+
+   ## Issues Raised {#issues-raised}
+
+   ## Someday {#someday}
+   ```
+
+Cost: 4 writes, run once per project. Never bootstrap when the directory
+already exists.
+
+## Op 2 — Create Task (master, Phase 2)
+
+For each isolated implementation unit:
+
+1. Assign the next free id `T{n}-P{p}{m}` (check `pending.yml`, `active.yml`,
+   `done.yml` for collisions — you will already have read pending/active
+   during the conflict check; read `done.yml` only if the id space is unclear).
+2. Write the spec file to `docs/tasks/T{n}/P{p}-{m}_{title}.mdx` using the
+   template at the end of this skill. One complete write — no scaffolding.
+3. Append the entry to `pending.yml` at the position matching intended
+   execution order (top = first to run), with `depends_on` populated.
+4. If a dependency edge needs explanation, append one line under
+   `index.mdx#task-dependencies`:
+   ```
+   - T1-P2B → T1-P2A — B consumes the parser interface A introduces
+   ```
+
+Batch: when creating several tasks in one planning pass, write all spec files
+first, then update `pending.yml` in a single edit, then the board in a single
+edit.
+
+## Op 3 — Claim Task
+
+**Master-claim (default).** When the master launches a builder, the MASTER
+moves the entry `pending.yml` → `active.yml` at launch time, adding `agent`
+and `claimed: YYYY-MM-DD`, then passes the spec file path to the builder. Two
+parallel builders popping `pending.yml` independently would race — this is why
+master-claim is the default.
+
+**Builder self-claim (fallback, only when no task was pre-assigned):**
+
+1. Read `index.mdx` (for `#task-dependencies` context) and `pending.yml` — one
+   read each. Read `done.yml` to check dependency completion.
+2. Select the **topmost** eligible pending entry. Eligible = all `depends_on`
+   ids present in `done.yml`, no `blocked_by` pointing at an unresolved issue
+   in `issues.yml`, and any `model` / `effort` requirement satisfied by the
+   claiming agent's own configuration. Skip ineligible entries downward.
+3. Move it: remove from `pending.yml`, append to `active.yml` with `agent` and
+   `claimed`.
+4. If no eligible entry exists, report "no claimable tasks" — list each
+   blocked entry and the unmet ids — and STOP. Do not invent work.
+
+A builder that received a pre-assigned spec file path must NOT claim again —
+the entry is already in `active.yml`.
+
+## Op 4 — Complete Task
+
+Only after scoped tests pass — never before:
+
+1. Move the entry: remove from `active.yml`, append to `done.yml` with
+   `completed: YYYY-MM-DD` (optionally `commit:`). Removing from `active.yml`
+   is part of the same operation — never leave a copy behind.
+2. If the finished work has no ledger entry anywhere (direct user request),
+   offer to append it to `done.yml` as already-completed, creating a minimal
+   spec file only if the user wants one.
+
+Do not edit the task's MDX file on completion — its Steps checklist is a
+builder worksheet, and state lives in the ledgers.
+
+## Op 5 — Board Updates (feedback that outlives a task)
+
+Append one line to the matching `index.mdx` section:
+
+- Issue filed (Op 8) →
+  `#issues-raised`: `- [T1-P2A-I1] 2026-07-18 — short description`
+  (the factual report lives at `docs/issues/T1-P2A-I1.md`)
+- Newly discovered dependency →
+  `#task-dependencies`: `- T1-P2C → T1-P2A — reason`
+  AND add the id to `depends_on` on the affected `pending.yml` entry (two
+  edits, both required — the board line alone is not machine-checkable)
+- Deferred idea → `#someday`: one line
+
+## Op 6 — Conflict Check (master, Phase 0)
+
+1. Read `pending.yml` and `active.yml` (one read each).
+2. For each **active** entry only, open its spec file and read the
+   `## Target Files` section. Never scan the whole `docs/tasks/` tree.
+3. Compare the new request against: same target files, same public APIs,
+   dependency or inverse-dependency relationship (`depends_on` +
+   `#task-dependencies`).
+4. On conflict: stop, report conflicting id(s) and the overlap, ask the user
+   to cancel/defer/merge. Otherwise proceed.
+
+## Op 7 — Status Query ("what's next", "task status", listing)
+
+- Next task → top eligible entry of `pending.yml` (dependency-check against
+  `done.yml`).
+- In flight → `active.yml`.
+- Recently finished → tail of `done.yml`.
+- Open issues / deferred items → the matching `index.mdx` section.
+
+- Open issues → `docs/issues/issues.yml` (`open` / `resolving`); issue
+  details → the issue file.
+
+Read only the file(s) the question needs. Answer with ids, titles, and file
+links; never paste whole spec files into a status answer.
+
+## Op 8 — File Issue (issue-trace; builder or master)
+
+When an agent hits a problem it cannot resolve within its fix budget, or
+completes work with a real problem worth recording:
+
+1. Read `docs/issues/issues.yml` (if missing, create the `docs/issues/`
+   folder and the ledger containing `issues: []`). Assign the next id
+   `{task-id}-I{k}`, where `k` is one greater than the highest existing `I`
+
+[242 more lines in file. Use offset=261 to continue.]

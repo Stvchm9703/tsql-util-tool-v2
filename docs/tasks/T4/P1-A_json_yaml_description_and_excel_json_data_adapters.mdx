@@ -1,0 +1,106 @@
+---
+id: T4-P1A
+taskNumber: 4
+phase: 1
+minor: "A"
+title: "JSON/YAML description and Excel/JSON data adapters"
+plan: "docs/superpowers/plans/2026-12-16-rust-interfaces-release.md"
+---
+
+# Task 1.A — JSON/YAML description and Excel/JSON data adapters
+
+## Objective
+
+Add explicit interchange adapters: export/import the description set as JSON or YAML (canonical TOML stays the source of truth), and import/export table data as Excel (.xlsx) or JSON. Imported data is ALWAYS a partial snapshot; it can never become complete by file extension. Blank Excel cells need an explicit null policy.
+
+Depends on: T3-P1A, T1-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/data/adapters.rs
+- src/description/adapters.rs
+- tests/adapters.rs
+
+### Modify
+
+- src/data/mod.rs
+- src/description/mod.rs
+- Cargo.toml (add `serde_json`, `serde_yaml` (or maintained fork `serde_yml`), an Excel reader/writer such as `calamine` + `rust_xlsxwriter`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub enum DescriptionExport { Json, Yaml }
+pub enum DataInterchange { Json, Excel }
+pub enum NullPolicy { BlankIsNull, BlankIsEmptyString, BlankIsError }
+
+pub fn export_descriptions(set: &DescriptionSet, format: DescriptionExport) -> Result<Vec<u8>, ToolError>;
+pub fn import_descriptions(bytes: &[u8], format: DescriptionExport) -> Result<DescriptionSet, ToolError>;
+pub fn import_patch(input: &Path, format: DataInterchange, table: &TableDescription, null_policy: NullPolicy, dest: &Path) -> Result<TableSnapshot, ToolError>;
+pub fn export_table(root: &Path, table: &TableSnapshot, format: DataInterchange, dest: &Path) -> Result<(), ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `import_patch` writes a PARTIAL/CSV snapshot entry (`mode = Partial`) — never Complete. Example: `assert_eq!(import_patch(&json_file, DataInterchange::Json, &table, NullPolicy::BlankIsError, &dest)?.mode, SnapshotMode::Partial)`.
+- Excel blank cell with `NullPolicy::BlankIsError` -> Err naming sheet/row/column; there is no default policy — the caller must choose.
+- Excel/JSON cell types not representable losslessly in the table's SQL type (e.g. float for decimal(38,10), date precision) -> explicit Err; no silent precision loss.
+- JSON/YAML description round trip preserves raw SQL, schema_version 2 and view provenance.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-interfaces-release.md` (find the heading `### Task 1:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Before choosing the Excel crate, quickly verify it can round-trip the needed types (int, decimal as text, datetime, bool, text, binary as base64 text); note the choice in a doc comment.
+- Adapters must not touch the canonical description tree.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test adapters`
+- `cargo test --test snapshot_modes`
+- `cargo test --test description_contract`
+
+---
+
+## Expected Tests
+
+- excel_blank_requires_null_policy (core safety).
+- json_import_remains_partial.
+- json_yaml_description_round_trip.
+- unsupported_excel_type_is_explicit_error.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/data src/description tests/adapters.rs Cargo.toml Cargo.lock
+git commit -m "feat: add explicit data and description adapters"
+```

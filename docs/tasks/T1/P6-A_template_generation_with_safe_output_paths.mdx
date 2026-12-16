@@ -1,0 +1,96 @@
+---
+id: T1-P6A
+taskNumber: 1
+phase: 6
+minor: "A"
+title: "Template generation with safe output paths"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 6.A — Template generation with safe output paths
+
+## Objective
+
+Port the Jinja2 template generator: render every `.j2` file in a template directory against the description set, expanding `{{ table.name }}`-style tokens in file names into one output per object, applying formatting only to generated `.sql` files, and refusing any output path outside the output directory.
+
+Depends on: T1-P1A, T1-P5A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/template/mod.rs
+- src/template/context.rs
+- src/template/render.rs
+- tests/template_parity.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod template;`)
+- Cargo.toml (add `minijinja` or the renderer you verified)
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn generate_templates(set: &DescriptionSet, template_dir: &std::path::Path, output_dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Context keys exactly: `tables`, `views`, `procedures`, `functions`, `synonyms`, `indexes`, `types`. Undefined variables are an ERROR (strict undefined).
+- Filters: `csharp_type`, `python_type`, `pascal_case`, `snake_case` (port behavior from the Python `generate/filters`).
+- File names containing `{{ table.name }}` (or view/proc equivalents) produce one output file per object.
+- Before writing, every resolved output path is canonicalized; if it is not inside `output_dir` return `Err(PathEscape)` and write nothing.
+- Only generated files ending in `.sql` go through `format_sql_or_original(raw, &set.engine()?)`; Markdown and other files are written untouched. If formatting falls back, the `.sql` file contains the full original rendered text.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 6:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\generate\` (renderer, filters, context, init_template) and `tests\generate\`.
+- Verify MiniJinja supports the needed filters and strict-undefined behavior; if some Jinja feature used by the source templates is missing, return a clear `ToolError::Unsupported` naming it.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test template_parity`
+
+---
+
+## Expected Tests
+
+- generated_path_cannot_escape_root (security): object named `../x` -> `generate_templates(&malicious_set,&templates,&dest).is_err()` and nothing written outside dest.
+- (one more smoke test is enough) renders_object_template: per-object name and content.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/lib.rs src/template tests/template_parity.rs Cargo.toml Cargo.lock
+git commit -m "feat: port template generation safely"
+```

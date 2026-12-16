@@ -1,0 +1,377 @@
+        "--table-prefix",
+        help=(
+            "Only sync configured tables whose name starts with this prefix"
+            " (case-insensitive). Empty = all configured tables."
+        ),
+    ),
+) -> None:
+    """Generate an upsert-only MERGE script syncing configured tables from CSVs.
+
+    Reads `[[data_sync.tables]]` from the project's migrate.toml, compares
+    each table's snapshot CSV in SOURCE vs TARGET, and emits a MERGE (upsert
+    only, no deletes) for rows that are new or changed in TARGET. With
+    `--table-prefix`, only configured tables whose name starts with the
+    prefix are synced.
+    """
+    cfg = _load_project(project)
+
+    selected = cfg.data_sync_tables
+    if table_prefix:
+        selected = [
+            entry
+            for entry in selected
+            if _matches_table_prefix(entry.table, table_prefix)
+        ]
+
+    if not selected:
+        detail = (
+            f"match --table-prefix '{table_prefix}'"
+            if table_prefix
+            else "configured"
+        )
+        typer.echo(
+            f"No [[data_sync.tables]] {detail} in {project}'s migrate.toml.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        sql = build_datasync_sql(source, target, selected)
+    except DataSyncError as exc:
+        typer.echo(f"datasync error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(sql, encoding="utf-8")
+    typer.echo(f"wrote data sync script ({source} -> {target}) to {output}")
+
+
+@app.command()
+def backup(
+    output: Path = typer.Option(..., "-o", "--output", file_okay=False),
+    db_name: str = typer.Option(
+        "", "--db-name", help="Override database name in meta"
+    ),
+    table_prefix: str = typer.Option(
+        "",
+        "--table-prefix",
+        help=(
+            "Only back up tables (DDL + CSV data) whose name starts with this"
+            " prefix (case-insensitive). Empty = all tables."
+        ),
+    ),
+    skip_data: bool = typer.Option(
+        False,
+        "--skip-data",
+        help=(
+            "Only back up DDL/description files; skip dumping table data to"
+            " CSV."
+        ),
+    ),
+) -> None:
+    """Back up a live MS SQL database to a description directory + CSV data.
+
+    With `--table-prefix`, only tables whose name starts with the prefix are
+    backed up (descriptions, their indexes, and CSV data); other object kinds
+    are unaffected.
+
+    With `--skip-data`, descriptions (DDL) are written but no CSV data files
+    are dumped.
+    """
+
+    output.mkdir(parents=True, exist_ok=True)
+    parsed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    backup_entries: list[tuple[str, str, str, str]] = []  # (kind, name, path, error)
+
+    def _safe_write(kind: str, name: str, fn) -> None:
+        try:
+            path = fn()
+            backup_entries.append((kind, name, str(path), ""))
+        except Exception as exc:
+            backup_entries.append((kind, name, "", str(exc)))
+
+    with connector.connect() as conn:
+        tables = ddl_extractor.extract_tables(conn)
+        views = ddl_extractor.extract_views(conn)
+        procs = ddl_extractor.extract_procedures(conn)
+        funcs = ddl_extractor.extract_functions(conn)
+        indexes = ddl_extractor.extract_indexes(conn)
+        synonyms = ddl_extractor.extract_synonyms(conn)
+        alias_types = ddl_extractor.extract_alias_types(conn)
+        table_types = ddl_extractor.extract_table_types(conn)
+
+        # Resolve view columns (alias.* / bare * expansion + structured provenance)
+        # against the extracted object set before writing them out (design §6).
+        # Provenance comes from the AST + catalog — no sys.columns / DMV query.
+        expand_views([*tables, *views, *synonyms, *alias_types, *table_types])
+
+        # --table-prefix: keep only matching tables (and their indexes) for the
+        # description writes and CSV data dump below. Filtering happens after
+        # view expansion so views still resolve against the full table set.
+        if table_prefix:
+            tables = [
+                t for t in tables
+                if _matches_table_prefix(f"{t.schema}.{t.name}", table_prefix)
+            ]
+            indexes = [
+                i for i in indexes
+                if _matches_table_prefix(f"{i.schema}.{i.table}", table_prefix)
+            ]
+
+        try:
+            from rich.progress import (
+                BarColumn,
+                Progress,
+                SpinnerColumn,
+                TaskProgressColumn,
+                TextColumn,
+                TimeElapsedColumn,
+            )
+            _have_rich = True
+        except ImportError:
+            _have_rich = False
+
+        total = (
+            len(tables) + len(views) + len(procs) + len(funcs)
+            + len(indexes) + len(synonyms) + len(alias_types) + len(table_types)
+        )
+
+        def _run_writes(update):
+            for t in tables:
+                update(f"table {t.schema}.{t.name}")
+                _safe_write(
+                    "table", f"{t.schema}.{t.name}",
+                    lambda t=t: writer.write_table(
+                        t, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for v in views:
+                update(f"view {v.schema}.{v.name}")
+                _safe_write(
+                    "view", f"{v.schema}.{v.name}",
+                    lambda v=v: writer.write_view(
+                        v, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for p in procs:
+                update(f"procedure {p.schema}.{p.name}")
+                _safe_write(
+                    "procedure", f"{p.schema}.{p.name}",
+                    lambda p=p: writer.write_procedure(
+                        p, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for f in funcs:
+                update(f"function {f.schema}.{f.name}")
+                _safe_write(
+                    "function", f"{f.schema}.{f.name}",
+                    lambda f=f: writer.write_function(
+                        f, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for i in indexes:
+                update(f"index {i.schema}.{i.table}.{i.name}")
+                _safe_write(
+                    "index", f"{i.schema}.{i.table}.{i.name}",
+                    lambda i=i: writer.write_index(
+                        i, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for s in synonyms:
+                update(f"synonym {s.schema}.{s.name}")
+                _safe_write(
+                    "synonym", f"{s.schema}.{s.name}",
+                    lambda s=s: writer.write_synonym(
+                        s, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for a in alias_types:
+                update(f"type {a.schema}.{a.name}")
+                _safe_write(
+                    "type", f"{a.schema}.{a.name}",
+                    lambda a=a: writer.write_alias_type(
+                        a, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+            for t in table_types:
+                update(f"type {t.schema}.{t.name}")
+                _safe_write(
+                    "type", f"{t.schema}.{t.name}",
+                    lambda t=t: writer.write_table_type(
+                        t, output, source_path=output, parsed_at=parsed_at
+                    ),
+                )
+
+        if _have_rich:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TimeElapsedColumn(),
+            ) as progress:
+                task = progress.add_task("backup: writing descriptions", total=total)
+
+                def _update(desc: str) -> None:
+                    progress.update(task, description=f"backup: {desc}", advance=1)
+
+                _run_writes(_update)
+        else:
+            _run_writes(lambda _desc: None)
+
+        meta = build_meta(db_name=db_name or "backup", create_database_sql=None)
+        writer.write_meta(meta, output)
+
+        if not skip_data:
+            table_pairs = [(t.schema, t.name) for t in tables]
+            data_dumper.dump_all_tables(conn, table_pairs, output)
+        else:
+            typer.echo("skip-data: no CSV data files dumped")
+
+    total_objs = len(tables) + len(views) + len(procs) + len(funcs)
+    failed_entries = [e for e in backup_entries if e[3]]
+    typer.echo(
+        f"backup complete: {total_objs} objects to {output}"
+        f" ({len(failed_entries)} failed)"
+    )
+    _print_result_list(
+        "Backup result",
+        [
+            (kind, name, path, err)
+            for (kind, name, path, err) in backup_entries
+        ],
+    )
+
+
+@app.command()
+def restore(
+    desc_dir: Path = typer.Argument(..., exists=True, file_okay=False),
+    strict: bool = typer.Option(False, "--strict", help="Abort on first error"),
+) -> None:
+    """Restore a database from a description directory."""
+
+    # conn_str = os.getenv("DATABASE_CONNECTION")
+    # print("msg")
+    # print(conn_str)
+
+    with connector.connect() as conn:
+        result = restore_from_directory(desc_dir, conn, strict=strict)
+
+    typer.echo(
+        f"created {len(result.created)} objects, {len(result.failed)} failed"
+    )
+    _print_result_list(
+        "Restore result",
+        [
+            (e.kind, e.name, e.description_path, e.error)
+            for e in result.entries
+        ],
+    )
+
+
+@app.command()
+def generate(
+    desc_dir: Path = typer.Argument(..., exists=True, file_okay=False),
+    template: Path = typer.Option(
+        ..., "--template", exists=True, file_okay=False
+    ),
+    output: Path = typer.Option(..., "-o", "--output", file_okay=False),
+) -> None:
+    """Render description files through Jinja2 templates."""
+
+    ds = load_description_set(desc_dir)
+    ctx = build_context(ds)
+    written = render_templates(template, ctx, output)
+    typer.echo(f"rendered {len(written)} file(s) to {output}")
+
+
+@app.command("init-template")
+def init_template(
+    output: Path = typer.Option(..., "-o", "--output", file_okay=False),
+) -> None:
+    """Scaffold a minimal example template directory."""
+    from tsql_util.generate.init_template import scaffold
+
+    written = scaffold(output)
+    typer.echo(f"scaffolded {len(written)} template file(s) to {output}")
+
+
+@app.command("version-check")
+def version_check(
+    source: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        metavar="SOURCE",
+        help="Source description directory.",
+    ),
+    target: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        metavar="TARGET",
+        help="Target description directory.",
+    ),
+) -> None:
+    """Compare schema versions between two description directories.
+
+    Reports whether the schema_version recorded in each directory matches the
+    tool's current schema version (v{SCHEMA_VERSION}) and whether the two
+    directories are consistent with each other.  Exits non-zero when any
+    version is unknown or drifts from the current tool version.
+    """
+    ds_source = load_description_set(source)
+    ds_target = load_description_set(target)
+
+    src_ver = extract_schema_version(ds_source)
+    tgt_ver = extract_schema_version(ds_target)
+
+    report = check_versions(current=SCHEMA_VERSION, source=src_ver, target=tgt_ver)
+
+    def _fmt(ver: int | None) -> str:
+        if ver is None:
+            return "unknown (no meta.toml or missing tool section)"
+        return str(ver)
+
+    typer.echo(f"Current tool schema version : {report.current}")
+    typer.echo(f"Source schema version       : {_fmt(report.source)}")
+    typer.echo(f"Target schema version       : {_fmt(report.target)}")
+    typer.echo("")
+
+    if report.source_unknown or report.target_unknown:
+        if report.source_unknown:
+            typer.echo("WARNING: source version is unknown — cannot verify compatibility.")
+        if report.target_unknown:
+            typer.echo("WARNING: target version is unknown — cannot verify compatibility.")
+        raise typer.Exit(code=1)
+
+    if report.versions_match and not report.has_drift:
+        typer.echo(f"OK: source and target both match tool version v{report.current}.")
+        raise typer.Exit(code=0)
+
+    issues: list[str] = []
+    if report.source_drifts:
+        issues.append(
+            f"DRIFT: source schema_version={report.source} != tool version={report.current}"
+        )
+    if report.target_drifts:
+        issues.append(
+            f"DRIFT: target schema_version={report.target} != tool version={report.current}"
+        )
+    if not report.versions_match:
+        issues.append(
+            f"MISMATCH: source schema_version={report.source}"
+            f" != target schema_version={report.target}"
+        )
+
+    for issue in issues:
+        typer.echo(issue)
+
+    raise typer.Exit(code=1)
+
+
+# ---------------------------------------------------------------------------
+# migrate sub-command group
+
+[217 more lines in file. Use offset=660 to continue.]

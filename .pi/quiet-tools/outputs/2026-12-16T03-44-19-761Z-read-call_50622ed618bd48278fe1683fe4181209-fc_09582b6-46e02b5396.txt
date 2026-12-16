@@ -1,0 +1,262 @@
+# Description File Schema Reference
+
+Description files are the **canonical interchange format** of `tsql-util`. The `parse` and (future) `backup` commands produce them from raw DDL or a live database; the `diff`, `restore`, and `generate` commands consume them. Files are TOML — human-readable, comment-tolerant, and friendly to `git diff`.
+
+## Directory layout
+
+```
+<desc-dir>/
+  meta.toml                                  # database metadata + tool provenance
+  tables/<schema>.<name>.toml                # one file per table
+  views/<schema>.<name>.toml                 # one file per view
+  procedures/<schema>.<name>.toml            # one file per stored procedure
+  functions/<schema>.<name>.toml             # one file per UDF
+  indexes/<schema>.<table>.<name>.toml       # one file per index (table is part of the filename to avoid collisions)
+  types/<schema>.<name>.toml                 # alias types AND TVP table types share this folder
+  synonyms/<schema>.<name>.toml              # one file per synonym
+```
+
+Every file begins with header comments describing what it is, where it came from, and when it was parsed. These comments are informational only — they are not parsed back by the reader.
+
+## Conventions
+
+- **Schema version.** `meta.toml` carries `tool.schema_version = 1`. The reader rejects unknown versions; bump this when the description shape changes.
+- **Default schema.** When source DDL has no schema prefix (very common in legacy T-SQL), the schema is recorded as `"dbo"`.
+- **Qualified names** in `dependencies.references` are always `"<schema>.<name>"`.
+- **Body preservation.** Views, procedures, and functions store their **raw SQL body verbatim** under `body = """..."""`. We never re-render via sqlglot — that would lose T-SQL specifics (dynamic SQL, MERGE, control flow).
+- **Type-name normalization.** Tables, indexes, and TVPs route column data types through sqlglot, which normalizes some keywords (e.g. `INT` → `INTEGER`). Diffs treat this as canonical; if you need byte-exact original DDL you should keep the source `.sql` file under version control alongside the description directory.
+
+## Example: `meta.toml`
+
+```toml
+# tsql-util description: database metadata
+# Generated: 2026-05-03T21:15:20Z
+
+[database]
+name = "SampleDb"
+collation = "SQL_Latin1_General_CP1_CI_AS"   # optional
+compatibility_level = 140                     # optional; SQL Server 2017 = 140
+
+[tool]
+schema_version = 1
+backup_time = "2026-05-03T21:15:20Z"   # ISO 8601 UTC, always Z-suffixed
+source = "parse"                        # "parse" | "backup"
+sqlglot_version = "30.6.0"
+```
+
+## Example: `tables/<schema>.<name>.toml`
+
+```toml
+# Table: dbo.Users
+# Source: (unknown source)
+# Parsed: 2026-05-03T21:15:20Z
+
+[table]
+schema = "dbo"
+name = "Users"
+
+[[table.columns]]
+name = "Id"
+data_type = "INTEGER"
+nullable = false
+identity = {seed = 1, increment = 1}    # optional inline table
+
+[[table.columns]]
+name = "Email"
+data_type = "NVARCHAR(255)"
+nullable = false
+
+[[table.columns]]
+name = "CreatedAt"
+data_type = "DATETIME2"
+nullable = false
+default = "SYSUTCDATETIME()"            # quoted SQL literal/expression
+
+[[table.constraints]]
+type = "primary_key"
+name = "PK_Users"
+columns = ["Id"]
+clustered = true                         # optional; null when unspecified
+
+[[table.constraints]]
+type = "foreign_key"
+name = "FK_Orders_Users"
+columns = ["UserId"]
+ref_schema = "dbo"
+ref_table = "Users"
+ref_columns = ["Id"]
+on_delete = "NO ACTION"
+on_update = "NO ACTION"
+
+[[table.constraints]]
+type = "unique"
+name = "UQ_Users_Email"
+columns = ["Email"]
+
+[dependencies]
+references = ["dbo.Organizations"]       # qualified names this table depends on
+```
+
+**Constraint types.** `type` is one of `primary_key`, `unique`, `foreign_key`, `check`, `default`. Foreign keys carry the additional `ref_schema`, `ref_table`, `ref_columns`, `on_delete`, `on_update` fields. Check/default constraints carry `expression`.
+
+**Computed columns.** A computed column omits a fixed `data_type` and instead has `computed = "Email + '@example.com'"`.
+
+## Example: `views/<schema>.<name>.toml`
+
+```toml
+# View: dbo.ActiveUsers
+# Source: (unknown source)
+# Parsed: 2026-05-03T21:15:20Z
+
+[view]
+schema = "dbo"
+name = "ActiveUsers"
+body = """
+CREATE VIEW dbo.ActiveUsers AS
+SELECT Id, Email FROM dbo.Users WHERE Email IS NOT NULL;
+"""
+
+[dependencies]
+references = ["dbo.Users"]
+```
+
+The `body` is the **full original SQL** (stripped). Dependencies are extracted via regex from the body — `FROM`, `JOIN`, `INTO`, `EXEC`, `EXECUTE`.
+
+## Example: `procedures/<schema>.<name>.toml`
+
+```toml
+[procedure]
+schema = "dbo"
+name = "GetUserById"
+
+[[procedure.parameters]]
+name = "@id"
+data_type = "INT"
+direction = "in"                         # "in" | "out" | "inout"
+
+body = """
+CREATE PROCEDURE dbo.GetUserById @id INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT * FROM dbo.Users WHERE Id = @id;
+END;
+"""
+
+[dependencies]
+references = ["dbo.Users"]
+```
+
+## Example: `functions/<schema>.<name>.toml`
+
+```toml
+[function]
+schema = "dbo"
+name = "FullName"
+return_type = "NVARCHAR(101)"
+
+[[function.parameters]]
+name = "@first"
+data_type = "NVARCHAR(50)"
+direction = "in"
+
+[[function.parameters]]
+name = "@last"
+data_type = "NVARCHAR(50)"
+direction = "in"
+
+body = """
+CREATE FUNCTION dbo.FullName(@first NVARCHAR(50), @last NVARCHAR(50))
+RETURNS NVARCHAR(101)
+AS
+BEGIN
+    RETURN @first + N' ' + @last;
+END;
+"""
+
+[dependencies]
+references = []
+```
+
+## Example: `indexes/<schema>.<table>.<name>.toml`
+
+```toml
+# Index: dbo.IX_Users_Email
+# Source: (unknown source)
+# Parsed: 2026-05-03T21:15:20Z
+
+[index]
+schema = "dbo"
+table = "Users"
+name = "IX_Users_Email"
+unique = true
+clustered = false
+include = []                             # nonkey "INCLUDE" columns
+filter = "Email IS NOT NULL"             # optional WHERE clause
+
+[[index.columns]]
+name = "Email"
+direction = "ASC"                        # "ASC" | "DESC"
+
+[dependencies]
+references = ["dbo.Users"]
+```
+
+The filename is `<schema>.<table>.<name>.toml` — including `<table>` because index names are scoped per-table in T-SQL and we don't want collisions across the indexes folder.
+
+## Example: `types/<schema>.<name>.toml`
+
+T-SQL has two distinct `CREATE TYPE` shapes: **alias types** (`CREATE TYPE x FROM <basetype>`) and **TVP table types** (`CREATE TYPE x AS TABLE (...)`). They share the same folder but are discriminated by a `kind` field.
+
+### Alias type (`kind = "alias"`)
+
+```toml
+# Type: dbo.EmailType
+# Kind: alias
+# Source: (unknown source)
+# Parsed: 2026-05-03T21:15:20Z
+
+[type]
+kind = "alias"
+schema = "dbo"
+name = "EmailType"
+base_type = "NVARCHAR(255)"
+nullable = false
+```
+
+### TVP table type (`kind = "table"`)
+
+```toml
+# Type: dbo.tvp_CashCountDetails
+# Kind: table
+# Source: (unknown source)
+# Parsed: 2026-05-03T21:15:20Z
+
+[type]
+kind = "table"
+schema = "dbo"
+name = "tvp_CashCountDetails"
+
+[[type.columns]]
+name = "DeviceId"
+data_type = "INTEGER"
+nullable = false
+
+[[type.columns]]
+name = "Denomination"
+data_type = "NUMERIC(28, 12)"
+nullable = false
+
+# ... more columns ...
+
+[dependencies]
+references = []
+```
+
+The TVP column block has the **same shape** as a regular table column — the `_column_from_def` parser is reused.
+
+## Example: `synonyms/<schema>.<name>.toml`
+
+```toml
+
+[31 more lines in file. Use offset=261 to continue.]

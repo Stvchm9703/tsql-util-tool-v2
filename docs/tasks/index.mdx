@@ -1,0 +1,20 @@
+---
+title: Task Board
+---
+
+# Task Board
+
+## Task Dependencies {#task-dependencies}
+
+- T2-P1A → T1-P1A — shares ToolError, Engine and DescriptionSet
+- T2-P3A → T1-P5A — SQL export uses the output formatter with raw fallback
+- T3-P1A → T2-P3A — consumes the SnapshotManifest/TableSnapshot types introduced by backup
+- T3-P4A → T2-P1A — tracker and history use DbSession
+- T3-P8A → T2-P5A — extends the CLI and runtime introduced by live commands
+- T4-P2A → T1-P8A — the TUI calls the offline use cases
+- T4-P4A → T3-P8A — the TUI calls usecases::migrate
+- T4-P5A → T4-P4A — release gate needs every command to exist
+
+## Issues Raised {#issues-raised}
+
+## Someday {#someday}

@@ -1,0 +1,105 @@
+---
+id: T2-P5A
+taskNumber: 2
+phase: 5
+minor: "A"
+title: "Live CLI use cases: backup and restore"
+plan: "docs/superpowers/plans/2026-12-16-rust-live-database.md"
+---
+
+# Task 5.A — Live CLI use cases: backup and restore
+
+## Objective
+
+Add the `backup` and `restore` commands to the existing Clap CLI via a shared `usecases::live` module (also used by the TUI later). Credentials come from the environment (`DATABASE_CONNECTION` like the Python tool, or `.env`) and never appear in output.
+
+Depends on: T2-P3A, T2-P4A, T1-P8A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/usecases/live.rs
+
+### Modify
+
+- src/usecases/mod.rs
+- src/cli.rs (add subcommands)
+- Cargo.toml (add `dotenvy` if you read `.env`)
+
+---
+
+## Required Public APIs
+
+```text
+backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--skip-data] [--emit-sql]
+restore DESC-DIR [--strict]
+```
+```rust
+// usecases/live.rs
+pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>;
+pub async fn run_restore(desc_dir: &Path, strict: bool) -> Result<RestoreReport, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `backup` prints `backup complete: N objects to <output> (K failed)` then a result list; exit non-zero if any object failed.
+- `restore` prints `created X objects, Y failed` then a list; `--strict` aborts at first error with non-zero exit.
+- On bad credentials the command exits non-zero and stderr does NOT contain the password or the full connection string.
+- Needs a Tokio runtime: make `main` run `#[tokio::main]` (or build a runtime inside `cli::run`).
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-live-database.md` (find the heading `### Task 5:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): backup/restore in `C:\repos\tsql-util-tool-source\src\tsql_util\cli.py` (flags, messages).
+- Business logic stays in `usecases::live`; `cli.rs` stays thin.
+- No automated tests required for this task.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features. This task has NO required automated tests (non-core); do not write a test suite.
+- [ ] Run the verification commands below and confirm each result described.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo build`
+- `cargo run -- backup --help`
+- `cargo run -- restore --help`
+- Run `cargo run -- backup -o out` with a WRONG password and confirm exit code != 0 and the password is not printed.
+- `cargo fmt --check`
+- `cargo clippy --all-targets --all-features`
+- `cargo test`
+- (live, if a test DB exists) backup then restore into another disposable DB.
+
+---
+
+## Expected Tests
+
+- None required (non-core task); verification is by the commands above.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/usecases src/cli.rs Cargo.toml Cargo.lock
+git commit -m "feat: expose live backup and restore CLI"
+```

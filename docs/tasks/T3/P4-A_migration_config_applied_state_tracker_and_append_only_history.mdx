@@ -1,0 +1,107 @@
+---
+id: T3-P4A
+taskNumber: 3
+phase: 4
+minor: "A"
+title: "Migration config, applied-state tracker and append-only history"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 4.A — Migration config, applied-state tracker and append-only history
+
+## Objective
+
+Read `migrate.toml`, discover migration files, compute status (applied / pending / drifted / missing) compatible with the Python `__migrations` table, and add a new append-only `__migration_history` table (plus idempotent schema creation). Legacy applied files must not turn 'drifted' merely because new header support exists.
+
+Depends on: T3-P3A, T2-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/config.rs
+- src/migration/repository.rs
+- src/migration/tracker.rs
+- src/migration/history.rs
+- tests/migration_repository.rs
+
+### Modify
+
+- src/migration/mod.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct MigrationConfig { pub engine: Engine, pub tracking_schema: String, pub tracking_table: String, pub history_table: String,
+    pub migrations_dir: PathBuf, pub data_tables: Vec<TablePolicy>, pub soft_delete_defaults: Option<SoftDeletePolicyDefaults>, pub default_author: String }
+pub fn read_migration_config(project: &Path) -> Result<MigrationConfig, ToolError>; // credentials stay in env, NOT in migrate.toml
+pub fn discover_migrations(root: &Path) -> Result<Vec<MigrationBundle>, ToolError>;
+pub enum MigrationState { Applied, Pending, Drifted, Missing }
+pub fn compute_status(files: &[MigrationBundle], applied: &[AppliedMigration]) -> Vec<MigrationStatus>; // MigrationStatus{version,state,..}
+pub async fn ensure_tracking_schema(session: &mut impl DbSession, cfg: &MigrationConfig) -> Result<(), ToolError>;
+pub async fn record_applied(session: &mut impl DbSession, bundle: &MigrationBundle) -> Result<(), ToolError>;
+pub async fn append_history(session: &mut impl DbSession, event: &HistoryEvent) -> Result<(), ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Config rejects: a data table without explicit non-empty `key_columns`; a soft-delete table without explicit status column, `deleted_value`, actor and audit clock; audit column names that do not exist in the table description.
+- Status: file on disk with no tracker row -> Pending; tracker row with different checksum -> Drifted; tracker row with no file -> Missing; equal -> Applied. (Same semantics as Python; exit codes of `status` treat Pending/Drifted/Missing as failure.)
+- Tracker table keeps the current columns: version, name, applied_at, checksum (+ new `checksum_kind` column added idempotently, default 'legacy-up'). History table `__migration_history` columns: run_id (unique), version, direction, outcome (`succeeded`/`failed`), author, started_at, finished_at, checksum_kind, checksum, counts (inserted/updated/soft_deleted), NO error text. It is append-only: provide only INSERT; never UPDATE/DELETE in code.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 4:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\migrate\` (config, repository, tracker).
+- Live DB tests are OPT-IN: they need `TSQL_TEST_DATABASE_URL` (a DISPOSABLE SQL Server 2017 database) and `--features live-tests`. If no such database exists, do NOT claim the live gate passed: finish the offline/fake part, and in your final report write `LIVE GATE BLOCKED: no test database`.
+- Use `FakeSession` from T2-P1A for unit tests.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test migration_repository`
+- `cargo test --test migration_bundle`
+- (live) cargo test --features live-tests --test migration_repository
+
+---
+
+## Expected Tests
+
+- legacy_and_new_checksums_stable.
+- missing_and_drifted_are_reported: `assert!(compute_status(&files,&applied).iter().any(|r| r.state == MigrationState::Drifted))`.
+- history_is_append_only (fake session asserts only INSERTs are issued).
+- config_rejects_missing_deleted_value.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/migration tests/migration_repository.rs
+git commit -m "feat: track migration state and durable history"
+```

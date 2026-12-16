@@ -1,0 +1,111 @@
+---
+id: T2-P3A
+taskNumber: 2
+phase: 3
+minor: "A"
+title: "Snapshot manifest and complete Parquet backup with SQL export"
+plan: "docs/superpowers/plans/2026-12-16-rust-live-database.md"
+---
+
+# Task 3.A — Snapshot manifest and complete Parquet backup with SQL export
+
+## Objective
+
+Define the shared snapshot manifest types and implement `backup_database`: write the canonical TOML description tree, stream each table to Parquet in a temp file, validate (row count + SHA-256), then atomically publish the per-table manifest entry as `complete`. Optionally export per-object formatted `.sql` sidecars (`--emit-sql`) using the formatter fallback. The data-migration plan reuses these manifest types unchanged.
+
+Depends on: T2-P1A, T2-P2A, T1-P5A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/data/mod.rs
+- src/data/manifest.rs
+- src/backup/parquet.rs
+- tests/backup_contract.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod data;`)
+- src/backup/mod.rs (add `backup_database`)
+- Cargo.toml (add `polars`/`arrow`+`parquet`, `sha2`, `toml`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub enum SnapshotMode { Complete, Partial }
+pub enum SnapshotFormat { Parquet, Csv }
+pub struct TableSnapshot { pub table: String, pub mode: SnapshotMode, pub format: SnapshotFormat, pub path: String /* relative */, pub row_count: u64, pub sha256: String }
+pub struct SnapshotManifest { pub snapshot_format_version: u32, pub engine: String, pub dialect: String, pub tables: Vec<TableSnapshot> }
+
+pub struct BackupOptions { pub skip_data: bool, pub table_prefix: String, pub emit_sql: bool, pub db_name: String }
+pub async fn backup_database(session: &mut impl DbSession, dest: &Path, opts: &BackupOptions) -> Result<SnapshotManifest, ToolError>;
+```
+Manifest file: `<dest>/manifest.toml` with `[[tables]]` entries (`name`, `mode`, `format`, `path`, `row_count`, `sha256`); data in `<dest>/data/<schema>.<table>.parquet`.
+
+---
+
+## Required Behaviors
+
+- Each table is dumped to `<file>.tmp`, then validated, then renamed, then its manifest entry is written. The `manifest.toml` is written (atomic temp+rename) only after ALL selected tables succeeded. If any table fails mid-stream, no `manifest.toml` exists in `dest` and no table is marked complete.
+- A decimal, Unicode (nvarchar) or varbinary value that cannot be stored losslessly in Parquet returns `Err` (never silently rounded/coerced). Large decimals stored as Parquet decimal or string-with-metadata, decided and documented in `parquet.rs` doc comment.
+- An EMPTY table still yields a valid complete manifest entry (row_count 0 with its digest).
+- `skip_data = true`: writes only descriptions and NO manifest/complete entries.
+- `--table-prefix` filters tables like the Python `_matches_table_prefix` (case-insensitive, matches `schema.name` or bare name).
+- `emit_sql = true`: for each object also writes `<dest>/sql/<schema>.<name>.sql`; content = `format_sql_or_original(raw, &engine)`; on formatter failure the file holds the entire raw text (warning printed to stderr). The TOML always keeps raw SQL.
+- Report the consistency scope in the manifest (e.g. `consistency = "per-table"`) because tables are not dumped in one snapshot transaction unless you choose that.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-live-database.md` (find the heading `### Task 3:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\backup\data_dumper.py` (CLR/sql_variant/datetimeoffset become text in Python; here decide explicitly and document).
+- Stream in bounded batches (e.g. 10k rows); never load a whole table in memory.
+- Live DB tests are OPT-IN: they need `TSQL_TEST_DATABASE_URL` (a DISPOSABLE SQL Server 2017 database) and `--features live-tests`. If no such database exists, do NOT claim the live gate passed: finish the offline/fake part, and in your final report write `LIVE GATE BLOCKED: no test database`.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test backup_contract`
+- `cargo test --test format_output`
+- (live) cargo test --features live-tests --test backup_contract
+
+---
+
+## Expected Tests
+
+- interrupted_backup_has_no_complete_manifest: fake session fails mid-stream -> `assert!(!dest.join("manifest.toml").exists())`.
+- unsupported_or_lossy_value_fails.
+- format_failed_backup_sql_is_raw: formatter fallback gives the raw definition.
+- empty_table_complete_has_valid_manifest.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/data src/backup src/lib.rs tests/backup_contract.rs Cargo.toml Cargo.lock
+git commit -m "feat: write validated Parquet backups"
+```

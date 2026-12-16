@@ -1,0 +1,95 @@
+---
+id: T3-P7A
+taskNumber: 3
+phase: 7
+minor: "A"
+title: "Local diagnostics and best-effort failure history"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 7.A — Local diagnostics and best-effort failure history
+
+## Objective
+
+When up/down fails, write a redacted, atomic JSON diagnostic file to `{migration_project}/_diagnostics/<run-id>.json` AFTER the rollback, then make a best-effort concise 'failed' row in `__migration_history` using a NEW transaction. Detailed errors never go to the database.
+
+Depends on: T3-P6A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/diagnostics.rs
+- tests/migration_diagnostics.rs
+
+### Modify
+
+- src/migration/runner.rs
+- src/migration/rollback.rs
+- src/migration/history.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn write_diagnostic(project: &Path, attempt: &AttemptReport, detail: &str) -> Result<PathBuf, ToolError>; // writes _diagnostics/<run-id>.json atomically
+```
+
+---
+
+## Required Behaviors
+
+- Diagnostic JSON contains: run_id, version, direction, phase, started/finished, SQLSTATE / native error number, sanitized message, counts. It must NOT contain connection strings, passwords or row values — redact by construction (never pass row data into it) and also scrub known secret patterns from the message.
+- Order of operations on failure: rollback -> write local file (if writing fails, print the diagnostic to stderr instead) -> try `append_history(failed)` in a fresh transaction; if that DB write fails, ignore it (the local file is the record) and do not claim history success.
+- The history row contains only summary fields (no error text).
+- `migrate init` (T3-P8A) will add `_diagnostics/` to the project's `.gitignore`; note it in the task report.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 7:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Write files as `<name>.tmp` then rename.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test migration_diagnostics`
+- `cargo test --test migration_apply`
+- `cargo test --test migration_down`
+
+---
+
+## Expected Tests
+
+- rollback_failure_persists_local_trace: `assert!(project.join("_diagnostics").join(format!("{run_id}.json")).exists())` with phase and run id inside.
+- diagnostic_rejects_secret_and_row_value.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/migration tests/migration_diagnostics.rs
+git commit -m "feat: persist local diagnostics and failure history"
+```

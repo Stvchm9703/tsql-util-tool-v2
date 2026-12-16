@@ -1,0 +1,100 @@
+---
+id: T3-P1A
+taskNumber: 3
+phase: 1
+minor: "A"
+title: "Validated complete and partial data snapshots with legacy conversion"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 1.A — Validated complete and partial data snapshots with legacy conversion
+
+## Objective
+
+Implement validation and streaming reading of snapshot inputs (complete Parquet, partial CSV) against their manifest, plus an explicit, confirmed conversion of an old complete CSV snapshot into complete Parquet with a provenance manifest. The key safety rule: a wrongly tagged, missing, truncated or unpublished input must make validation FAIL so it can never be treated as 'all rows deleted'.
+
+Depends on: T2-P3A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/data/snapshot.rs
+- src/data/legacy_csv.rs
+- tests/snapshot_modes.rs
+
+### Modify
+
+- src/data/mod.rs
+- src/data/manifest.rs (add `provenance` optional field if needed)
+- Cargo.toml (add `csv`, `base64`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn validate_snapshot(root: &Path) -> Result<SnapshotManifest, ToolError>;
+pub fn open_table_rows(root: &Path, table: &TableSnapshot) -> Result<RowStream, ToolError>; // yields TypedRow in bounded batches
+pub fn convert_legacy_csv(source: &Path, table: &TableDescription, dest: &Path, confirm_complete: bool) -> Result<TableSnapshot, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `validate_snapshot` checks for every table entry: `mode`/`format` agree (complete<->parquet, partial<->csv), file exists, SHA-256 and row_count match, columns match the table description. Any mismatch -> `Err`.
+- Missing manifest, an empty file with no manifest, or a CSV tagged `complete` -> `Err`.
+- Partial CSV: an ABSENT column means 'leave unchanged'; an explicit NULL cell means set NULL. NULL encoding is the documented sentinel `__NULL__` ONLY when written by the legacy format; for the new CSV a literal `__NULL__` text is NOT NULL — define the new NULL representation (unquoted empty field = absent/NULL decided and documented in the module doc) and keep binary as base64 with a `base64:` column type tag from the table description.
+- `convert_legacy_csv(.., confirm_complete=false)` returns Err and writes nothing. With `true` it validates header vs description, decodes legacy `__NULL__`/base64, writes Parquet + manifest entry recording provenance (source file name and sha256).
+- Reading must stream (iterator/stream of batches); never load the whole file.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 1:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\backup\data_dumper.py` and `datasync\csv_loader.py` for the legacy encoding.
+- Use only tiny synthetic fixtures (a few rows) written by the test itself.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test snapshot_modes`
+- `cargo test --test backup_contract`
+
+---
+
+## Expected Tests
+
+- wrong_mode_or_unpublished_data_fails: missing manifest / CSV tagged complete / checksum mismatch -> `assert!(validate_snapshot(&invalid).is_err())`.
+- partial_csv_omitted_columns_are_unchanged: absent column vs explicit NULL are distinct.
+- legacy_conversion_requires_confirmation: with `false` no Parquet/manifest is created.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/data tests/snapshot_modes.rs Cargo.toml Cargo.lock
+git commit -m "feat: validate full and partial data inputs"
+```

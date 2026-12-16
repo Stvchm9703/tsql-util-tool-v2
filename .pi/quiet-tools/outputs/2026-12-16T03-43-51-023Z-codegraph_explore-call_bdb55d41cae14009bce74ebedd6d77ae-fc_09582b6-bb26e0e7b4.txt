@@ -1,0 +1,370 @@
+**Exploration: CLI commands, migration generation, versioning, SQL composition, data migration template and design in C:/repos/tsql-util-tool-source**
+
+Found 32 symbols across 4 files.
+
+**Blast radius — what depends on these (update/verify before editing)**
+
+- `VersionReport` (src/tsql_util/diff/version.py:11) — 5 callers in `src/tsql_util/diff/version.py`; tests: `tests/diff/test_version.py`
+- `REPO` (tests/cli/test_parse_command.py:8) — 1 caller; tests: `tests/cli/test_parse_command.py`
+- `Migration` (src/tsql_util/migrate/migration.py:48) — 4 callers in `src/tsql_util/migrate/__init__.py`, `src/tsql_util/migrate/runner.py`, `src/tsql_util/migrate/tracker.py`, `src/tsql_util/migrate/migration.py`; tested via callers: `tests/migrate/test_layout_config.py`, `tests/migrate/test_migration.py`
+
+**Source Code**
+
+> The code below is the **verbatim, current on-disk source** of these files — re-read from disk on this call and line-numbered, byte-for-byte identical to what the Read tool returns. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.
+
+**`src/tsql_util/cli.py`** — calls(calls), load_description_set(calls), _load_project(calls), resolved_migrations_dir(calls), _print_migrate_result(calls), +25 more
+
+```python
+555	
+556	
+557	@app.command()
+558	def generate(
+559	    desc_dir: Path = typer.Argument(..., exists=True, file_okay=False),
+560	    template: Path = typer.Option(
+561	        ..., "--template", exists=True, file_okay=False
+562	    ),
+563	    output: Path = typer.Option(..., "-o", "--output", file_okay=False),
+564	) -> None:
+565	    """Render description files through Jinja2 templates."""
+566	
+567	    ds = load_description_set(desc_dir)
+568	    ctx = build_context(ds)
+569	    written = render_templates(template, ctx, output)
+570	    typer.echo(f"rendered {len(written)} file(s) to {output}")
+571	
+572	
+573	@app.command("init-template")
+
+... (gap) ...
+
+582	
+583	
+584	@app.command("version-check")
+585	def version_check(
+586	    source: Path = typer.Argument(
+587	        ...,
+588	        exists=True,
+589	        file_okay=False,
+590	        metavar="SOURCE",
+591	        help="Source description directory.",
+592	    ),
+593	    target: Path = typer.Argument(
+594	        ...,
+595	        exists=True,
+596	        file_okay=False,
+597	        metavar="TARGET",
+598	        help="Target description directory.",
+599	    ),
+600	) -> None:
+601	    """Compare schema versions between two description directories.
+602	
+603	    Reports whether the schema_version recorded in each directory matches the
+604	    tool's current schema version (v{SCHEMA_VERSION}) and whether the two
+605	    directories are consistent with each other.  Exits non-zero when any
+606	    version is unknown or drifts from the current tool version.
+607	    """
+608	    ds_source = load_description_set(source)
+609	    ds_target = load_description_set(target)
+610	
+611	    src_ver = extract_schema_version(ds_source)
+612	    tgt_ver = extract_schema_version(ds_target)
+613	
+614	    report = check_versions(current=SCHEMA_VERSION, source=src_ver, target=tgt_ver)
+615	
+616	    def _fmt(ver: int | None) -> str:
+617	        if ver is None:
+618	            return "unknown (no meta.toml or missing tool section)"
+619	        return str(ver)
+620	
+621	    typer.echo(f"Current tool schema version : {report.current}")
+622	    typer.echo(f"Source schema version       : {_fmt(report.source)}")
+623	    typer.echo(f"Target schema version       : {_fmt(report.target)}")
+624	    typer.echo("")
+625	
+626	    if report.source_unknown or report.target_unknown:
+627	        if report.source_unknown:
+628	            typer.echo("WARNING: source version is unknown — cannot verify compatibility.")
+629	        if report.target_unknown:
+630	            typer.echo("WARNING: target version is unknown — cannot verify compatibility.")
+631	        raise typer.Exit(code=1)
+632	
+633	    if report.versions_match and not report.has_drift:
+634	        typer.echo(f"OK: source and target both match tool version v{report.current}.")
+635	        raise typer.Exit(code=0)
+636	
+637	    issues: list[str] = []
+638	    if report.source_drifts:
+639	        issues.append(
+640	            f"DRIFT: source schema_version={report.source} != tool version={report.current}"
+641	        )
+
+... (gap) ...
+
+741	
+742	
+743	@migrate_app.command("up")
+744	def migrate_up(
+745	    project: Path = typer.Option(Path("."), "-C", "--project", file_okay=False),
+746	    continue_on_error: bool = typer.Option(
+747	        False, "--continue-on-error", help="Apply remaining migrations even if one fails."
+748	    ),
+749	) -> None:
+750	    """Apply all pending migrations."""
+751	    cfg = _load_project(project)
+752	    mig_dir = migrate_config.resolved_migrations_dir(project, cfg)
+753	    migrations = repository.discover_migrations(mig_dir)
+754	
+755	    with connector.connect() as conn:
+756	        tracker.ensure_table(conn, cfg)
+757	        applied = tracker.applied_versions(conn, cfg)
+758	        pend = repository.pending(migrations, applied)
+759	        if not pend:
+760	            typer.echo("no pending migrations.")
+761	            return
+762	        result = runner.run_up(conn, cfg, pend, continue_on_error=continue_on_error)
+763	
+764	    _print_migrate_result(result)
+765	    if result.failed:
+766	        raise typer.Exit(code=1)
+767	
+768	
+769	def _do_rollback(project: Path, steps: int) -> None:
+```
+
+**`src/tsql_util/migrate/layout.py`** — migrations_dir(function), parse_filename(function), MIGRATIONS_DIRNAME(variable), config_path(function)
+
+```python
+1	"""Path conventions and filename utilities for the migrate module."""
+2	
+3	from __future__ import annotations
+4	
+5	import re
+6	from datetime import UTC, datetime
+7	from pathlib import Path
+8	
+9	CONFIG_FILENAME = "migrate.toml"
+10	MIGRATIONS_DIRNAME = "migrations"
+11	SCHEMA_FILENAME = "schema.sql"
+12	DEFAULT_TRACKING_SCHEMA = "dbo"
+13	DEFAULT_TRACKING_TABLE = "__migrations"
+14	
+15	
+16	def config_path(root: Path) -> Path:
+17	    return root / CONFIG_FILENAME
+18	
+19	
+20	def migrations_dir(root: Path) -> Path:
+21	    return root / MIGRATIONS_DIRNAME
+22	
+23	
+24	def schema_path(root: Path) -> Path:
+25	    return root / SCHEMA_FILENAME
+26	
+27	
+28	def make_version(now: datetime | None = None) -> str:
+29	    """Return a UTC timestamp string in the format YYYYMMDD_HHMMSS."""
+30	    if now is None:
+31	        now = datetime.now(UTC)
+32	    return now.strftime("%Y%m%d_%H%M%S")
+33	
+34	
+35	def slugify(name: str) -> str:
+36	    """Convert a name to a lowercase, underscore-separated slug."""
+37	    lowered = name.lower()
+38	    replaced = re.sub(r"[^a-z0-9]+", "_", lowered)
+39	    stripped = replaced.strip("_")
+40	    return stripped if stripped else "migration"
+41	
+42	
+43	def make_filename(version: str, name: str) -> str:
+44	    """Return a migration filename: <version>_<slug>.sql."""
+45	    return f"{version}_{slugify(name)}.sql"
+46	
+47	
+48	_FILENAME_RE = re.compile(r"^(\d{8}_\d{6})_(.+)\.sql$")
+49	
+50	
+51	def parse_filename(filename: str) -> tuple[str, str] | None:
+52	    """Parse a migration filename; return (version, name) or None if not matching."""
+53	    m = _FILENAME_RE.match(filename)
+54	    if m is None:
+55	        return None
+56	    return m.group(1), m.group(2)
+```
+
+**`src/tsql_util/migrate/migration.py`** — Migration(class), checksum(method), parse_migration_file(function), checksum_of(function), split_sections(function), +2 more
+
+```python
+1	"""Migration file parsing and rendering."""
+2	
+3	from __future__ import annotations
+4	
+5	import hashlib
+6	import re
+7	from dataclasses import dataclass
+8	from pathlib import Path
+9	
+10	from tsql_util.migrate import layout
+11	
+12	_UP_RE = re.compile(r"^--\s*migrate:up\s*$", re.IGNORECASE)
+13	_DOWN_RE = re.compile(r"^--\s*migrate:down\s*$", re.IGNORECASE)
+14	
+15	
+16	def checksum_of(sql: str) -> str:
+17	    """Return the SHA-256 hex digest of the given SQL string."""
+18	    return hashlib.sha256(sql.encode("utf-8")).hexdigest()
+19	
+20	
+21	def split_sections(text: str) -> tuple[str, str]:
+22	    """Split migration file text into (up_sql, down_sql).
+23	
+24	    Lines before the first marker are ignored.
+25	    Each section is stripped of leading/trailing whitespace.
+26	    If the down marker is absent, down_sql is an empty string.
+27	    """
+28	    up_lines: list[str] = []
+29	    down_lines: list[str] = []
+30	    state = "before"  # before | up | down
+31	
+32	    for line in text.splitlines():
+33	        if _UP_RE.match(line):
+34	            state = "up"
+35	            continue
+36	        if _DOWN_RE.match(line):
+37	            state = "down"
+38	            continue
+39	        if state == "up":
+40	            up_lines.append(line)
+41	        elif state == "down":
+42	            down_lines.append(line)
+43	
+44	    return "\n".join(up_lines).strip(), "\n".join(down_lines).strip()
+45	
+46	
+47	@dataclass(frozen=True)
+48	class Migration:
+49	    version: str
+50	    name: str
+51	    path: Path
+52	    up_sql: str
+53	    down_sql: str
+54	
+55	    @property
+56	    def checksum(self) -> str:
+57	        return checksum_of(self.up_sql)
+58	
+59	
+60	def parse_migration_file(path: Path) -> Migration:
+61	    """Parse a migration file; raise ValueError if the filename does not match."""
+62	    parsed = layout.parse_filename(path.name)
+63	    if parsed is None:
+64	        raise ValueError(f"filename does not match migration pattern: {path.name!r}")
+65	    version, name = parsed
+66	    text = path.read_text(encoding="utf-8")
+67	    up_sql, down_sql = split_sections(text)
+68	    return Migration(version=version, name=name, path=path, up_sql=up_sql, down_sql=down_sql)
+69	
+70	
+71	def render_blank(name: str) -> str:
+72	    """Render a blank migration file with both markers."""
+73	    return "-- migrate:up\n\n-- migrate:down\n"
+74	
+75	
+76	def render_with_up(name: str, up_sql: str) -> str:
+77	    """Render a migration file with the up section pre-filled."""
+78	    return f"-- migrate:up\n{up_sql}\n\n-- migrate:down\n-- TODO: write the reverse of the above\n"
+```
+
+**`src/tsql_util/diff/version.py`** — VersionReport(class), versions_match(method), source_drifts(method), target_unknown(method), target_drifts(method), +4 more
+
+```python
+1	"""Schema version checking utilities for description sets."""
+2	
+3	from __future__ import annotations
+4	
+5	from dataclasses import dataclass
+6	
+7	from tsql_util.diff.loader import DescriptionSet
+8	
+9	
+10	@dataclass
+11	class VersionReport:
+12	    """Result of comparing schema versions across two description sets."""
+13	
+14	    current: int
+15	    """The tool's own current schema version."""
+16	
+17	    source: int | None
+18	    """Schema version recorded in the source description set (None = unknown)."""
+19	
+20	    target: int | None
+21	    """Schema version recorded in the target description set (None = unknown)."""
+22	
+23	    @property
+24	    def versions_match(self) -> bool:
+25	        """True only when both source and target are known and equal."""
+26	        return self.source is not None and self.target is not None and self.source == self.target
+27	
+28	    @property
+29	    def source_drifts(self) -> bool:
+30	        """True when source version is known but differs from the current tool version."""
+31	        return self.source is not None and self.source != self.current
+32	
+33	    @property
+34	    def target_drifts(self) -> bool:
+35	        """True when target version is known but differs from the current tool version."""
+36	        return self.target is not None and self.target != self.current
+37	
+38	    @property
+39	    def source_unknown(self) -> bool:
+40	        """True when the source version could not be determined."""
+41	        return self.source is None
+42	
+43	    @property
+44	    def target_unknown(self) -> bool:
+45	        """True when the target version could not be determined."""
+46	        return self.target is None
+47	
+48	    @property
+49	    def has_drift(self) -> bool:
+50	        """True when any version is unknown or drifts from current."""
+51	        return (
+52	            self.source_unknown
+53	            or self.target_unknown
+54	            or self.source_drifts
+55	            or self.target_drifts
+56	        )
+57	
+58	
+59	def extract_schema_version(ds: DescriptionSet) -> int | None:
+60	    """Extract the schema_version from a DescriptionSet, or None if unavailable."""
+61	    if ds.meta is None:
+62	        return None
+63	    if ds.meta.tool is None:
+64	        return None
+65	    return ds.meta.tool.schema_version
+66	
+67	
+68	def check_versions(
+69	    *,
+70	    current: int,
+71	    source: int | None,
+72	    target: int | None,
+73	) -> VersionReport:
+74	    """Compare schema versions and return a VersionReport.
+75	
+76	    This is a pure function with no I/O side effects.
+77	
+78	    Args:
+79	        current: The tool's own current schema version.
+80	        source: Schema version from the source description set (None = unknown).
+81	        target: Schema version from the target description set (None = unknown).
+82	
+83	    Returns:
+84	        A VersionReport describing the relationship between all three versions.
+85	    """
+86	    return VersionReport(current=current, source=source, target=target)
+```
+
+
+> Some file sections were trimmed for size. Elided symbols are named inside gap markers as `name (file:line)` and preferred in the file header — run another `codegraph_explore` (or `codegraph_node`) with those exact names for their source.

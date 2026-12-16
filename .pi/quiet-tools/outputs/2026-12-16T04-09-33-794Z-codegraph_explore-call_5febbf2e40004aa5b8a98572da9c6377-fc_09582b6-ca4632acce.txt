@@ -1,0 +1,452 @@
+**Exploration: datasync pipeline merge_builder key_columns create upsert only MERGE soft delete RecordStatus audit fields snapshot source target**
+
+Found 29 symbols across 5 files.
+
+**Blast radius — what depends on these (update/verify before editing)**
+
+- `build_table_merge` (src/tsql_util/datasync/merge_builder.py:41) — 11 callers in `src/tsql_util/datasync/pipeline.py`; tests: `tests/datasync/test_merge_builder.py`
+- `key_of` (src/tsql_util/datasync/merge_builder.py:77) — 1 caller in `src/tsql_util/datasync/merge_builder.py`; tested via callers: `tests/datasync/test_merge_builder.py`
+- `build_datasync_sql` (src/tsql_util/datasync/pipeline.py:13) — 3 callers in `src/tsql_util/cli.py`, `src/tsql_util/datasync/__init__.py`; tested via callers: `tests/cli/test_backup_command.py`, `tests/cli/test_cli_smoke.py` +5
+- `record` (src/tsql_util/migrate/tracker.py:58) — 2 callers in `src/tsql_util/migrate/runner.py`; tested via callers: `tests/integration/test_migrate_apply.py`
+- `Column` (src/tsql_util/schema/base.py:23) — 94 callers in `src/tsql_util/backup/ddl_extractor.py`, `src/tsql_util/describe/reader.py`, `src/tsql_util/describe/writer.py`, `src/tsql_util/diff/sql_emitter.py` +7 more; tests: `tests/cli/test_backup_command.py`, `tests/cli/test_diff_command.py`, `tests/cli/test_generate_command.py`, `tests/datasync/test_cli.py` +14
+
+**Source Code**
+
+> The code below is the **verbatim, current on-disk source** of these files — re-read from disk on this call and line-numbered, byte-for-byte identical to what the Read tool returns. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.
+
+**`src/tsql_util/datasync/merge_builder.py`** — build_table_merge(function), key_of(function), _q(function), _format_literal(function), DataSyncError(class), +2 more
+
+```python
+1	"""Build an upsert-only MERGE script for one table from snapshot CSVs."""
+2	
+3	from __future__ import annotations
+4	
+5	import base64
+6	from pathlib import Path
+7	
+8	from tsql_util.backup.data_dumper import NULL_SENTINEL
+9	from tsql_util.datasync.csv_loader import csv_path, load_csv_rows
+10	from tsql_util.schema.table import TableDescription
+11	
+12	# Substrings of a column's data_type that mean "treat CSV value as base64 bytes,
+13	# emit as a 0x hex literal" rather than a quoted string.
+14	_BINARY_MARKERS = ("binary", "image", "timestamp", "rowversion")
+15	
+16	
+17	class DataSyncError(Exception):
+18	    """Raised for config/data problems that should abort the CLI with exit 1."""
+19	
+20	
+21	def _q(ident: str) -> str:
+22	    return f"[{ident}]"
+23	
+24	
+25	def _is_binary(data_type: str) -> bool:
+26	    dt = data_type.lower()
+27	    return any(marker in dt for marker in _BINARY_MARKERS)
+28	
+29	
+30	def _format_literal(raw: str | None, data_type: str) -> str:
+31	    """Render one CSV cell as a T-SQL literal (NULL sentinel / quoting / bytes)."""
+32	    if raw is None or raw == NULL_SENTINEL:
+33	        return "NULL"
+34	    if _is_binary(data_type):
+35	        data = base64.b64decode(raw) if raw else b""
+36	        return "0x" + data.hex()
+37	    escaped = raw.replace("'", "''")
+38	    return f"'{escaped}'"
+39	
+40	
+41	def build_table_merge(
+42	    source_dir: Path,
+43	    target_dir: Path,
+44	    table_desc: TableDescription,
+45	    key_columns: list[str],
+46	) -> str | None:
+47	    """Build the upsert-only MERGE script for one table.
+48	
+49	    Compares the SOURCE (current) snapshot CSV to the TARGET (desired) snapshot
+50	    CSV, row by row on ``key_columns``, and emits a MERGE whose ``USING (VALUES
+51	    ...)`` source contains only rows that are new or changed in TARGET. Rows
+52	    identical on both sides are skipped; rows present only in SOURCE are left
+53	    alone (upsert-only — no delete, no ``WHEN NOT MATCHED BY SOURCE``).
+54	
+55	    Returns None if no rows in TARGET differ from SOURCE (nothing to sync).
+56	    """
+57	    schema, name = table_desc.schema, table_desc.name
+58	
+59	    if not key_columns:
+60	        raise DataSyncError(
+61	            f"table {schema}.{name}: key_columns is required and must be non-empty"
+62	        )
+63	
+64	    table_columns = {c.name for c in table_desc.columns}
+65	    missing_keys = [k for k in key_columns if k not in table_columns]
+66	    if missing_keys:
+67	        raise DataSyncError(
+68	            f"table {schema}.{name}: key_columns {missing_keys} not found among"
+69	            " table columns"
+70	        )
+71	
+72	    _, source_rows = load_csv_rows(csv_path(source_dir, schema, name))
+73	    _, target_rows = load_csv_rows(csv_path(target_dir, schema, name))
+74	
+75	    columns = [c.name for c in table_desc.columns]
+76	
+77	    def key_of(row: dict[str, str]) -> tuple[str, ...]:
+78	        return tuple(row.get(k, "") for k in key_columns)
+79	
+80	    source_by_key = {key_of(r): r for r in source_rows}
+81	
+82	    changed_rows: list[dict[str, str]] = []
+83	    for row in target_rows:
+84	        src_row = source_by_key.get(key_of(row))
+85	        if src_row is not None and all(
+86	            src_row.get(c) == row.get(c) for c in columns
+87	        ):
+88	            continue  # identical on both sides -- nothing to do
+89	        changed_rows.append(row)
+90	
+91	    if not changed_rows:
+92	        return None
+93	
+94	    col_type = {c.name: c.data_type for c in table_desc.columns}
+95	
+96	    values_rows = [
+97	        "    ({})".format(
+98	            ", ".join(_format_literal(row.get(c), col_type[c]) for c in columns)
+99	        )
+100	        for row in changed_rows
+101	    ]
+102	    values_clause = ",\n".join(values_rows)
+103	
+104	    src_cols = ", ".join(_q(c) for c in columns)
+105	    on_clause = " AND ".join(f"tgt.{_q(k)} = src.{_q(k)}" for k in key_columns)
+106	
+107	    non_key_cols = [c for c in columns if c not in key_columns]
+108	    insert_cols = ", ".join(_q(c) for c in columns)
+109	    insert_vals = ", ".join(f"src.{_q(c)}" for c in columns)
+110	
+111	    identity_col = next(
+112	        (c.name for c in table_desc.columns if c.identity is not None), None
+113	    )
+114	    needs_identity = identity_col is not None and identity_col in columns
+115	
+116	    tgt_qname = f"{_q(schema)}.{_q(name)}"
+117	
+118	    lines: list[str] = []
+119	    if needs_identity:
+120	        lines.append(f"SET IDENTITY_INSERT {tgt_qname} ON;")
+121	        lines.append("GO")
+122	
+123	    lines.append(f"MERGE {tgt_qname} AS tgt")
+124	    lines.append(f"USING (VALUES\n{values_clause}\n) AS src({src_cols})")
+125	    lines.append(f"ON {on_clause}")
+126	
+127	    if non_key_cols:
+128	        update_set = ", ".join(f"tgt.{_q(c)} = src.{_q(c)}" for c in non_key_cols)
+129	        update_diff = " OR ".join(
+130	            f"(tgt.{_q(c)} <> src.{_q(c)}"
+131	            f" OR (tgt.{_q(c)} IS NULL AND src.{_q(c)} IS NOT NULL)"
+132	            f" OR (tgt.{_q(c)} IS NOT NULL AND src.{_q(c)} IS NULL))"
+133	            for c in non_key_cols
+134	        )
+135	        lines.append(f"WHEN MATCHED AND ({update_diff}) THEN")
+136	        lines.append(f"  UPDATE SET {update_set}")
+137	
+138	    lines.append("WHEN NOT MATCHED THEN")
+139	    lines.append(f"  INSERT ({insert_cols})")
+140	    lines.append(f"  VALUES ({insert_vals})")
+141	    lines.append(";")
+142	
+143	    if needs_identity:
+144	        lines.append("GO")
+145	        lines.append(f"SET IDENTITY_INSERT {tgt_qname} OFF;")
+146	        lines.append("GO")
+147	
+148	    return "\n".join(lines)
+```
+
+**`src/tsql_util/datasync/pipeline.py`** — imports(imports), DataSyncError(instantiates), CsvLoadError(imports), DataSyncError(imports), build_table_merge(calls), +4 more
+
+```python
+10	from tsql_util.migrate.config import DataSyncTable
+11	
+12	
+13	def build_datasync_sql(
+14	    source_dir: Path,
+15	    target_dir: Path,
+16	    tables: list[DataSyncTable],
+17	) -> str:
+18	    """Build the upsert-only MERGE script for every configured `data_sync` table.
+19	
+20	    Raises DataSyncError if no tables are configured, a table lacks
+21	    key_columns, isn't found in the TARGET description set, or its CSV is
+22	    missing on either side.
+23	    """
+24	    if not tables:
+25	        raise DataSyncError("no [[data_sync.tables]] configured")
+26	
+27	    ds_target = load_description_set(target_dir)
+28	
+29	    blocks: list[str] = []
+30	    for entry in tables:
+31	        if not entry.key_columns:
+32	            raise DataSyncError(
+33	                f"table {entry.table}: key_columns is required and must be non-empty"
+34	            )
+35	
+36	        table_desc = ds_target.tables.get(entry.table)
+37	        if table_desc is None:
+38	            raise DataSyncError(
+39	                f"table {entry.table}: not found in target description set"
+40	                f" {target_dir}"
+41	            )
+42	
+43	        try:
+44	            block = build_table_merge(
+45	                source_dir, target_dir, table_desc, entry.key_columns
+46	            )
+47	        except CsvLoadError as exc:
+48	            raise DataSyncError(f"table {entry.table}: {exc}") from exc
+49	
+50	        if block is not None:
+51	            blocks.append(f"-- {entry.table}\n{block}")
+52	
+53	    header = (
+54	        f"-- data sync ({source_dir} -> {target_dir})\n"
+55	        "-- upsert-only MERGE, generated by `tsql-util datasync`\n"
+56	    )
+57	    if not blocks:
+58	        return header + "-- no changes detected\n"
+59	    return header + "\n\n".join(blocks) + "\n"
+60	
+```
+
+**`src/tsql_util/cli.py`** — calls(calls), load_description_set(calls), imports(imports), DataSyncError(imports), pipeline.py(imports), +32 more
+
+```python
+220	    in TARGET are CREATEd; objects only in SOURCE are DROPped.
+221	    """
+222	
+223	    ds_source = load_description_set(source)
+224	    ds_target = load_description_set(target)
+225	
+226	    # A file that exists but fails to parse is silently absent from its set, which
+
+... (gap) ...
+
+246	    typer.echo(f"wrote migration ({source} -> {target}) to {output}")
+247	
+248	
+249	def _matches_table_prefix(qualified_name: str, prefix: str) -> bool:
+250	    """True when `prefix` matches a table's `schema.name` (or bare name).
+251	
+252	    Case-insensitive to match MS SQL's default collation. An empty prefix
+253	    matches everything, preserving the current all-tables behavior.
+254	    """
+255	    if not prefix:
+256	        return True
+257	    p = prefix.casefold()
+258	    bare = qualified_name.rsplit(".", 1)[-1]
+259	    return qualified_name.casefold().startswith(p) or bare.casefold().startswith(p)
+260	
+261	
+262	@app.command()
+263	def datasync(
+264	    source: Path = typer.Argument(
+265	        ...,
+266	        exists=True,
+267	        file_okay=False,
+268	        metavar="SOURCE",
+269	        help="Source snapshot dir: the CURRENT data (e.g. a `backup` output dir).",
+270	    ),
+271	    target: Path = typer.Argument(
+272	        ...,
+273	        exists=True,
+274	        file_okay=False,
+275	        metavar="TARGET",
+276	        help="Target snapshot dir: the DESIRED data to sync TO.",
+277	    ),
+278	    output: Path = typer.Option(..., "-o", "--output"),
+279	    project: Path = typer.Option(
+280	        Path("."), "-C", "--project", file_okay=False,
+281	        help="Project dir containing migrate.toml with [[data_sync.tables]].",
+282	    ),
+283	    table_prefix: str = typer.Option(
+284	        "",
+285	        "--table-prefix",
+286	        help=(
+287	            "Only sync configured tables whose name starts with this prefix"
+288	            " (case-insensitive). Empty = all configured tables."
+289	        ),
+290	    ),
+291	) -> None:
+292	    """Generate an upsert-only MERGE script syncing configured tables from CSVs.
+293	
+294	    Reads `[[data_sync.tables]]` from the project's migrate.toml, compares
+295	    each table's snapshot CSV in SOURCE vs TARGET, and emits a MERGE (upsert
+296	    only, no deletes) for rows that are new or changed in TARGET. With
+297	    `--table-prefix`, only configured tables whose name starts with the
+298	    prefix are synced.
+299	    """
+300	    cfg = _load_project(project)
+301	
+302	    selected = cfg.data_sync_tables
+303	    if table_prefix:
+304	        selected = [
+305	            entry
+306	            for entry in selected
+307	            if _matches_table_prefix(entry.table, table_prefix)
+308	        ]
+309	
+310	    if not selected:
+311	        detail = (
+312	            f"match --table-prefix '{table_prefix}'"
+313	            if table_prefix
+314	            else "configured"
+315	        )
+316	        typer.echo(
+317	            f"No [[data_sync.tables]] {detail} in {project}'s migrate.toml.",
+318	            err=True,
+319	        )
+320	        raise typer.Exit(code=1)
+321	
+322	    try:
+323	        sql = build_datasync_sql(source, target, selected)
+324	    except DataSyncError as exc:
+325	        typer.echo(f"datasync error: {exc}", err=True)
+326	        raise typer.Exit(code=1) from exc
+327	
+328	    output.parent.mkdir(parents=True, exist_ok=True)
+329	    output.write_text(sql, encoding="utf-8")
+330	    typer.echo(f"wrote data sync script ({source} -> {target}) to {output}")
+331	
+332	
+333	@app.command()
+```
+
+**`src/tsql_util/parse/meta_parser.py`** — build_meta(function), _now_utc_iso(function), _extract_db_name(function), SCHEMA_VERSION(variable)
+
+```python
+1	"""Build a `DatabaseMeta` from optional CREATE DATABASE DDL plus runtime defaults."""
+2	
+3	from __future__ import annotations
+4	
+5	from datetime import UTC, datetime
+6	
+7	import sqlglot
+8	from sqlglot import expressions as exp
+9	
+10	from tsql_util.parse.sqlglot_facade import parse_statements
+11	from tsql_util.schema import DatabaseMeta, ToolMeta
+12	
+13	SCHEMA_VERSION = 2
+14	
+15	
+16	def build_meta(db_name: str, create_database_sql: str | None) -> DatabaseMeta:
+17	    """Construct DatabaseMeta. CREATE DATABASE name (if parseable) wins over `db_name`."""
+18	    name = db_name
+19	    if create_database_sql:
+20	        try:
+21	            for stmt in parse_statements(create_database_sql):
+22	                if isinstance(stmt, exp.Create) and stmt.kind == "DATABASE":
+23	                    extracted = _extract_db_name(stmt)
+24	                    if extracted:
+25	                        name = extracted
+26	                        break
+27	        except Exception:
+28	            # sqlglot couldn't handle it; fall back to db_name.
+29	            pass
+30	
+31	    return DatabaseMeta(
+32	        name=name,
+33	        tool=ToolMeta(
+34	            schema_version=SCHEMA_VERSION,
+35	            backup_time=_now_utc_iso(),
+36	            source="parse",
+37	            sqlglot_version=sqlglot.__version__,
+38	        ),
+39	    )
+40	
+41	
+42	def _extract_db_name(node: exp.Create) -> str | None:
+43	    target = node.this
+44	    if hasattr(target, "name") and target.name:
+45	        return target.name
+46	    if hasattr(target, "this") and hasattr(target.this, "name"):
+47	        return target.this.name
+48	    return None
+49	
+50	
+51	def _now_utc_iso() -> str:
+52	    """ISO 8601 UTC timestamp with `Z` suffix (e.g. 2026-05-03T10:00:00Z)."""
+53	    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+```
+
+**`src/tsql_util/diff/pipeline.py`** — calls(calls), load_description_set(calls), _dependent_routines(calls), _dependent_routines(function), instantiates(instantiates), +10 more
+
+```python
+61	    return dependents
+62	
+63	
+64	def build_changes(ds_source: DescriptionSet, ds_target: DescriptionSet) -> list[Any]:
+65	    """Compute all changes between *ds_source* and *ds_target*.
+66	
+67	    Replicates the change-collection logic from the ``diff`` CLI command:
+68	    per-table diff (with ``TableAdded``/``TableDropped`` for one-sided tables),
+69	    then ``diff_objects`` over views, procedures, functions, then
+70	    ``diff_indexes`` over indexes, then ``diff_types`` over alias/table types.
+71	
+72	    Any ``TypeReplaced`` whose type is referenced by dependent routines (procedures
+73	    or functions, in source and/or target) is replaced with a ``TypeSwap`` so the
+74	    emitter can render the 5-step swap block instead of a plain DROP+CREATE.
+75	    """
+76	    changes: list[Any] = []
+77	    for qn in set(ds_source.tables) | set(ds_target.tables):
+78	        if qn in ds_source.tables and qn in ds_target.tables:
+79	            changes.extend(diff_tables(ds_source.tables[qn], ds_target.tables[qn]))
+80	        elif qn not in ds_source.tables:
+81	            changes.append(TableAdded(table=ds_target.tables[qn]))
+82	        else:
+83	            changes.append(TableDropped(table=ds_source.tables[qn]))
+84	    changes.extend(diff_objects(ds_source.views, ds_target.views))
+85	    changes.extend(diff_objects(ds_source.procedures, ds_target.procedures))
+86	    changes.extend(diff_objects(ds_source.functions, ds_target.functions))
+87	    changes.extend(diff_indexes(ds_source.indexes, ds_target.indexes))
+88	
+89	    for type_change in diff_types(list(ds_source.types.values()), list(ds_target.types.values())):
+90	        if isinstance(type_change, TypeReplaced):
+91	            dependents = _dependent_routines(
+92	                type_change.before.schema, type_change.before.name, ds_source, ds_target
+93	            )
+94	            if dependents:
+95	                changes.append(
+96	                    TypeSwap(
+97	                        before=type_change.before, after=type_change.after, dependents=dependents
+98	                    )
+99	                )
+100	                continue
+101	        changes.append(type_change)
+102	
+103	    return changes
+104	
+105	
+106	def diff_dirs_to_sql(source: Path, target: Path) -> str:
+```
+
+**Not shown above — explore these names for their source**
+
+- src/tsql_util/migrate/tracker.py: record:58, _qualified:16, ensure_table:20, applied_versions:41, unrecord:72
+- src/tsql_util/schema/base.py: Column:23
+- src/tsql_util/migrate/runner.py: load_schema:102, run_up:41, _exec_script:35, MigrateResult:27, MigrateStep:18, run_rollback:70
+- src/tsql_util/datasync/csv_loader.py: load_csv_rows:20, csv_path:15, CsvLoadError:11
+- src/tsql_util/diff/table_diff.py: diff_tables:98, TableDropped:49, TableAdded:44, table_diff.py:1
+- src/tsql_util/diff/type_diff.py: diff_types:71, TypeSwap:46, _type_changed:57
+- src/tsql_util/schema/meta.py: ToolMeta:11, DatabaseMeta:19
+- src/tsql_util/describe/reader.py: read_type:198, read_meta:82, read_index:168, reader.py:1, _column:36
+- tests/backup/test_ddl_extractor_table_types.py: cursor:34, execute:15, _FakeConn:30, _FakeCursor:9, fetchall:26
+- src/tsql_util/parse/table_parser.py: parse_table:118, table_parser.py:1, _column_from_def:184
+- ... and 15 more files
+
+> Some file sections were trimmed for size. Elided symbols are named inside gap markers as `name (file:line)` and preferred in the file header — run another `codegraph_explore` (or `codegraph_node`) with those exact names for their source.

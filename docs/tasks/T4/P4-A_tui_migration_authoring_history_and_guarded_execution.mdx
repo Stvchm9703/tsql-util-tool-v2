@@ -1,0 +1,94 @@
+---
+id: T4-P4A
+taskNumber: 4
+phase: 4
+minor: "A"
+title: "TUI migration authoring, history and guarded execution"
+plan: "docs/superpowers/plans/2026-12-16-rust-interfaces-release.md"
+---
+
+# Task 4.A — TUI migration authoring, history and guarded execution
+
+## Objective
+
+Add TUI screens for data sync, legacy CSV conversion and `migrate init/new/up/rollback/down/status/load/history`: version/author input, preview of snapshot completeness and soft-delete counts, rollback classification (exact/logical/irreversible), listing of DB history and lookup of the local `_diagnostics` file by run id. All via `usecases::migrate` with the same preflight as the CLI.
+
+Depends on: T4-P3A, T3-P8A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/tui_migrate.rs (state-machine tests only)
+
+### Modify
+
+- src/tui/state.rs
+- src/tui/views.rs
+
+---
+
+## Required Public APIs
+
+```text
+Migration menu actions (exact): init, new, up, rollback, down, status, load, history, datasync, convert-csv
+```
+
+---
+
+## Required Behaviors
+
+- Before any `up`/`down`/`rollback`, show a preview (version, author, kind, rollback class, counts of insert/update/soft-delete). Confirm required. Cancelling performs ZERO database writes.
+- A `logical` down requires an explicit extra acknowledgement ('new rows will be marked deleted, not removed'); without it the action is blocked. `irreversible` down is shown as unavailable.
+- History screen: when a failed run has no DB history row but a local diagnostic file exists, show 'local diagnostic only: _diagnostics/<run_id>.json' (so a DB-write failure is visible).
+- The terminal is restored after any failure.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-interfaces-release.md` (find the heading `### Task 4:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Only the guarded-mutation logic is core: write small pure state-machine tests using a fake `usecases` trait/closure, not a terminal.
+- Do not duplicate SQL execution; call `usecases::migrate`.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test tui_migrate`
+- `cargo build`
+- Manual: in the TUI create a migration with `new`, open `status`, then cancel `up` at the preview.
+
+---
+
+## Expected Tests
+
+- cancel_before_apply_has_no_side_effects: `assert_eq!(fake_db.writes(), 0)` after cancel at the preview.
+- logical_down_requires_acknowledgement.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/tui tests/tui_migrate.rs
+git commit -m "feat: manage migrations and history in TUI"
+```

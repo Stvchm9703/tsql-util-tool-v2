@@ -1,0 +1,101 @@
+---
+id: T1-P3A
+taskNumber: 1
+phase: 3
+minor: "A"
+title: "Strict schema change calculation"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 3.A — Strict schema change calculation
+
+## Objective
+
+Compute a typed, deterministic list of schema changes between two description sets or directories, failing closed on bad input so an unreadable object file can never turn into a DROP, and provide the description-version compatibility check used by `version-check`.
+
+Depends on: T1-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/diff/mod.rs
+- src/diff/changes.rs
+- tests/schema_changes.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod diff;`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub enum SchemaChange { /* table/column/index/object/type: Add, Drop, Replace; TypeSwap{..} for dependent table-type changes */ }
+pub fn diff_sets(before: &DescriptionSet, after: &DescriptionSet) -> Result<Vec<SchemaChange>, ToolError>;
+pub fn diff_dirs(before: &std::path::Path, after: &std::path::Path, strict: bool) -> Result<Vec<SchemaChange>, ToolError>;
+pub fn check_description_versions(before: &std::path::Path, after: &std::path::Path) -> Result<(), ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `diff_dirs(.., strict=true)`: if ANY object TOML in either directory fails to load, return Err with the file path; produce no changes.
+- `strict=false`: failing files are reported as warnings in the error-free path but an unreadable object must NEVER be treated as 'absent' (so it must never yield Drop). Simplest rule: unreadable files are excluded from BOTH comparison sides by name.
+- Changing a table-valued type that procedures depend on yields a `TypeSwap` change that lists the dependent procedures.
+- A constraint/index whose only difference is an auto-generated name (e.g. `PK__Users__3213E83F...`, `DF__...`) produces NO change.
+- `check_description_versions` returns Err if either side has a version != 2, or if the two sides differ.
+- Output order is deterministic (sort by kind then qualified name).
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 3:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\diff\` (`loader`, `pipeline`, `table_diff`, `object_diff`, `index_diff`, `type_diff`, `version`) and `tests\diff\`.
+- This task does NOT generate SQL (next task does).
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test schema_changes`
+- `cargo test --test description_contract`
+
+---
+
+## Expected Tests
+
+- bad_input_cannot_become_drop: corrupt one object TOML; `assert!(diff_dirs(&bad,&good,true).is_err())`.
+- changed_table_type_is_swap: dependent procedure listed in the TypeSwap.
+- auto_named_constraint_is_not_noisy: only auto-name differs -> empty change list.
+- version_mismatch_blocks_diff: v1 vs v2 -> Err.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/lib.rs src/diff tests/schema_changes.rs
+git commit -m "feat: compute safe ordered schema changes"
+```

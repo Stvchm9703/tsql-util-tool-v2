@@ -1,0 +1,386 @@
+**Exploration: src/tsql_util/generate/renderer.py template Jinja2 discovery rendering filters and output path; restore dependency ordering and parsed TSQL body**
+
+Found 32 symbols across 5 files. 1 file pinned from the query.
+
+**Blast radius — what depends on these (update/verify before editing)**
+
+- `render_templates` (src/tsql_util/generate/renderer.py:126) — 4 callers in `src/tsql_util/cli.py`; tests: `tests/generate/test_renderer.py`
+- `DependencyCycleError` (src/tsql_util/parse/dependency.py:10) — 2 callers in `src/tsql_util/parse/dependency.py`; tests: `tests/parse/test_dependency.py`
+- `build_dependency_graph` (src/tsql_util/parse/dependency.py:14) — 14 callers in `src/tsql_util/parse/orchestrator.py`, `src/tsql_util/restore/runner.py`, `src/tsql_util/parse/view_columns.py`; tests: `tests/parse/test_dependency.py`
+- `parse_type` (src/tsql_util/parse/type_parser.py:83) — 5 callers in `src/tsql_util/parse/orchestrator.py`; tests: `tests/parse/test_aux_parsers.py`
+
+**Source Code**
+
+> The code below is the **verbatim, current on-disk source** of these files — re-read from disk on this call and line-numbered, byte-for-byte identical to what the Read tool returns. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.
+
+**`src/tsql_util/generate/renderer.py`** — _base_type(calls), _TSQL_TO_CSHARP(variable), _TSQL_TO_PYTHON(variable), _base_type(function), filter_pascal_case(function), +12 more
+
+```python
+76	
+77	
+78	def filter_csharp_type(t: str) -> str:
+79	    return _TSQL_TO_CSHARP.get(_base_type(t), "object")
+80	
+81	
+82	def filter_python_type(t: str) -> str:
+
+... (gap) ...
+
+96	# ── Renderer ─────────────────────────────────────────────────────────────────
+97	
+98	_PER_OBJECT_KEYS = ("tables", "views", "procedures", "functions", "synonyms", "indexes", "types")
+99	_SINGULAR = {
+100	    "tables": "table",
+101	    "views": "view",
+102	    "procedures": "procedure",
+103	    "functions": "function",
+104	    "synonyms": "synonym",
+105	    "indexes": "index",
+106	    "types": "type",
+107	}
+108	
+109	
+110	def _make_env(template_dir: Path) -> Environment:
+111	    env = Environment(
+112	        loader=FileSystemLoader(str(template_dir)),
+113	        undefined=StrictUndefined,
+114	        keep_trailing_newline=True,
+115	    )
+116	    env.filters["csharp_type"] = filter_csharp_type
+117	    env.filters["python_type"] = filter_python_type
+118	    env.filters["pascal_case"] = filter_pascal_case
+119	    env.filters["snake_case"] = filter_snake_case
+120	    env.tests["match"] = lambda value, pattern: bool(
+121	        re.search(pattern, value if isinstance(value, str) else str(value))
+122	    )
+123	    return env
+124	
+125	
+126	def render_templates(
+127	    template_dir: Path,
+128	    context: dict[str, Any],
+129	    output_dir: Path,
+130	) -> list[Path]:
+131	    """Render every *.j2 file under template_dir into output_dir.
+132	
+133	    If the template path contains ``{{ table.name }}`` (or view/procedure/…),
+134	    one output file is generated per matching object.
+135	    """
+136	    env = _make_env(template_dir)
+137	    written: list[Path] = []
+138	
+139	    for j2_path in sorted(template_dir.rglob("*.j2")):
+140	        rel = j2_path.relative_to(template_dir)
+141	        rel_str = str(rel)
+142	        template = env.get_template(rel_str.replace("\\", "/"))
+143	
+144	        out_rel = rel_str[: -len(".j2")]  # strip .j2 suffix
+145	
+146	        # Detect per-object template (path contains {{ <singular>.name }},
+147	        # whitespace-tolerant so "{{ table.name }}" and "{{table.name}}" both match).
+148	        matched_key: str | None = None
+149	        token_re: re.Pattern[str] | None = None
+150	        for plural_key, singular in _SINGULAR.items():
+151	            pat = re.compile(r"\{\{\s*" + re.escape(singular) + r"\.name\s*\}\}")
+152	            if pat.search(rel_str):
+153	                matched_key = plural_key
+154	                token_re = pat
+155	                break
+156	
+157	        if matched_key is not None:
+158	            singular = _SINGULAR[matched_key]
+159	            assert token_re is not None
+160	            for obj in context.get(matched_key, []):
+161	                obj_out = token_re.sub(obj["name"], out_rel)
+162	                dest = output_dir / obj_out
+163	                dest.parent.mkdir(parents=True, exist_ok=True)
+164	                dest.write_text(
+165	                    template.render(**context, **{singular: obj}), encoding="utf-8"
+166	                )
+167	                written.append(dest)
+168	        else:
+169	            dest = output_dir / out_rel
+170	            dest.parent.mkdir(parents=True, exist_ok=True)
+171	            dest.write_text(template.render(**context), encoding="utf-8")
+172	            written.append(dest)
+173	
+174	    return written
+175	
+```
+
+**`src/tsql_util/parse/dependency.py`** — DependencyCycleError(class), build_dependency_graph(function), topological_order(function), _qualified_name(function)
+
+```python
+1	"""Dependency graph + topological ordering for description objects."""
+2	
+3	from __future__ import annotations
+4	
+5	from typing import Any
+6	
+7	import networkx as nx
+8	
+9	
+10	class DependencyCycleError(RuntimeError):
+11	    """Raised when the dependency graph contains a cycle."""
+12	
+13	
+14	def build_dependency_graph(objects: list[Any]) -> nx.DiGraph:
+15	    """Build a directed graph: edges point from dependency to dependent."""
+16	    g: nx.DiGraph = nx.DiGraph()
+17	    for obj in objects:
+18	        qn = _qualified_name(obj)
+19	        g.add_node(qn, obj=obj)
+20	    for obj in objects:
+21	        qn = _qualified_name(obj)
+22	        for ref in getattr(obj, "dependencies_references", []) or []:
+23	            if ref == qn:
+24	                continue
+25	            if ref not in g:
+26	                g.add_node(ref, obj=None)
+27	            g.add_edge(ref, qn)
+28	    return g
+29	
+30	
+31	def topological_order(g: nx.DiGraph) -> list[str]:
+32	    """Return qualified names in dependency order (deps before dependents).
+33	
+34	    Raises `DependencyCycleError` if the graph has a cycle.
+35	    """
+36	    if not nx.is_directed_acyclic_graph(g):
+37	        cycles = list(nx.simple_cycles(g))[:3]
+38	        raise DependencyCycleError(f"dependency cycles detected: {cycles}")
+39	    return list(nx.topological_sort(g))
+40	
+41	
+42	def _qualified_name(obj: Any) -> str:
+43	    if hasattr(obj, "qualified_name"):
+44	        return obj.qualified_name
+45	    return f"{obj.schema}.{obj.name}"
+```
+
+**`src/tsql_util/parse/index_parser.py`** — parse_index(function), DEFAULT_SCHEMA(variable), _CLUSTERED_KINDS(variable), _NOT_IS_NULL_RE(variable), _INDEX_KIND_RE(variable)
+
+```python
+1	"""Parse a sqlglot CREATE INDEX AST into an IndexDescription dataclass."""
+2	
+3	import re
+4	
+5	from sqlglot import expressions as exp
+6	
+7	from tsql_util.schema import IndexColumn, IndexDescription
+8	
+9	# Normalize `NOT <expr> IS NULL` → `<expr> IS NOT NULL` (sqlglot restructures the AST)
+10	_NOT_IS_NULL_RE = re.compile(r"(?i)\bNOT\s+(\S+)\s+IS\s+NULL\b")
+11	
+12	DEFAULT_SCHEMA = "dbo"
+13	
+14	# sqlglot reports kind as "NONCLUSTERED INDEX", "CLUSTERED INDEX", or bare "INDEX"
+15	_CLUSTERED_KINDS = {"CLUSTERED INDEX"}
+16	_INDEX_KIND_RE = re.compile(r"\bINDEX\b", re.IGNORECASE)
+17	
+18	
+19	def parse_index(node: exp.Create) -> IndexDescription:
+20	    """Parse a sqlglot ``exp.Create`` node (CREATE INDEX) into an ``IndexDescription``."""
+21	    kind = node.kind or ""
+22	    if not _INDEX_KIND_RE.search(kind):
+23	        raise ValueError(f"expected CREATE INDEX, got kind={kind!r}")
+24	
+25	    clustered = kind.strip().upper() in _CLUSTERED_KINDS
+26	    unique = bool(node.args.get("unique"))
+27	
+28	    idx_node: exp.Index = node.this  # exp.Index
+29	    name = idx_node.this.name  # Identifier → str
+30	
+31	    table_node: exp.Table = idx_node.args.get("table")
+32	    db_ident = table_node.args.get("db") if table_node is not None else None
+33	    schema = db_ident.name if db_ident is not None else DEFAULT_SCHEMA
+34	    table_name = table_node.name if table_node is not None else ""
+35	
+36	    params: exp.IndexParameters | None = idx_node.args.get("params")
+37	    columns: list[IndexColumn] = []
+38	    if params is not None:
+39	        for ordered in params.args.get("columns") or []:
+40	            col_node = ordered.this if isinstance(ordered, exp.Ordered) else ordered
+41	            col_name = col_node.this.name if hasattr(col_node, "this") else str(col_node)
+42	            desc = ordered.args.get("desc") if isinstance(ordered, exp.Ordered) else False
+43	            direction = "DESC" if desc else "ASC"
+44	            columns.append(IndexColumn(name=col_name, direction=direction))
+45	
+46	    filter_expr: str | None = None
+47	    where_node = params.args.get("where") if params is not None else None
+48	    if where_node is not None:
+49	        # Render condition (strip leading WHERE keyword)
+50	        raw = where_node.sql(dialect="tsql")
+51	        condition = raw[len("WHERE ") :].strip() if raw.upper().startswith("WHERE ") else raw
+52	        # sqlglot rewrites `Email IS NOT NULL` as `NOT Email IS NULL` — undo that normalization
+53	        filter_expr = _NOT_IS_NULL_RE.sub(r"\1 IS NOT NULL", condition)
+54	
+55	    deps = [f"{schema}.{table_name}"]
+56	
+57	    return IndexDescription(
+58	        schema=schema,
+59	        table=table_name,
+60	        name=name,
+61	        unique=unique,
+62	        clustered=clustered,
+63	        columns=columns,
+64	        filter=filter_expr,
+65	        dependencies_references=deps,
+66	    )
+```
+
+**`src/tsql_util/parse/synonym_parser.py`** — parse_synonym(function), _raw_sql(function), _SYNONYM_RE(variable), DEFAULT_SCHEMA(variable)
+
+```python
+1	"""Parse CREATE SYNONYM statements into SynonymDescription.
+2	
+3	sqlglot does not support T-SQL CREATE SYNONYM syntax and falls back to ``exp.Command``.
+4	The statement is parsed via regex.
+5	"""
+6	
+7	from __future__ import annotations
+8	
+9	import re
+10	
+11	from sqlglot import expressions as exp
+12	
+13	from tsql_util.schema import SynonymDescription
+14	
+15	DEFAULT_SCHEMA = "dbo"
+16	
+17	# CREATE SYNONYM [schema.]name FOR [schema.]target
+18	_SYNONYM_RE = re.compile(
+19	    r"""(?ix)
+20	       ^\s*create\s+synonym\s+
+21	       ((?:\[[^\]]+\]|\w+)(?:\.(?:\[[^\]]+\]|\w+))*)
+22	       \s+for\s+
+23	       ((?:\[[^\]]+\]|\w+)(?:\.(?:\[[^\]]+\]|\w+))*)
+24	       \s*;?\s*$
+25	       """,
+26	    re.DOTALL,
+27	)
+28	
+29	
+30	def _raw_sql(node: exp.Expression) -> str:
+31	    """Return the full SQL text regardless of whether it is Create or Command."""
+32	    if isinstance(node, exp.Command):
+33	        verb = node.args.get("this") or ""
+34	        rest = node.args.get("expression") or ""
+35	        return f"{verb}{rest}".strip().rstrip(";").strip()
+36	    return node.sql(dialect="tsql").strip().rstrip(";").strip()
+37	
+38	
+39	def parse_synonym(node: exp.Expression) -> SynonymDescription:
+40	    """Parse a CREATE SYNONYM statement into a ``SynonymDescription``."""
+41	    raw = _raw_sql(node)
+42	    upper = raw.upper()
+43	
+44	    if not upper.lstrip().startswith("CREATE") or "SYNONYM" not in upper:
+45	        raise ValueError(
+46	            f"expected CREATE SYNONYM statement, got: {raw[:60]!r}"
+47	        )
+48	
+49	    m = _SYNONYM_RE.match(raw)
+50	    if m is None:
+51	        raise ValueError(f"Cannot parse CREATE SYNONYM: {raw!r}")
+52	
+53	    schema_name = m.group(1)
+54	    schema = ".".join(schema_name.split(".")[:-1]) or DEFAULT_SCHEMA
+55	    name = schema_name.split(".")[-1]
+56	
+57	    from_schema_name = m.group(2)
+58	    target_schema = ".".join(from_schema_name.split(".")[:-1]) or DEFAULT_SCHEMA
+59	    target_name = from_schema_name.split(".")[-1]
+60	
+61	    deps = [f"{target_schema}.{target_name}"]
+62	
+63	    return SynonymDescription(
+64	        schema=schema,
+65	        name=name,
+66	        target_schema=target_schema,
+67	        target_name=target_name,
+68	        dependencies_references=deps,
+69	    )
+```
+
+**`src/tsql_util/parse/type_parser.py`** — DEFAULT_SCHEMA(variable), _ALIAS_RE(variable), _TVP_HEADER_RE(variable), TableTypeDescription(instantiates), _column_from_def(calls), +10 more
+
+```python
+29	)
+30	
+31	
+32	def _raw_sql(node: exp.Expression) -> str:
+33	    """Return the full SQL text of a node, regardless of whether it is Create or Command."""
+34	    if isinstance(node, exp.Command):
+35	        verb = node.args.get("this") or ""
+36	        rest = node.args.get("expression") or ""
+37	        return f"{verb}{rest}".strip().rstrip(";").strip()
+38	    # exp.Create or anything else: render directly
+39	    return node.sql(dialect="tsql").strip().rstrip(";").strip()
+40	
+41	
+42	def _parse_tvp_columns(body: str) -> list[Column]:
+
+... (gap) ...
+
+75	        schema_node = parsed[0].this
+76	        for defn in schema_node.expressions:
+77	            if isinstance(defn, exp.ColumnDef):
+78	                col, _ = _column_from_def(defn)
+79	                columns.append(col)
+80	    return columns
+81	
+82	
+83	def parse_type(node: exp.Expression) -> AliasTypeDescription | TableTypeDescription:
+84	    """Parse a CREATE TYPE statement into the appropriate description dataclass.
+85	
+86	    Accepts both ``exp.Create`` (if sqlglot ever supports it) and ``exp.Command``
+87	    (the current fallback for T-SQL CREATE TYPE).
+88	    """
+89	    raw = _raw_sql(node)
+90	    upper = raw.upper()
+91	
+92	    if not upper.lstrip().startswith("CREATE") or "TYPE" not in upper:
+93	        raise ValueError(f"expected CREATE TYPE statement, got: {raw[:60]!r}")
+94	
+95	    # Discriminate: TVP has "AS TABLE", alias has "FROM"
+96	    if re.search(r"(?i)\bAS\s+TABLE\b", raw):
+97	        return _parse_tvp(raw)
+98	    return _parse_alias(raw)
+99	
+100	
+101	def _parse_alias(raw: str) -> AliasTypeDescription:
+102	    m = _ALIAS_RE.match(raw)
+103	    if m is None:
+104	        raise ValueError(f"Cannot parse alias CREATE TYPE: {raw!r}")
+105	    schema = m.group(1) or DEFAULT_SCHEMA
+106	    name = m.group(2)
+107	    base_type = m.group(3).strip()
+108	    nullability_clause = (m.group(4) or "").upper().strip()
+109	    nullable = nullability_clause != "NOT NULL"
+110	    return AliasTypeDescription(
+111	        schema=schema,
+112	        name=name,
+113	        base_type=base_type,
+114	        nullable=nullable,
+115	    )
+116	
+117	
+118	def _parse_tvp(raw: str) -> TableTypeDescription:
+```
+
+**Not shown above — explore these names for their source**
+
+- src/tsql_util/parse/table_parser.py: parse_table:118, prepare_table_sql:32, _constraint_from_named_node:274, _column_from_def:184, DEFAULT_SCHEMA:16, _fk_constraint:359, +2 more
+- src/tsql_util/parse/orchestrator.py: parse_directory:42, _write_object:186, _dispatch_batch:117, _CreateDatabase:108, _Skipped:113, orchestrator.py:1
+- src/tsql_util/cli.py: parse:145, generate:558, cli.py:1
+- src/tsql_util/schema/index.py: IndexDescription:12, IndexColumn:6
+- src/tsql_util/prisma/emitter.py: emit_prisma:98, _emit_model:79, _emit_generator:39, _emit_datasource:24, _HEADER:13
+- src/tsql_util/prisma/mapper.py: build_prisma_schema:330, _table_to_model:225, _view_to_model:301, _table_type_to_model:284
+- src/tsql_util/schema/base.py: Column:23, Constraint:55, Identity:17
+- tests/parse/test_aux_parsers.py: test_tvp_table_type_with_lowercase_and_GO:41, test_alias_type_from_base_type:29, DDL:10, test_aux_parsers.py:1, test_unique_nonclustered_filtered_index:13, test_synonym_target_and_deps:63
+- tests/generate/test_renderer.py: test_render_markdown_template:30, _ds_with_table:17, TEMPLATE_DIR:14, test_filter_snake_case:57, test_filter_pascal_case:52, test_filter_python_type:46, +2 more
+- src/tsql_util/schema/type_.py: TableTypeDescription:22, AliasTypeDescription:7
+- ... and 19 more files
+
+> Some file sections were trimmed for size. Elided symbols are named inside gap markers as `name (file:line)` and preferred in the file header — run another `codegraph_explore` (or `codegraph_node`) with those exact names for their source.

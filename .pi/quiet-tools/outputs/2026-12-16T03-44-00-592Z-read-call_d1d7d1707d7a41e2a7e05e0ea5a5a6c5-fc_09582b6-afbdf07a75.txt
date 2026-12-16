@@ -1,0 +1,362 @@
+<a id="readme-top"></a>
+
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![License][license-shield]][license-url]
+
+<!-- PROJECT LOGO -->
+<br />
+<div align="center">
+  <a href="https://github.com/Stvchm9703/tsql-util-tool">
+    <h1 align="center">🛢️ tsql-util-tool</h1>
+  </a>
+
+  <p align="center">
+    Snapshot, diff, back up, restore, and generate code from Microsoft SQL Server schemas — all from one CLI.
+    <br />
+    <a href="docs/description-schema.md"><strong>Explore the docs »</strong></a>
+    <br />
+    <br />
+    <a href="samples/">View samples</a>
+    &middot;
+    <a href="https://github.com/Stvchm9703/tsql-util-tool/issues/new?labels=bug">Report Bug</a>
+    &middot;
+    <a href="https://github.com/Stvchm9703/tsql-util-tool/issues/new?labels=enhancement">Request Feature</a>
+  </p>
+</div>
+
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+        <li><a href="#configuration">Configuration</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#usage">Usage</a>
+      <ul>
+        <li><a href="#commands">Commands</a></li>
+        <li><a href="#description-file-format">Description File Format</a></li>
+      </ul>
+    </li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
+
+<!-- ABOUT THE PROJECT -->
+
+## About The Project
+
+`tsql-util-tool` is a command-line utility for **Microsoft SQL Server (2017 / compatibility level 140)**
+that turns DDL into a versionable, human-readable description format — and back again. Use it to snapshot a
+schema, diff two snapshots into a migration script, back up a live database, restore from a snapshot, and
+generate code (DAOs, docs, Prisma schemas) from your schema.
+
+```text
+raw .sql DDL ──parse──▶  description dir (TOML)  ──restore──▶  live MS SQL database
+live database ─backup─▶  description dir (TOML)  ──generate─▶  code / docs / Prisma
+                              │   │
+                              └─ diff ─▶ migration .sql (SOURCE → TARGET)
+```
+
+The **description directory** is the canonical interchange format: one TOML file per database object,
+organized by kind. It is comment-tolerant, diff-friendly, and meant to live in Git alongside your code.
+
+Why it exists:
+
+- **Schema as code** — every object becomes a small TOML file that reviews cleanly in a pull request.
+- **Body preservation** — views, procedures, and functions keep their raw T-SQL body verbatim, so dynamic
+  SQL, `MERGE`, and control flow are never re-rendered and lost.
+- **One tool, full lifecycle** — parse, back up, diff, restore, and generate all share the same model.
+
+Handles tables, views, stored procedures, functions, indexes, alias types, table types (TVPs), and synonyms.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+### Built With
+
+- [![Python][Python-shield]][Python-url]
+- [![Typer][Typer-shield]][Typer-url]
+- [![sqlglot][sqlglot-shield]][sqlglot-url]
+- [![Jinja][Jinja-shield]][Jinja-url]
+- [![SQL Server][MSSQL-shield]][MSSQL-url]
+
+Plus `rich`, `networkx`, `tomlkit`, and `pyodbc`, managed with [uv](https://docs.astral.sh/uv/).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- GETTING STARTED -->
+
+## Getting Started
+
+`parse`, `diff`, and `generate` work fully offline. Only the live-database commands (`backup`, `restore`)
+need a database connection and an ODBC driver.
+
+### Prerequisites
+
+- **Python ≥ 3.13**
+- [**uv**](https://docs.astral.sh/uv/) — package & environment manager
+  ```sh
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  ```
+- An **ODBC driver** for SQL Server (e.g. _ODBC Driver 17 for SQL Server_) — only required for `backup` / `restore`.
+
+### Installation
+
+1. Clone the repo
+   ```sh
+   git clone https://github.com/Stvchm9703/tsql-util-tool.git
+   cd tsql-util-tool
+   ```
+2. Create the virtual environment and install the project + dev tools
+   ```sh
+   uv sync
+   ```
+3. Run the CLI
+   ```sh
+   uv run tsql-util --help
+   ```
+
+This exposes the `tsql-util` command (a `project.script` entry point). Commands below are shown as
+`uv run tsql-util ...`; once the environment is active you can drop the `uv run` prefix.
+
+### Configuration
+
+Live-database commands read connection details from environment variables. Copy the template and fill it in:
+
+```sh
+cp .env.example .env
+```
+
+```dotenv
+MSSQL_SERVER=localhost
+MSSQL_DATABASE=MyDatabase
+MSSQL_USER=sa
+MSSQL_PASSWORD=YourStrong!Passw0rd
+MSSQL_DRIVER=ODBC Driver 17 for SQL Server
+```
+
+`.env` is loaded automatically on startup. `parse`, `diff`, and `generate` need **no** configuration.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- USAGE EXAMPLES -->
+
+## Usage
+
+Every command supports `--help`. The commands below mirror the offline → online workflow.
+
+### Commands
+
+#### `parse` — DDL files → description directory
+
+```sh
+uv run tsql-util parse ./samples/ddl_clone_0504 -o ./out/snapshot --db-name MyDatabase
+```
+
+| Option                             | Description                                                  |
+| ---------------------------------- | ------------------------------------------------------------ |
+| `DDL-DIR` (arg)                    | Directory of `.sql` files to walk and parse.                 |
+| `-o, --output`                     | Description directory to write.                              |
+| `--db-name`                        | Database name recorded in `meta.toml` (default `DefaultDb`). |
+| `--pretty-body / --no-pretty-body` | Pretty-print view/proc/function bodies (default on).         |
+| `--prisma PATH`                    | Also emit a Prisma schema file at `PATH`.                    |
+
+#### `backup` — live database → description directory (+ CSV data)
+
+```sh
+uv run tsql-util backup -o ./out/prod-backup --db-name MyDatabase
+```
+
+Connects using your `.env`, writes one TOML per object, and dumps each table's rows to
+`<output>/data/<schema>.<table>.csv`. Prints a per-object result table (with any failures).
+
+#### `restore` — description directory → live database
+
+```sh
+uv run tsql-util restore ./out/prod-backup            # best-effort
+uv run tsql-util restore ./out/prod-backup --strict   # abort on first error
+```
+
+Recreates objects in dependency order. `--strict` stops at the first failure instead of continuing.
+
+#### `diff` — two snapshots → migration script
+
+```sh
+uv run tsql-util diff ./out/current ./out/desired -o ./out/migrate.sql
+```
+
+Generates SQL that migrates **SOURCE → TARGET**: run it against the _SOURCE_ database to bring it to the
+_TARGET_ state. Objects only in TARGET are `CREATE`d; objects only in SOURCE are `DROP`ped; changed
+tables/indexes produce `ALTER`s.
+
+#### `generate` — schema → code/docs via Jinja2
+
+```sh
+# Scaffold a starter template directory to learn the context shape
+uv run tsql-util init-template -o ./my-template
+
+# Render a description directory through the templates
+uv run tsql-util generate ./out/snapshot --template ./my-template -o ./generated
+```
+
+`init-template` drops example templates (`tables.md.j2`, a `dao/{{ table.name }}.py.j2`, etc.) that show the
+available template context. `generate` renders every template against the loaded schema.
+
+#### `migrate` — author, apply, and roll back SQL migrations
+
+```sh
+# One-time: initialise a migrate project directory
+uv run tsql-util migrate init ./db
+
+# Create a blank migration (or pre-fill from a diff)
+uv run tsql-util migrate new add_users -C ./db
+uv run tsql-util migrate new add_users -C ./db --from-source ./out/current --from-target ./out/desired
+
+# Check migration status (needs .env DB)
+uv run tsql-util migrate status -C ./db
+uv run tsql-util migrate status -C ./db --exit-code   # exits 1 if pending/drifted
+
+# Apply pending migrations
+uv run tsql-util migrate up -C ./db
+
+# Roll back the last applied migration (or N with --steps)
+uv run tsql-util migrate rollback -C ./db
+uv run tsql-util migrate down     -C ./db   # alias for rollback
+
+# Load a schema SQL dump and baseline-stamp all migrations as applied
+uv run tsql-util migrate load -C ./db
+uv run tsql-util migrate load -C ./db --schema ./db/schema.sql
+```
+
+`migrate init` writes `migrate.toml` (non-secret settings) and `migrations/`. DB credentials
+are read from the same `.env` as `backup`/`restore`. Each migration file has `-- migrate:up`
+and `-- migrate:down` sections; applied state is tracked in `dbo.__migrations`.
+
+#### Prisma schema
+
+Add `--prisma` to `parse` to emit a `schema.prisma` alongside the description files:
+
+```sh
+uv run tsql-util parse ./ddl -o ./out/snapshot --prisma ./out/schema.prisma
+```
+
+### Description File Format
+
+A description directory looks like this:
+
+```text
+<desc-dir>/
+  meta.toml                                # database + tool metadata
+  tables/<schema>.<name>.toml              # one file per table
+  views/<schema>.<name>.toml               # one file per view
+  procedures/<schema>.<name>.toml          # one file per stored procedure
+  functions/<schema>.<name>.toml           # one file per UDF
+  indexes/<schema>.<table>.<name>.toml     # one file per index
+  types/<schema>.<name>.toml               # alias types AND table types (TVPs)
+  synonyms/<schema>.<name>.toml            # one file per synonym
+  data/<schema>.<table>.csv                # row data (backup only)
+```
+
+Example `tables/dbo.Users.toml`:
+
+```toml
+# Table: dbo.Users
+# Source: (unknown source)
+# Parsed: 2026-05-03T21:15:20Z
+
+[table]
+schema = "dbo"
+name = "Users"
+
+[[table.columns]]
+name = "Id"
+data_type = "INTEGER"
+nullable = false
+```
+
+See [`docs/description-schema.md`](docs/description-schema.md) for the full reference (conventions, body
+preservation, type normalization, every object kind). Sample snapshots live under [`samples/`](samples/) —
+handy for trying `diff` and `generate` without a database.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ROADMAP -->
+
+## Roadmap
+
+- [x] Parse DDL → TOML description directory
+- [x] Backup / restore against a live database
+- [x] Diff two snapshots into a `SOURCE → TARGET` migration script
+- [x] Jinja2 template generation + starter scaffold
+- [x] Prisma schema emission (`--prisma`)
+- [x] Schema **version check** (`version-check` command) against `meta.schema_version`
+- [x] Richer column `ALTER` strategies (type change, nullability, default add/drop)
+- [x] Structural constraint identity in `diff` (ignore auto-generated hash names)
+- [x] Body whitespace cleanup before write (blank-line collapse + CR-safe TOML)
+- [x] Robust description loading — surface parse errors instead of silent phantom DROPs
+- [x] Additional generation target: Markdown data dictionary
+- [x] `migrate` command group — author, apply, and roll back SQL migrations (`migrate init/new/up/rollback/down/status/load`)
+- [ ] Wire the data-dictionary emitter to a CLI `generate` format flag
+- [ ] Auto-repair / re-normalize legacy snapshots whose bodies contain raw `\r`
+
+See the [open issues](https://github.com/Stvchm9703/tsql-util-tool/issues) and
+[`docs/feature_requests.md`](docs/feature_requests.md) for the full list.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTRIBUTING -->
+
+## Contributing
+
+Contributions make the open-source community a great place to learn and build. **Any contributions you make
+are greatly appreciated.**
+
+If you have a suggestion that would make this better, please fork the repo and create a pull request. You can
+also simply open an issue with the tag `enhancement`. Don't forget to give the project a star — thanks!
+
+1. Fork the Project
+2. Create your Feature Branch (`git checkout -b feature/amazing-feature`)
+3. Make your change **with accompanying tests**
+4. Ensure the checks pass (see below)
+5. Commit your Changes (`git commit -m 'Add some amazing-feature'`)
+6. Push to the Branch (`git push origin feature/amazing-feature`)
+7. Open a Pull Request describing the change and the commands you ran to verify it
+
+### Development setup & checks
+
+```sh
+uv sync                                   # install project + dev dependencies
+
+uv run pytest                             # unit tests (coverage gate: 80%)
+uv run pytest -m integration --no-cov     # end-to-end tests over samples/
+uv run ruff check .                       # lint
+uv run ruff format .                      # format
+uv run ty check                           # type check
+```
+
+`pytest` is configured (in `pyproject.toml`) to require **≥ 80 % coverage** and to skip
+`integration`-marked tests by default.
+
+### Project layout
+
+```text
+
+[82 more lines in file. Use offset=361 to continue.]

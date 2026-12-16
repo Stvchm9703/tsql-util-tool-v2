@@ -1,0 +1,114 @@
+---
+id: T2-P1A
+taskNumber: 2
+phase: 1
+minor: "A"
+title: "SQL Server driver proof and transactional DbSession"
+plan: "docs/superpowers/plans/2026-12-16-rust-live-database.md"
+---
+
+# Task 1.A — SQL Server driver proof and transactional DbSession
+
+## Objective
+
+Choose and prove a SQL Server 2017 driver (TDS or ODBC; do NOT assume SQLx supports SQL Server), and hide it behind a narrow async `DbSession` trait with transactions, bound parameters and row streaming, so all later live code (and test fakes) depend only on the trait.
+
+Depends on: T1-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/db/mod.rs
+- src/db/session.rs
+- src/db/catalog.rs (empty module placeholder with doc comment)
+- tests/db_driver.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod db;`)
+- Cargo.toml (add `tokio`, `futures`, the chosen driver crate, and a `live-tests = []` feature)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct SqlServerConfig { /* from env / connection string; password never printed */ }
+pub enum DbValue { Null, Bool(bool), I64(i64), F64(f64), Decimal(String), Text(String), Bytes(Vec<u8>), DateTime(String) /* extend as needed */ }
+pub struct DbRow { /* ordered column names + values */ }
+
+pub trait DbSession: Send {
+    async fn begin(&mut self) -> Result<(), ToolError>;
+    async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, ToolError>;
+    async fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, ToolError>;
+    async fn commit(&mut self) -> Result<(), ToolError>;
+    async fn rollback(&mut self) -> Result<(), ToolError>;
+    fn stream_rows<'a>(&'a mut self, sql: &'a str)
+        -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<DbRow, ToolError>> + Send + 'a>>;
+}
+pub struct SqlServerSession { /* implements DbSession */ }
+pub async fn connect_sqlserver(cfg: &SqlServerConfig) -> Result<SqlServerSession, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `connect_sqlserver` also reads the server's compatibility level; if it is lower than the configured required level (140) any write call returns `Err` (test `rejects_wrong_server_compatibility` — use a fake for the unit test).
+- Values are always sent as bound parameters; a value containing an apostrophe never changes SQL structure.
+- `rollback()` after `begin()` + `execute(INSERT)` leaves no row (live test).
+- If a blocking ODBC driver is chosen, every call is run through `tokio::task::spawn_blocking` behind the same async trait.
+- Connection secrets never appear in any `ToolError` text or `Debug` output.
+- Write the chosen driver and why (versions, TLS settings, limitations found) in the module doc comment of `src/db/mod.rs`.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-live-database.md` (find the heading `### Task 1:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Live DB tests are OPT-IN: they need `TSQL_TEST_DATABASE_URL` (a DISPOSABLE SQL Server 2017 database) and `--features live-tests`. If no such database exists, do NOT claim the live gate passed: finish the offline/fake part, and in your final report write `LIVE GATE BLOCKED: no test database`.
+- Because async fn in traits requires recent Rust: the toolchain is 1.100 so native `async fn` in traits is fine; if you use `dyn DbSession`, use the `async-trait` crate instead.
+- Also provide a `FakeSession` in `tests/common/` or `src/db/fake.rs` (cfg(test) or `pub` under feature `test-fakes`) that records executed SQL and can inject a failure at the Nth call; later tasks reuse it.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test db_driver`
+- With a test DB: $env:TSQL_TEST_DATABASE_URL='...'; cargo test --features live-tests --test db_driver
+
+---
+
+## Expected Tests
+
+- rollback_does_not_commit_insert (fake: assert rolled-back state; live: `assert_eq!(rows_after_rollback, 0)`).
+- rejects_wrong_server_compatibility (fake).
+- bound_quote_is_data: value `O'Brien` is passed as a parameter, never concatenated into the SQL text.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/lib.rs src/db tests/db_driver.rs Cargo.toml Cargo.lock
+git commit -m "feat: connect to SQL Server with transactional session"
+```

@@ -1,0 +1,110 @@
+---
+id: T3-P8A
+taskNumber: 3
+phase: 8
+minor: "A"
+title: "Migration authoring, datasync and migrate CLI"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 8.A — Migration authoring, datasync and migrate CLI
+
+## Objective
+
+Expose everything as `migrate init|new|up|rollback|down|status|load|history` and `datasync` commands through a shared `usecases::migrate` module (reused by the TUI). Also expose the explicit legacy CSV conversion command.
+
+Depends on: T3-P7A, T1-P8A, T2-P5A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/usecases/migrate.rs
+
+### Modify
+
+- src/usecases/mod.rs
+- src/cli.rs
+- src/migration/file.rs
+- src/migration/repository.rs
+- src/migration/runner.rs
+
+---
+
+## Required Public APIs
+
+```text
+migrate init [PROJECT] [--force]
+migrate new NAME [-C PROJECT] [--from-source DIR --from-target DIR] [--author ID]
+migrate up [-C PROJECT] [--continue-on-error]
+migrate rollback|down [-C PROJECT] [--steps N]
+migrate status [-C PROJECT] [--exit-code] [--quiet]
+migrate load [-C PROJECT] [--schema PATH]
+migrate history [-C PROJECT]
+datasync SOURCE TARGET -o OUTPUT [-C PROJECT] [--table-prefix PREFIX]
+convert-csv SOURCE-CSV --table DESCRIPTION-TOML -o DEST --confirm-complete
+```
+
+---
+
+## Required Behaviors
+
+- `migrate init` creates `migrate.toml`, `migrations/`, `.gitignore` containing `_diagnostics/` and `.env`.
+- `migrate new` writes a file named `<UTC timestamp>_<slug>.sql` with header version/author; with `--from-source/--from-target` it embeds the schema diff from `emit_schema_sql`. Author comes from `--author`, else `migrate.toml` default_author, else error.
+- `datasync` now emits a bundle (SQL + `.data/`) via `plan_data_change` + `write_bundle` instead of a `MERGE` script; no `MERGE` appears anywhere. Missing keys config or missing target description -> error.
+- `migrate status` prints pending/applied/drifted/missing; with `--exit-code` exit non-zero when anything is pending/drifted/missing.
+- `migrate load` baselines SCHEMA-only SQL and tracker rows, but a data bundle whose data was never loaded must NOT be stamped as applied.
+- `migrate history` lists DB history rows and, for failed ones, prints whether a local `_diagnostics/<run_id>.json` exists (run id correlates both).
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 8:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\cli.py` (migrate sub-app and datasync) and `migrate\`.
+- Differences from Python (bundle output, no MERGE) must be noted in comments to be collected in the docs task T4-P5A.
+- No automated tests required in this task.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features. This task has NO required automated tests (non-core); do not write a test suite.
+- [ ] Run the verification commands below and confirm each result described.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo build`
+- `cargo run -- migrate --help`
+- Manual smoke in a temp dir: `migrate init`, `migrate new demo --author me`, `migrate status` (shows pending) and check the new file header has version+author equal to the file name.
+- `cargo fmt --check`
+- `cargo clippy --all-targets --all-features`
+- `cargo test`
+- (live) full cycle on a disposable DB: up, status, down, history.
+
+---
+
+## Expected Tests
+
+- None required (non-core task); verification is by the commands above.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/usecases src/cli.rs src/migration Cargo.toml Cargo.lock
+git commit -m "feat: expose auditable migrations through CLI"
+```

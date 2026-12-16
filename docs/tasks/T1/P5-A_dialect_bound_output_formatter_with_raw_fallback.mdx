@@ -1,0 +1,97 @@
+---
+id: T1-P5A
+taskNumber: 1
+phase: 5
+minor: "A"
+title: "Dialect-bound output formatter with raw fallback"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 5.A — Dialect-bound output formatter with raw fallback
+
+## Objective
+
+Provide `format_sql_or_original`, the single function used by every SQL output path (backup SQL export, generated templates). It formats T-SQL for SQL Server engines and, if formatting fails for ANY reason, returns the ENTIRE original text unchanged plus a warning. It never emits partially formatted text.
+
+Depends on: T1-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/sql/format.rs
+- tests/format_output.rs
+
+### Modify
+
+- src/sql/mod.rs (add `pub mod format;`)
+- Cargo.toml (add the formatter dependency chosen after the compatibility check)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct FormattedSql { pub sql: String, pub warning: Option<String> }
+pub fn format_sql_or_original(raw: &str, engine: &Engine) -> Result<FormattedSql, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- FIRST do a compatibility check: try `sqruff-lib` (dialect tsql) on a small corpus: a CREATE PROCEDURE with `SET` options, a view, a function, comments, and `GO` lines. Write the result (crate+version chosen, or 'none usable', plus any construct that failed) in the module doc comment of `src/sql/format.rs`.
+- If `sqruff-lib` cannot handle the corpus, implement a conservative formatter limited to whitespace/keyword-case, or make `format_sql_or_original` always return the original with a warning. Correctness of fallback matters more than pretty output.
+- On formatter failure, parse error, or if the formatted result changes the number/position of `GO` batch boundaries (verify with `split_go_batches`), return `FormattedSql { sql: raw.to_string(), warning: Some(..) }` byte-identical to input, including CRLF.
+- The `engine` argument selects the dialect: only `Engine::SqlServer` is supported (tsql). No generic/ANSI fallback.
+- Engine/dialect mismatch is a configuration error caught earlier by `Engine::from_config_pair` (T1-P1A); this task only adds a test proving it still errors before any formatting happens.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 5:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- No other database dialect executor is introduced.
+- Must not read or write files; pure string function.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test format_output`
+- `cargo test --test sql_parse (if T1-P2A is already done)`
+
+---
+
+## Expected Tests
+
+- format_failure_exports_original: unsupported body -> `assert_eq!(output.sql, raw)` and `assert!(output.warning.is_some())`, including CRLF/GO.
+- sqlserver_selects_tsql: formatter chosen from `DescriptionSet::engine()`.
+- mismatched_engine_is_error: `assert!(Engine::from_config_pair("sqlserver","postgres",140).is_err())`.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/sql Cargo.toml Cargo.lock tests/format_output.rs
+git commit -m "feat: format T-SQL output with original fallback"
+```

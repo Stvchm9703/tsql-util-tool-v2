@@ -1,0 +1,371 @@
+**Exploration: SQL Server database backup restore snapshot schema diff data sync CSV MERGE migration process and test architecture**
+
+Found 43 symbols across 5 files.
+
+**Blast radius — what depends on these (update/verify before editing)**
+
+- `DatabaseMeta` (src/tsql_util/schema/meta.py:19) — 21 callers in `src/tsql_util/describe/reader.py`, `src/tsql_util/describe/writer.py`, `src/tsql_util/diff/loader.py`, `src/tsql_util/parse/meta_parser.py` +1 more; tests: `tests/describe/test_round_trip.py`, `tests/describe/test_writer.py`, `tests/diff/test_version.py`, `tests/generate/test_data_dictionary.py` +3
+- `MigrateStep` (src/tsql_util/migrate/runner.py:18) — 3 callers in `src/tsql_util/migrate/runner.py`; tested via callers: `tests/integration/test_migrate_apply.py`
+
+**Source Code**
+
+> The code below is the **verbatim, current on-disk source** of these files — re-read from disk on this call and line-numbered, byte-for-byte identical to what the Read tool returns. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.
+
+**`src/tsql_util/cli.py`** — connect(calls), backup(function), extract_indexes(calls), references(references), build_meta(calls), +24 more
+
+```python
+191	
+192	
+193	@app.command()
+194	def diff(
+195	    source: Path = typer.Argument(
+196	        ...,
+197	        exists=True,
+198	        file_okay=False,
+199	        metavar="SOURCE",
+200	        help="Source description dir: the CURRENT db state to migrate FROM.",
+201	    ),
+202	    target: Path = typer.Argument(
+203	        ...,
+204	        exists=True,
+205	        file_okay=False,
+206	        metavar="TARGET",
+207	        help="Target description dir: the DESIRED db state to migrate TO.",
+208	    ),
+209	    output: Path = typer.Option(..., "-o", "--output"),
+210	    strict: bool = typer.Option(
+211	        False,
+212	        "--strict",
+213	        help="Abort if any description file fails to load (avoids spurious DROPs).",
+214	    ),
+215	) -> None:
+216	    """Diff two description directories and emit a migration script.
+217	
+218	    The generated SQL migrates SOURCE -> TARGET: run it against the SOURCE
+219	    database to transform it into the TARGET (migrate-to) database. Objects only
+220	    in TARGET are CREATEd; objects only in SOURCE are DROPped.
+221	    """
+222	
+223	    ds_source = load_description_set(source)
+224	    ds_target = load_description_set(target)
+225	
+226	    # A file that exists but fails to parse is silently absent from its set, which
+227	    # would make the diff treat the object as deleted and emit a spurious DROP with
+228	    # no CREATE. Surface those load failures so the migration is not trusted blindly.
+229	    if ds_source.has_errors or ds_target.has_errors:
+230	        typer.echo(
+231	            "WARNING: some description files failed to load; the migration may contain"
+232	            " spurious DROPs for objects that actually exist.",
+233	            err=True,
+234	        )
+235	        for label, ds in (("SOURCE", ds_source), ("TARGET", ds_target)):
+236	            for path, reason in ds.errors:
+237	                typer.echo(f"  [{label}] {path}: {reason}", err=True)
+238	        if strict:
+239	            raise typer.Exit(code=1)
+240	
+241	    changes = build_changes(ds_source, ds_target)
+242	
+243	    sql = emit_sql(changes, source_label=str(source), target_label=str(target))
+244	    output.parent.mkdir(parents=True, exist_ok=True)
+245	    output.write_text(sql, encoding="utf-8")
+246	    typer.echo(f"wrote migration ({source} -> {target}) to {output}")
+247	
+248	
+249	def _matches_table_prefix(qualified_name: str, prefix: str) -> bool:
+
+... (gap) ...
+
+400	            ]
+401	            indexes = [
+402	                i for i in indexes
+403	                if _matches_table_prefix(f"{i.schema}.{i.table}", table_prefix)
+404	            ]
+405	
+406	        try:
+
+... (gap) ...
+
+421	            + len(indexes) + len(synonyms) + len(alias_types) + len(table_types)
+422	        )
+423	
+424	        def _run_writes(update):
+425	            for t in tables:
+426	                update(f"table {t.schema}.{t.name}")
+427	                _safe_write(
+428	                    "table", f"{t.schema}.{t.name}",
+429	                    lambda t=t: writer.write_table(
+430	                        t, output, source_path=output, parsed_at=parsed_at
+431	                    ),
+432	                )
+433	            for v in views:
+434	                update(f"view {v.schema}.{v.name}")
+435	                _safe_write(
+436	                    "view", f"{v.schema}.{v.name}",
+437	                    lambda v=v: writer.write_view(
+438	                        v, output, source_path=output, parsed_at=parsed_at
+439	                    ),
+440	                )
+441	            for p in procs:
+442	                update(f"procedure {p.schema}.{p.name}")
+443	                _safe_write(
+444	                    "procedure", f"{p.schema}.{p.name}",
+445	                    lambda p=p: writer.write_procedure(
+446	                        p, output, source_path=output, parsed_at=parsed_at
+447	                    ),
+448	                )
+449	            for f in funcs:
+450	                update(f"function {f.schema}.{f.name}")
+451	                _safe_write(
+452	                    "function", f"{f.schema}.{f.name}",
+453	                    lambda f=f: writer.write_function(
+454	                        f, output, source_path=output, parsed_at=parsed_at
+455	                    ),
+456	                )
+457	            for i in indexes:
+458	                update(f"index {i.schema}.{i.table}.{i.name}")
+459	                _safe_write(
+460	                    "index", f"{i.schema}.{i.table}.{i.name}",
+461	                    lambda i=i: writer.write_index(
+462	                        i, output, source_path=output, parsed_at=parsed_at
+463	                    ),
+464	                )
+465	            for s in synonyms:
+466	                update(f"synonym {s.schema}.{s.name}")
+467	                _safe_write(
+468	                    "synonym", f"{s.schema}.{s.name}",
+469	                    lambda s=s: writer.write_synonym(
+470	                        s, output, source_path=output, parsed_at=parsed_at
+471	                    ),
+472	                )
+473	            for a in alias_types:
+474	                update(f"type {a.schema}.{a.name}")
+475	                _safe_write(
+476	                    "type", f"{a.schema}.{a.name}",
+477	                    lambda a=a: writer.write_alias_type(
+478	                        a, output, source_path=output, parsed_at=parsed_at
+479	                    ),
+480	                )
+481	            for t in table_types:
+482	                update(f"type {t.schema}.{t.name}")
+483	                _safe_write(
+484	                    "type", f"{t.schema}.{t.name}",
+485	                    lambda t=t: writer.write_table_type(
+486	                        t, output, source_path=output, parsed_at=parsed_at
+487	                    ),
+488	                )
+489	
+490	        if _have_rich:
+491	            with Progress(
+
+... (gap) ...
+
+529	
+530	
+531	@app.command()
+532	def restore(
+533	    desc_dir: Path = typer.Argument(..., exists=True, file_okay=False),
+534	    strict: bool = typer.Option(False, "--strict", help="Abort on first error"),
+535	) -> None:
+536	    """Restore a database from a description directory."""
+537	
+538	    # conn_str = os.getenv("DATABASE_CONNECTION")
+539	    # print("msg")
+540	    # print(conn_str)
+541	
+542	    with connector.connect() as conn:
+543	        result = restore_from_directory(desc_dir, conn, strict=strict)
+544	
+545	    typer.echo(
+546	        f"created {len(result.created)} objects, {len(result.failed)} failed"
+547	    )
+548	    _print_result_list(
+549	        "Restore result",
+550	        [
+551	            (e.kind, e.name, e.description_path, e.error)
+552	            for e in result.entries
+553	        ],
+554	    )
+555	
+556	
+557	@app.command()
+```
+
+**`tests/diff/test_version.py`** — VersionReport(instantiates), DescriptionSet(imports), loader.py(imports), imports(imports), VersionReport(imports), +20 more
+
+```python
+141	# ---------------------------------------------------------------------------
+142	
+143	
+144	class TestSchemaVersionConstant:
+145	    def test_constant_is_positive_int(self):
+146	        assert isinstance(SCHEMA_VERSION, int)
+147	        assert SCHEMA_VERSION >= 1
+148	
+149	    def test_constant_is_current_version(self):
+150	        """Sanity check on the current tool schema version (bumped to 2 for ViewColumn)."""
+151	        assert SCHEMA_VERSION == 2
+152	
+153	
+154	# ---------------------------------------------------------------------------
+
+... (gap) ...
+
+156	# ---------------------------------------------------------------------------
+157	
+158	
+159	class TestVersionReportDataclass:
+160	    def test_is_dataclass(self):
+161	        report = VersionReport(current=1, source=1, target=1)
+162	        assert report.current == 1
+163	        assert report.source == 1
+164	        assert report.target == 1
+165	
+166	    def test_source_none_allowed(self):
+167	        report = VersionReport(current=1, source=None, target=1)
+168	        assert report.source is None
+169	
+170	    def test_target_none_allowed(self):
+171	        report = VersionReport(current=1, source=1, target=None)
+172	        assert report.target is None
+173	
+174	
+175	# ---------------------------------------------------------------------------
+```
+
+**`tests/cli/test_backup_command.py`** — _index(calls), _patch_backup(calls), _fake_connect(calls), _fake_connect(function), _index(function), +14 more
+
+```python
+23	
+24	
+25	def _table(name: str) -> TableDescription:
+26	    return TableDescription(
+27	        schema="dbo",
+28	        name=name,
+29	        columns=[Column(name="Id", data_type="int")],
+
+... (gap) ...
+
+52	    return monkeypatch
+53	
+54	
+55	def test_backup_table_prefix_filters_tables_indexes_and_data(
+56	    tmp_path: Path, monkeypatch
+57	):
+58	    out = tmp_path / "out"
+59	    out.mkdir()
+60	
+61	    tables = [_table("SystemParameter"), _table("AppLog")]
+62	    indexes = [_index("SystemParameter"), _index("AppLog")]
+63	    _patch_backup(monkeypatch, tables, indexes)
+64	
+65	    dumped: dict[str, list] = {}
+66	    monkeypatch.setattr(
+67	        data_dumper,
+68	        "dump_all_tables",
+69	        lambda conn, pairs, dest: dumped.setdefault("pairs", list(pairs)),
+70	    )
+71	
+72	    result = runner.invoke(
+73	        app, ["backup", "-o", str(out), "--table-prefix", "System"]
+74	    )
+75	
+76	    assert result.exit_code == 0, result.output
+77	    assert layout.table_path(out, "dbo", "SystemParameter").exists()
+78	    assert not layout.table_path(out, "dbo", "AppLog").exists()
+79	    assert layout.index_path(out, "dbo", "SystemParameter", "IX_SystemParameter_Id").exists()
+80	    assert not layout.index_path(out, "dbo", "AppLog", "IX_AppLog_Id").exists()
+81	    assert dumped["pairs"] == [("dbo", "SystemParameter")]
+82	
+83	
+84	def test_backup_without_table_prefix_keeps_all_tables(tmp_path: Path, monkeypatch):
+```
+
+**`src/tsql_util/migrate/runner.py`** — MigrateResult(instantiates), MigrateResult(class), unrecord(calls), load_schema(function), ensure_table(calls), +11 more
+
+```python
+15	
+16	
+17	@dataclass
+18	class MigrateStep:
+19	    version: str
+20	    name: str
+21	    direction: str  # "up" | "down"
+22	    status: str  # "applied" | "rolled_back" | "failed"
+23	    error: str = ""
+24	
+25	
+26	@dataclass
+
+... (gap: MigrateResult (src/tsql_util/migrate/runner.py:27), failed (src/tsql_util/migrate/runner.py:31)) ...
+
+33	
+34	
+35	def _exec_script(conn: pyodbc.Connection, sql: str) -> None:
+36	    cur = conn.cursor()
+37	    for batch in split_batches(sql):
+38	        cur.execute(batch)
+39	
+40	
+41	def run_up(
+42	    conn: pyodbc.Connection,
+43	    cfg: MigrateConfig,
+44	    pending: list[Migration],
+45	    *,
+46	    continue_on_error: bool = False,
+47	) -> MigrateResult:
+48	    """Apply pending migrations in order."""
+49	    result = MigrateResult()
+50	    for m in pending:
+51	        try:
+52	            _exec_script(conn, m.up_sql)
+53	            tracker.record(conn, cfg, m)
+54	            conn.commit()
+55	            result.steps.append(
+56	                MigrateStep(version=m.version, name=m.name, direction="up", status="applied")
+57	            )
+58	        except Exception as exc:
+59	            conn.rollback()
+60	            result.steps.append(
+61	                MigrateStep(
+62	                    version=m.version, name=m.name, direction="up", status="failed", error=str(exc)
+63	                )
+64	            )
+65	            if not continue_on_error:
+66	                break
+67	    return result
+68	
+69	
+70	def run_rollback(
+```
+
+**`src/tsql_util/schema/meta.py`** — DatabaseMeta(class), ToolMeta(class)
+
+```python
+1	from dataclasses import dataclass
+2	from typing import Literal
+3	
+4	# Current schema version produced by this tool.
+5	# v2: view columns are stored as an array-of-tables (`[[view.columns]]`) carrying
+6	# structured provenance (ViewColumn) instead of a bare list[str].
+7	SCHEMA_VERSION: int = 2
+8	
+9	
+10	@dataclass
+11	class ToolMeta:
+12	    schema_version: int
+13	    backup_time: str  # ISO 8601 UTC
+14	    source: Literal["parse", "backup"]
+15	    sqlglot_version: str
+16	
+17	
+18	@dataclass
+19	class DatabaseMeta:
+20	    name: str
+21	    collation: str | None = None
+22	    compatibility_level: int | None = None
+23	    tool: ToolMeta | None = None
+```
+
+
+> Some file sections were trimmed for size. Elided symbols are named inside gap markers as `name (file:line)` and preferred in the file header — run another `codegraph_explore` (or `codegraph_node`) with those exact names for their source.

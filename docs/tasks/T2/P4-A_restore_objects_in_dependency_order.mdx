@@ -1,0 +1,96 @@
+---
+id: T2-P4A
+taskNumber: 2
+phase: 4
+minor: "A"
+title: "Restore objects in dependency order"
+plan: "docs/superpowers/plans/2026-12-16-rust-live-database.md"
+---
+
+# Task 4.A — Restore objects in dependency order
+
+## Objective
+
+Recreate database objects from a description directory: order objects by dependency, split each body into GO batches, execute them through `DbSession`, and report per-object success/failure (aborting at the first error when `strict`). Data is not restored here.
+
+Depends on: T2-P1A, T1-P2A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/restore/mod.rs
+- tests/restore_contract.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod restore;`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct RestoreReport { pub created: Vec<String>, pub failed: Vec<(String /*object*/, String /*error*/)> }
+pub async fn restore_descriptions(session: &mut impl DbSession, source: &Path, strict: bool) -> Result<RestoreReport, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Order: schemas, types (alias then table), tables (FK-aware), synonyms, functions, views, procedures, indexes — final order comes from the dependency graph of T1-P2A.
+- Each module is executed batch by batch with `split_go_batches`; `SET QUOTED_IDENTIFIER`/`SET ANSI_NULLS` and `CREATE PROCEDURE/VIEW/FUNCTION` each start a legal batch.
+- `strict = true`: stop at first failure and return `Err` containing the object name and the DB error; never report success after a failure. `strict = false`: collect failures in `RestoreReport.failed`.
+- A dependency cycle returns an `Err` naming the objects in the cycle.
+- Do NOT claim restore is atomic: DDL rollback behavior is not verified; say so in the doc comment.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-live-database.md` (find the heading `### Task 4:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\restore\runner.py` and `parse\dependency.py`.
+- Live DB tests are OPT-IN: they need `TSQL_TEST_DATABASE_URL` (a DISPOSABLE SQL Server 2017 database) and `--features live-tests`. If no such database exists, do NOT claim the live gate passed: finish the offline/fake part, and in your final report write `LIVE GATE BLOCKED: no test database`.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test restore_contract`
+- (live) cargo test --features live-tests --test restore_contract
+
+---
+
+## Expected Tests
+
+- restore_modules_in_valid_batches (fake session records the SQL sequence; assert tables precede procedures).
+- strict_restore_aborts_on_error.
+- cycle_is_reported: `assert!(restore_descriptions(&mut session,&cyclic,true).await.is_err())`.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/restore src/lib.rs tests/restore_contract.rs
+git commit -m "feat: restore SQL Server objects in dependency order"
+```

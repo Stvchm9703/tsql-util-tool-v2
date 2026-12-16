@@ -1,0 +1,129 @@
+---
+id: T1-P1A
+taskNumber: 1
+phase: 1
+minor: "A"
+title: "Versioned description model and TOML reader/writer"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 1.A — Versioned description model and TOML reader/writer
+
+## Objective
+
+Create the shared foundation of the Rust crate: the common error type, the typed model of a database description (tables, views, procedures, functions, indexes, types, synonyms, meta), and a reader and writer for the version-2 TOML description directory (one TOML file per object, `meta.toml` holding schema version and engine). Every later task depends on these types, so keep the names exactly as listed. Raw SQL bodies must round-trip byte-for-byte.
+
+Depends on: nothing (first task). Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/lib.rs
+- src/error.rs
+- src/description/mod.rs
+- src/description/model.rs
+- src/description/read.rs
+- src/description/write.rs
+- tests/description_contract.rs
+
+### Modify
+
+- Cargo.toml (add dependencies: serde with derive, toml, thiserror)
+- src/main.rs ONLY if it does not compile after adding src/lib.rs (keep `fn main` working; do not add CLI yet)
+
+---
+
+## Required Public APIs
+
+```rust
+pub const DESCRIPTION_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Engine { SqlServer { compatibility_level: u16 } }
+impl Engine {
+    /// ("sqlserver","tsql",140) -> Ok. Any other kind/dialect/level -> Err(ToolError::EngineMismatch).
+    pub fn from_config_pair(kind: &str, dialect: &str, level: u16) -> Result<Engine, ToolError>;
+}
+
+pub struct DescriptionSet { /* meta + Vec<TableDescription>, views, procedures, functions, indexes, types, synonyms */ }
+impl DescriptionSet {
+    /// Derived from the set's meta (engine/dialect/compatibility_level). Err if meta is missing/unsupported.
+    pub fn engine(&self) -> Result<Engine, ToolError>;
+}
+pub struct TableDescription { /* schema, name, columns, constraints, ... */ }
+
+pub fn read_description(root: &std::path::Path) -> Result<DescriptionSet, ToolError>;
+pub fn write_description(root: &std::path::Path, set: &DescriptionSet) -> Result<(), ToolError>;
+
+#[derive(thiserror::Error, Debug)]
+pub enum ToolError {
+    Io(..), Toml(..), UnsupportedVersion { found: String },
+    EngineMismatch(String), Validation(String), PathEscape(String),
+    Unsupported(String), Db(String), Formatter(String), Other(String),
+}
+```
+
+---
+
+## Required Behaviors
+
+- Directory layout of a description root: `meta.toml`, `tables/`, `views/`, `procedures/`, `functions/`, `indexes/`, `types/`, `synonyms/`; one `<schema>.<name>.toml` file per object. A missing schema prefix means `dbo`; references are schema-qualified.
+- `meta.toml` contains `schema_version = 2` plus engine=`sqlserver`, dialect=`tsql`, compatibility_level=140. `read_description` returns `Err(UnsupportedVersion)` for version 1, 3, missing or non-numeric; it must never guess.
+- Views store structured column provenance (source table/column, alias, wildcard expansion) exactly as the Python `ViewDescription` does in `schema/`.
+- Procedure/function/view SQL bodies keep every byte including CRLF and a trailing `GO` (test string: `"SELECT 1\r\nGO\r\n"`).
+- `write_description` refuses any object name that would produce a path outside `root` (contains `..`, `/`, `\`, drive letter) with `PathEscape`, BEFORE writing any file.
+- `Engine::from_config_pair("postgres","tsql",140)`, `("sqlserver","postgres",140)`, `("sqlserver","tsql",150)` are all errors.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 1:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference only (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\schema\` and `describe\` plus `tests\describe\`. Use their TOML key names as your serde field names so Python-written trees stay readable. Note: docs may show `schema_version = 1`; the CODE says 2 — code wins.
+- Use `#[derive(serde::Serialize, serde::Deserialize)]`; `#[serde(deny_unknown_fields)]` is NOT required (be tolerant of extra keys), but unknown `schema_version` is an error.
+- Do not add database, SQL-parser or CLI code in this task.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test description_contract`
+- `cargo fmt --check`
+- `cargo clippy --all-targets --all-features`
+
+---
+
+## Expected Tests
+
+- round_trip_v2_preserves_raw_sql: write then read a set with body "SELECT 1\r\nGO\r\n", a view with provenance; assert equality, `schema_version == 2`, and `read_description(&root)?.engine()? == Engine::SqlServer{compatibility_level:140}`.
+- rejects_schema_v1_or_unknown: meta.toml with version 1 and with 99 -> `read_description(&root).is_err()`.
+- engine_pair_rejects_mismatch: the three bad pairs above -> `is_err()`.
+- path_escape_rejected: object named `..\evil` -> `write_description` is_err and no file created outside root.
+
+---
+
+## Suggested Commit
+
+```bash
+git add Cargo.toml Cargo.lock src/lib.rs src/error.rs src/description tests/description_contract.rs
+git commit -m "feat: model versioned SQL descriptions"
+```

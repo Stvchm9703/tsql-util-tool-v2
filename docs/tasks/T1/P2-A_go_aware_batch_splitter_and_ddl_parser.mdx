@@ -1,0 +1,101 @@
+---
+id: T1-P2A
+taskNumber: 1
+phase: 2
+minor: "A"
+title: "GO-aware batch splitter and DDL parser"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 2.A — GO-aware batch splitter and DDL parser
+
+## Objective
+
+Implement client-side `GO` batch splitting and a parser that turns a directory of `.sql` DDL files into a `DescriptionSet` without losing the original SQL bodies, preserving schema qualification and view column provenance (aliases, `*`, synonyms, view-of-view) and ordering objects by dependency.
+
+Depends on: T1-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/sql/mod.rs
+- src/sql/batch.rs
+- src/sql/parse.rs
+- tests/sql_parse.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod sql;`)
+- Cargo.toml (add the verified T-SQL parser crate chosen in step 1 of Steps)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct SqlBatch { pub sql: String }
+pub fn split_go_batches(script: &str) -> Result<Vec<SqlBatch>, ToolError>;
+pub fn parse_ddl_dir(root: &std::path::Path, db_name: &str) -> Result<DescriptionSet, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `GO` is a batch separator ONLY when it is alone on its line (optional surrounding whitespace, case-insensitive). `GO` inside a string literal, a `--` comment or a `/* */` comment is NOT a break. Example: `split_go_batches("SELECT 'GO';\nGO\nSELECT 2;")?.len() == 2`.
+- `GO 5` (count) or any other sqlcmd directive (`:r`, `:setvar`, ...) returns `Err(ToolError::Unsupported)` with the offending line number; never return a partial result.
+- Stored-procedure, function and view bodies are stored verbatim (raw text); if a statement cannot be interpreted, keep its SQL verbatim or report `Unsupported` — never invent DDL.
+- View column provenance: for `SELECT ipc.* FROM dbo.ItemPriceCategory ipc` and for views built on synonyms or on other views, the produced column list is ordered and each column records its resolved source.
+- Objects are returned in dependency order (tables/types before views/procedures).
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 2:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\parse\orchestrator.py`, `dependency.py`, `view_columns.py` and `tests\parse\`. The Python used sqlglot's T-SQL dialect; in Rust, evaluate `sqlparser` (MsSqlDialect) first; if it cannot parse a construct you need, fall back to keeping the raw SQL and recording `Unsupported`, not to a hand-written regex parser.
+- Do not format SQL in this task (formatting is a later task).
+- Use only small sanitized inline fixtures in tests; do not copy rows or production snapshot files into this repository.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test sql_parse`
+- `cargo test --test description_contract`
+
+---
+
+## Expected Tests
+
+- go_inside_string_or_comment: only line-isolated real GO splits.
+- view_alias_provenance: alias `ipc.*` plus a synonym and a view-of-view produce ordered resolved columns.
+- unsupported_directive_fails: `GO 3` / `:r file.sql` -> Err and no output directory content.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/lib.rs src/sql tests/sql_parse.rs Cargo.toml Cargo.lock
+git commit -m "feat: parse T-SQL descriptions without losing bodies"
+```

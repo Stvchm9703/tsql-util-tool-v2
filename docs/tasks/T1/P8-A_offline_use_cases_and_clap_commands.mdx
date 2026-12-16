@@ -1,0 +1,110 @@
+---
+id: T1-P8A
+taskNumber: 1
+phase: 8
+minor: "A"
+title: "Offline use cases and Clap commands"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 8.A — Offline use cases and Clap commands
+
+## Objective
+
+Expose the offline functionality as use-case functions and a thin Clap CLI with the commands `parse`, `diff`, `generate`, `init-template`, `version-check`, preserving the Python tool's argument shapes and exit codes. Later plans add `backup`, `restore`, `datasync`, `migrate` and `tui` to the same CLI.
+
+Depends on: T1-P2A, T1-P3A, T1-P4A, T1-P6A, T1-P7A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/usecases/mod.rs
+- src/usecases/offline.rs
+- src/cli.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod usecases; pub mod cli;`)
+- src/main.rs (call `cli::run()` and exit with its code)
+- Cargo.toml (add `clap` with derive)
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn parse_to_dir(ddl: &Path, dest: &Path, db_name: &str) -> Result<(), ToolError>;
+pub fn diff_to_sql(before: &Path, after: &Path, strict: bool) -> Result<String, ToolError>;
+pub fn version_check(before: &Path, after: &Path) -> Result<(), ToolError>;
+```
+CLI surface (match the Python `cli.py`):
+```text
+parse DDL-DIR -o OUTPUT --db-name NAME [--prisma PATH] [--pretty-body | --no-pretty-body]
+diff SOURCE TARGET -o OUTPUT [--strict]
+generate DESC-DIR --template DIR -o OUTPUT
+init-template -o OUTPUT
+version-check SOURCE TARGET
+```
+
+---
+
+## Required Behaviors
+
+- `parse` prints `parsed N objects to <output>`; writes Prisma if `--prisma` is given. `--pretty-body/--no-pretty-body` are ACCEPTED for compatibility but ignored (canonical TOML always keeps raw SQL) — document this in `--help`.
+- `diff` writes the migration SQL (SOURCE -> TARGET) to `-o`; prints `wrote migration (<source> -> <target>) to <output>`. With `--strict` and any load failure it exits with code 1 and writes NO output file. Without `--strict` it prints a WARNING to stderr listing the failed files.
+- `version-check` exits 0 only when both directories are version 2 and equal; prints the same three lines as Python (`Current tool schema version : 2`, `Source schema version       : ...`, `Target schema version       : ...`), exit 1 on unknown/drift/mismatch.
+- `init-template` scaffolds a minimal example template directory (copy the Python `generate/init_template.py` file list).
+- Normal output to stdout, errors to stderr, non-zero exit on any `Err`.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 8:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\cli.py` for flag names, help text and exit codes.
+- Keep business logic out of `cli.rs`; it only parses args and calls `usecases::offline`.
+- Intentional differences must be written as comments in `src/cli.rs` and later collected into `docs/rust-rewrite-usage.md` (task T4-P5A).
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features. This task has NO required automated tests (non-core); do not write a test suite.
+- [ ] Run the verification commands below and confirm each result described.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo build`
+- `cargo run -- --help   (shows the five commands)`
+- Manual smoke: create a temp dir with one `.sql` file containing `CREATE TABLE dbo.T(Id INT);`, then run `cargo run -- parse <dir> -o out1 --db-name X`, `parse` again into out2, `cargo run -- diff out1 out2 -o diff.sql`, `cargo run -- version-check out1 out2` and confirm exit codes (`echo $?`).
+- `cargo fmt --check`
+- `cargo clippy --all-targets --all-features`
+- `cargo test`
+
+---
+
+## Expected Tests
+
+- None required (non-core task); verification is by the commands above.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/lib.rs src/usecases src/cli.rs src/main.rs Cargo.toml Cargo.lock
+git commit -m "feat: expose offline Rust CLI commands"
+```

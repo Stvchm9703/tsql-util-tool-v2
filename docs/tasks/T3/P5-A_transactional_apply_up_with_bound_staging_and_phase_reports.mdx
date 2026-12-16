@@ -1,0 +1,105 @@
+---
+id: T3-P5A
+taskNumber: 3
+phase: 5
+minor: "A"
+title: "Transactional apply (up) with bound staging and phase reports"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 5.A — Transactional apply (up) with bound staging and phase reports
+
+## Objective
+
+Implement `apply_up`: run a migration bundle inside one transaction under a SQL Server application lock: preflight, stage rows with bound parameters in bounded chunks, run UPDATE, INSERT and (if present) soft-delete UPDATE, write the applied-state row and a success history row, commit. On any failure roll back everything and return a `MigrationFailure` that keeps the run id and the failing phase.
+
+Depends on: T3-P4A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/runner.rs
+- tests/migration_apply.rs
+
+### Modify
+
+- src/migration/mod.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct AttemptReport { pub run_id: String, pub version: String, pub direction: String, pub started_at: String, pub finished_at: String,
+    pub phase: String, pub counts: Counts, pub error_category: Option<String> }
+pub struct MigrationFailure { pub report: AttemptReport, pub source: ToolError }
+pub async fn apply_up(session: &mut impl DbSession, bundle: &MigrationBundle, cfg: &MigrationConfig) -> Result<AttemptReport, MigrationFailure>;
+```
+Phase names (use these exact strings): `preflight`, `lock`, `stage`, `update`, `insert`, `soft_delete`, `tracker`, `history`, `commit`.
+
+---
+
+## Required Behaviors
+
+- Preflight (no DB writes): verify bundle digests, config engine = live compatibility (140), target table/columns exist, and for each affected key the live row still equals the bundle's before-image (stale/drifted -> fail with phase `preflight`, nothing written).
+- Take `sp_getapplock` (Exclusive, transaction-owned) so two runners cannot apply at once.
+- Stage upserts/removed keys with bound parameters in chunks (e.g. 5000 rows) into session temp tables; do NOT read an entire Parquet file into memory.
+- Soft-delete UPDATE only touches keys listed in `removed_keys`; rows not in the before snapshot are never touched.
+- `IDENTITY_INSERT` is switched ON only around inserts for tables that need it and OFF afterwards, also after a failure/rollback so the session remains usable.
+- Any error -> `rollback()`, return `MigrationFailure { report.phase = <failing phase>, .. }`. e.g. injected failure on INSERT -> `report.phase == "insert"` and no tracker row, no data change.
+- Re-running an already applied version is refused before any DML.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 5:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Live DB tests are OPT-IN: they need `TSQL_TEST_DATABASE_URL` (a DISPOSABLE SQL Server 2017 database) and `--features live-tests`. If no such database exists, do NOT claim the live gate passed: finish the offline/fake part, and in your final report write `LIVE GATE BLOCKED: no test database`.
+- Diagnostics file writing and failure-history rows are done in T3-P7A — only return the report here.
+- Unit tests use `FakeSession` with failure injection (Nth call).
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test migration_apply`
+- (live) cargo test --features live-tests --test migration_apply   (must include a real rollback case)
+
+---
+
+## Expected Tests
+
+- phase_failure_rolls_back: inject failure at each phase; assert no tracker/history success and rolled back.
+- unrelated_live_row_not_deleted.
+- stale_before_snapshot_fails_without_writes.
+- identity_insert_cleanup_after_rollback.
+- rerun_is_idempotent: `assert_eq!(apply_up(&mut session,&bundle,&cfg).await.unwrap_err().report.phase, "insert")` for the injected insert failure case.
+- (live only) concurrent_apply_only_one_wins.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/migration tests/migration_apply.rs
+git commit -m "feat: apply data bundles transactionally"
+```

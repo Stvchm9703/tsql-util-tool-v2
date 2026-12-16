@@ -1,0 +1,100 @@
+---
+id: T4-P5A
+taskNumber: 4
+phase: 5
+minor: "A"
+title: "Compatibility inventory, rollout guide and release gate"
+plan: "docs/superpowers/plans/2026-12-16-rust-interfaces-release.md"
+---
+
+# Task 5.A — Compatibility inventory, rollout guide and release gate
+
+## Objective
+
+Verify the Rust CLI and TUI cover every source command, write the operator documentation, and run the full release checks. Produce a sanitized inventory of source commands/flags and a short checklist test so the inventory cannot regress.
+
+Depends on: T4-P1A, T4-P4A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- docs/rust-rewrite-usage.md
+- docs/migration-guide.md
+- tests/fixtures/cli-inventory.txt
+- tests/release_contract.rs
+
+### Modify
+
+- Cargo.toml
+- src/cli.rs (only for documented compatibility fixes)
+
+---
+
+## Required Public APIs
+
+```text
+Inventory (one per line in tests/fixtures/cli-inventory.txt):
+parse diff backup restore datasync generate init-template version-check tui
+migrate init|new|up|rollback|down|status|load|history
+```
+
+---
+
+## Required Behaviors
+
+- `tests/release_contract.rs` runs `--help` for each inventory line and asserts the command exists (one simple loop test is enough).
+- `docs/rust-rewrite-usage.md` documents: every command and flag, the complete-Parquet vs partial-CSV rule, converting old CSV snapshots explicitly (`convert-csv`), bundle transfer (SQL + `.data` together, digests), legacy checksum/status compatibility, SQL Server 2017 driver prerequisites, formatter fallback (raw SQL exported with warning), `_diagnostics` location, DB history table, Excel/JSON limits, and the intentional differences from Python (no MERGE, bundle output, logical/irreversible down).
+- `docs/migration-guide.md` is an operator checklist: before-apply dry run (`status`), drift checks, rollback classes, how to inspect a failed run (history + diagnostics), and 'do not replace Python in production until the live SQL Server 2017 gate passes'.
+- Never include production snapshots, rows, credentials or diagnostics in fixtures or docs.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-interfaces-release.md` (find the heading `### Task 5:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Only the one inventory test is needed; do not add more tests.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test`
+- `cargo fmt --check`
+- `cargo clippy --all-targets --all-features`
+- `cargo test --doc`
+- `cargo build --release`
+- (live) cargo test --features live-tests  — if no disposable SQL Server 2017 DB is available, report `LIVE RELEASE GATE BLOCKED`, do NOT claim release readiness.
+
+---
+
+## Expected Tests
+
+- command_inventory_matches_contract (single loop test over the inventory file).
+
+---
+
+## Suggested Commit
+
+```bash
+git add Cargo.toml Cargo.lock src/cli.rs tests/release_contract.rs tests/fixtures/cli-inventory.txt docs/rust-rewrite-usage.md docs/migration-guide.md
+git commit -m "docs: verify Rust CLI TUI parity and rollout"
+```

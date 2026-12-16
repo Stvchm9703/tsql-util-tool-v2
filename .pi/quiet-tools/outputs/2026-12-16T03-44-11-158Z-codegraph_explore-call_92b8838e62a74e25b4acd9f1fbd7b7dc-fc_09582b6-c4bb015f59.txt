@@ -1,0 +1,431 @@
+**Exploration: src/tsql_util/cli.py command functions and migrate/diff/parse/generate/check/validate CLI surface; project migration config and runner**
+
+Found 48 symbols across 4 files. 1 file pinned from the query.
+
+**Blast radius — what depends on these (update/verify before editing)**
+
+- `Migration` (src/tsql_util/migrate/migration.py:48) — 4 callers in `src/tsql_util/migrate/__init__.py`, `src/tsql_util/migrate/runner.py`, `src/tsql_util/migrate/tracker.py`, `src/tsql_util/migrate/migration.py`; tested via callers: `tests/migrate/test_layout_config.py`, `tests/migrate/test_migration.py`
+- `MigrateStep` (src/tsql_util/migrate/runner.py:18) — 3 callers in `src/tsql_util/migrate/runner.py`; tested via callers: `tests/integration/test_migrate_apply.py`
+- `MigrateResult` (src/tsql_util/migrate/runner.py:27) — 3 callers in `src/tsql_util/migrate/runner.py`; tested via callers: `tests/integration/test_migrate_apply.py`
+- `run_up` (src/tsql_util/migrate/runner.py:41) — 2 callers in `src/tsql_util/cli.py`; tests: `tests/integration/test_migrate_apply.py`
+
+**Source Code**
+
+> The code below is the **verbatim, current on-disk source** of these files — re-read from disk on this call and line-numbered, byte-for-byte identical to what the Read tool returns. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.
+
+**`src/tsql_util/cli.py`** — _safe_write(calls), _load_project(calls), connect(calls), resolved_migrations_dir(calls), _print_migrate_result(calls), +46 more
+
+```python
+166	) -> None:
+167	    """Parse a directory of .sql DDL files into TOML description files."""
+168	
+169	    result = parse_directory(
+170	        ddl_dir, output, db_name=db_name, pretty_body=pretty_body
+171	    )
+172	    typer.echo(f"parsed {len(result.objects)} objects to {output}")
+
+... (gap) ...
+
+176	            typer.echo(f"  {path}: {head!s:.60s} -> {reason}")
+177	
+178	    if prisma is not None:
+179	        tables = [o for o in result.objects if isinstance(o, TableDescription)]
+180	        views = [o for o in result.objects if isinstance(o, ViewDescription)]
+181	        table_types = [
+182	            o for o in result.objects if isinstance(o, TableTypeDescription)
+183	        ]
+184	        indexes = [o for o in result.objects if isinstance(o, IndexDescription)]
+185	
+186	        schema = build_prisma_schema(tables, views, table_types, indexes)
+187	        text = emit_prisma(schema)
+
+... (gap) ...
+
+220	    in TARGET are CREATEd; objects only in SOURCE are DROPped.
+221	    """
+222	
+223	    ds_source = load_description_set(source)
+224	    ds_target = load_description_set(target)
+225	
+226	    # A file that exists but fails to parse is silently absent from its set, which
+
+... (gap) ...
+
+666	app.add_typer(migrate_app, name="migrate")
+667	
+668	
+669	def _load_project(project: Path) -> "migrate_config.MigrateConfig":
+670	    """Load migrate.toml from *project*; exit 1 with a message if it is missing."""
+671	    if not migrate_layout.config_path(project).exists():
+672	        typer.echo(
+673	            f"No migrate.toml found in {project}. Run `migrate init` first.",
+674	            err=True,
+675	        )
+676	        raise typer.Exit(code=1)
+677	    return migrate_config.read_config(project)
+678	
+679	
+680	@migrate_app.command("init")
+681	def migrate_init(
+682	    project: Path = typer.Argument(Path(".")),
+683	    force: bool = typer.Option(False, "--force", help="Overwrite existing config."),
+684	) -> None:
+685	    """Initialise a new migrate project (creates migrate.toml + migrations/)."""
+686	    try:
+687	        written = init_project(project, force=force)
+688	    except FileExistsError as exc:
+689	        typer.echo(
+690	            f"migrate.toml already exists at {exc}. Use --force to overwrite.",
+691	            err=True,
+692	        )
+693	        raise typer.Exit(code=1) from exc
+694	    typer.echo(f"initialised migrate project at {project} ({len(written)} files written)")
+695	
+696	
+697	@migrate_app.command("new")
+
+... (gap) ...
+
+741	
+742	
+743	@migrate_app.command("up")
+744	def migrate_up(
+745	    project: Path = typer.Option(Path("."), "-C", "--project", file_okay=False),
+746	    continue_on_error: bool = typer.Option(
+747	        False, "--continue-on-error", help="Apply remaining migrations even if one fails."
+748	    ),
+749	) -> None:
+750	    """Apply all pending migrations."""
+751	    cfg = _load_project(project)
+752	    mig_dir = migrate_config.resolved_migrations_dir(project, cfg)
+753	    migrations = repository.discover_migrations(mig_dir)
+754	
+755	    with connector.connect() as conn:
+756	        tracker.ensure_table(conn, cfg)
+757	        applied = tracker.applied_versions(conn, cfg)
+758	        pend = repository.pending(migrations, applied)
+759	        if not pend:
+760	            typer.echo("no pending migrations.")
+761	            return
+762	        result = runner.run_up(conn, cfg, pend, continue_on_error=continue_on_error)
+763	
+764	    _print_migrate_result(result)
+765	    if result.failed:
+766	        raise typer.Exit(code=1)
+767	
+768	
+769	def _do_rollback(project: Path, steps: int) -> None:
+770	    """Shared handler for rollback and down commands."""
+771	    cfg = _load_project(project)
+772	    mig_dir = migrate_config.resolved_migrations_dir(project, cfg)
+773	    migrations = repository.discover_migrations(mig_dir)
+774	
+775	    with connector.connect() as conn:
+776	        tracker.ensure_table(conn, cfg)
+777	        applied = tracker.applied_versions(conn, cfg)
+778	
+779	        by_version = {m.version: m for m in migrations}
+780	
+781	        # Warn about applied versions that have no on-disk file
+782	        missing_files = [v for v in sorted(applied) if v not in by_version]
+783	        for v in missing_files:
+784	            typer.echo(
+785	                f"WARNING: applied version {v} has no migration file on disk.",
+786	                err=True,
+787	            )
+788	
+789	        applied_migs = [
+790	            by_version[v] for v in sorted(applied) if v in by_version
+791	        ]
+792	        if not applied_migs:
+793	            typer.echo("nothing to roll back.")
+794	            return
+795	
+796	        result = runner.run_rollback(conn, cfg, applied_migs, steps=steps)
+797	
+798	    _print_migrate_result(result)
+799	    if result.failed:
+800	        raise typer.Exit(code=1)
+801	
+802	
+803	@migrate_app.command("rollback")
+```
+
+**`src/tsql_util/migrate/runner.py`** — MigrateStep(class), MigrateResult(class), run_up(function), run_rollback(function), load_schema(function), +3 more
+
+```python
+1	"""Migration runner: apply, rollback, and load-schema operations."""
+2	
+3	from __future__ import annotations
+4	
+5	from dataclasses import dataclass, field
+6	from typing import TYPE_CHECKING
+7	
+8	from tsql_util.migrate import tracker
+9	from tsql_util.migrate.config import MigrateConfig
+10	from tsql_util.migrate.migration import Migration
+11	from tsql_util.parse.sqlglot_facade import split_batches
+12	
+13	if TYPE_CHECKING:
+14	    import pyodbc
+15	
+16	
+17	@dataclass
+18	class MigrateStep:
+19	    version: str
+20	    name: str
+21	    direction: str  # "up" | "down"
+22	    status: str  # "applied" | "rolled_back" | "failed"
+23	    error: str = ""
+24	
+25	
+26	@dataclass
+27	class MigrateResult:
+28	    steps: list[MigrateStep] = field(default_factory=list)
+29	
+30	    @property
+31	    def failed(self) -> bool:
+32	        return any(s.status == "failed" for s in self.steps)
+33	
+34	
+35	def _exec_script(conn: pyodbc.Connection, sql: str) -> None:
+36	    cur = conn.cursor()
+37	    for batch in split_batches(sql):
+38	        cur.execute(batch)
+39	
+40	
+41	def run_up(
+42	    conn: pyodbc.Connection,
+43	    cfg: MigrateConfig,
+44	    pending: list[Migration],
+45	    *,
+46	    continue_on_error: bool = False,
+47	) -> MigrateResult:
+48	    """Apply pending migrations in order."""
+49	    result = MigrateResult()
+50	    for m in pending:
+51	        try:
+52	            _exec_script(conn, m.up_sql)
+53	            tracker.record(conn, cfg, m)
+54	            conn.commit()
+55	            result.steps.append(
+56	                MigrateStep(version=m.version, name=m.name, direction="up", status="applied")
+57	            )
+58	        except Exception as exc:
+59	            conn.rollback()
+60	            result.steps.append(
+61	                MigrateStep(
+62	                    version=m.version, name=m.name, direction="up", status="failed", error=str(exc)
+63	                )
+64	            )
+65	            if not continue_on_error:
+66	                break
+67	    return result
+68	
+69	
+70	def run_rollback(
+71	    conn: pyodbc.Connection,
+72	    cfg: MigrateConfig,
+73	    applied_migrations: list[Migration],
+74	    steps: int = 1,
+75	) -> MigrateResult:
+76	    """Roll back the last `steps` applied migrations in reverse order."""
+77	    result = MigrateResult()
+78	    targets = list(reversed(applied_migrations))[:steps]
+79	    for m in targets:
+80	        try:
+81	            _exec_script(conn, m.down_sql)
+82	            tracker.unrecord(conn, cfg, m.version)
+83	            conn.commit()
+84	            result.steps.append(
+85	                MigrateStep(version=m.version, name=m.name, direction="down", status="rolled_back")
+86	            )
+87	        except Exception as exc:
+88	            conn.rollback()
+89	            result.steps.append(
+90	                MigrateStep(
+91	                    version=m.version,
+92	                    name=m.name,
+93	                    direction="down",
+94	                    status="failed",
+95	                    error=str(exc),
+96	                )
+97	            )
+98	            break
+99	    return result
+100	
+101	
+102	def load_schema(
+103	    conn: pyodbc.Connection,
+104	    cfg: MigrateConfig,
+105	    schema_sql: str,
+106	    baseline: list[Migration],
+107	) -> MigrateResult:
+108	    """Apply a schema SQL dump and baseline the tracking table."""
+109	    result = MigrateResult()
+110	    tracker.ensure_table(conn, cfg)  # commits internally
+111	    try:
+112	        _exec_script(conn, schema_sql)
+113	        existing = tracker.applied_versions(conn, cfg)
+114	        for m in baseline:
+115	            if m.version not in existing:
+116	                tracker.record(conn, cfg, m)
+117	        conn.commit()
+118	        result.steps.append(
+119	            MigrateStep(version="schema", name=cfg.schema_file, direction="up", status="applied")
+120	        )
+121	    except Exception as exc:
+122	        conn.rollback()
+123	        result.steps.append(
+124	            MigrateStep(
+125	                version="schema",
+126	                name=cfg.schema_file,
+127	                direction="up",
+128	                status="failed",
+129	                error=str(exc),
+130	            )
+131	        )
+132	    return result
+```
+
+**`src/tsql_util/migrate/migration.py`** — Migration(class), parse_migration_file(function), checksum(method), checksum_of(function), split_sections(function), +2 more
+
+```python
+1	"""Migration file parsing and rendering."""
+2	
+3	from __future__ import annotations
+4	
+5	import hashlib
+6	import re
+7	from dataclasses import dataclass
+8	from pathlib import Path
+9	
+10	from tsql_util.migrate import layout
+11	
+12	_UP_RE = re.compile(r"^--\s*migrate:up\s*$", re.IGNORECASE)
+13	_DOWN_RE = re.compile(r"^--\s*migrate:down\s*$", re.IGNORECASE)
+14	
+15	
+16	def checksum_of(sql: str) -> str:
+17	    """Return the SHA-256 hex digest of the given SQL string."""
+18	    return hashlib.sha256(sql.encode("utf-8")).hexdigest()
+19	
+20	
+21	def split_sections(text: str) -> tuple[str, str]:
+22	    """Split migration file text into (up_sql, down_sql).
+23	
+24	    Lines before the first marker are ignored.
+25	    Each section is stripped of leading/trailing whitespace.
+26	    If the down marker is absent, down_sql is an empty string.
+27	    """
+28	    up_lines: list[str] = []
+29	    down_lines: list[str] = []
+30	    state = "before"  # before | up | down
+31	
+32	    for line in text.splitlines():
+33	        if _UP_RE.match(line):
+34	            state = "up"
+35	            continue
+36	        if _DOWN_RE.match(line):
+37	            state = "down"
+38	            continue
+39	        if state == "up":
+40	            up_lines.append(line)
+41	        elif state == "down":
+42	            down_lines.append(line)
+43	
+44	    return "\n".join(up_lines).strip(), "\n".join(down_lines).strip()
+45	
+46	
+47	@dataclass(frozen=True)
+48	class Migration:
+49	    version: str
+50	    name: str
+51	    path: Path
+52	    up_sql: str
+53	    down_sql: str
+54	
+55	    @property
+56	    def checksum(self) -> str:
+57	        return checksum_of(self.up_sql)
+58	
+59	
+60	def parse_migration_file(path: Path) -> Migration:
+61	    """Parse a migration file; raise ValueError if the filename does not match."""
+62	    parsed = layout.parse_filename(path.name)
+63	    if parsed is None:
+64	        raise ValueError(f"filename does not match migration pattern: {path.name!r}")
+65	    version, name = parsed
+66	    text = path.read_text(encoding="utf-8")
+67	    up_sql, down_sql = split_sections(text)
+68	    return Migration(version=version, name=name, path=path, up_sql=up_sql, down_sql=down_sql)
+69	
+70	
+71	def render_blank(name: str) -> str:
+72	    """Render a blank migration file with both markers."""
+73	    return "-- migrate:up\n\n-- migrate:down\n"
+74	
+75	
+76	def render_with_up(name: str, up_sql: str) -> str:
+77	    """Render a migration file with the up section pre-filled."""
+78	    return f"-- migrate:up\n{up_sql}\n\n-- migrate:down\n-- TODO: write the reverse of the above\n"
+```
+
+**`src/tsql_util/migrate/tracker.py`** — _qualified(calls), cursor(calls), execute(calls), _qualified(function), ensure_table(function), +7 more
+
+```python
+5	from datetime import UTC, datetime
+6	from typing import TYPE_CHECKING
+7	
+8	from tsql_util.migrate.config import MigrateConfig
+9	from tsql_util.migrate.migration import Migration
+10	from tsql_util.migrate.repository import AppliedRow
+11	
+12	if TYPE_CHECKING:
+
+... (gap) ...
+
+38	    conn.commit()
+39	
+40	
+41	def applied_versions(conn: pyodbc.Connection, cfg: MigrateConfig) -> dict[str, AppliedRow]:
+42	    """Return a dict of version -> AppliedRow for all rows in the tracking table."""
+43	    qualified = _qualified(cfg)
+44	    cur = conn.cursor()
+45	    cur.execute(f"SELECT version, name, applied_at, checksum FROM {qualified} ORDER BY version")
+46	    rows = cur.fetchall()
+47	    return {
+48	        row[0]: AppliedRow(
+49	            version=row[0],
+50	            name=row[1],
+51	            applied_at=row[2],
+52	            checksum=row[3],
+53	        )
+54	        for row in rows
+55	    }
+56	
+57	
+58	def record(conn: pyodbc.Connection, cfg: MigrateConfig, m: Migration) -> None:
+59	    """Insert a row for a freshly applied migration. Does NOT commit."""
+60	    qualified = _qualified(cfg)
+61	    applied_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+62	    cur = conn.cursor()
+63	    cur.execute(
+64	        f"INSERT INTO {qualified} (version, name, applied_at, checksum) VALUES (?, ?, ?, ?)",
+65	        m.version,
+66	        m.name,
+67	        applied_at,
+68	        m.checksum,
+69	    )
+70	
+71	
+72	def unrecord(conn: pyodbc.Connection, cfg: MigrateConfig, version: str) -> None:
+73	    """Delete the tracking row for a rolled-back migration. Does NOT commit."""
+74	    qualified = _qualified(cfg)
+75	    cur = conn.cursor()
+76	    cur.execute(f"DELETE FROM {qualified} WHERE version = ?", version)
+77	
+```
+
+
+> Some file sections were trimmed for size. Elided symbols are named inside gap markers as `name (file:line)` and preferred in the file header — run another `codegraph_explore` (or `codegraph_node`) with those exact names for their source.

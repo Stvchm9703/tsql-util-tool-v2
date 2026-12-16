@@ -1,0 +1,95 @@
+---
+id: T1-P4A
+taskNumber: 1
+phase: 4
+minor: "A"
+title: "SQL Server schema emitter"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 4.A — SQL Server schema emitter
+
+## Objective
+
+Turn a list of `SchemaChange` values into a SQL Server 2017 migration script with correct batch (GO) boundaries, quoted identifiers, ALTER VIEW in its own batch, and the five-step temporary-type swap for table-type changes that have dependents.
+
+Depends on: T1-P3A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/diff/emit.rs
+- tests/schema_emit.rs
+
+### Modify
+
+- src/diff/mod.rs (add `pub mod emit;` and re-export)
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn emit_schema_sql(changes: &[SchemaChange]) -> Result<String, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Identifiers are bracket-quoted and `]` is doubled: `a]b` -> `[a]]b]`.
+- A changed view is emitted as `ALTER VIEW` and it is the FIRST statement of its batch (a `GO` line precedes it).
+- Table-type change with dependents: (1) create temp type, (2) ALTER dependent procedures to use temp type, (3) drop old type, (4) create new type, (5) ALTER dependents back, then drop temp type — in that order.
+- Output is deterministic; DDL ordering respects dependencies (drop dependents before dropping referenced objects, create referenced first).
+- A change kind the emitter does not support returns `Err(ToolError::Unsupported)`; never emit partial or destructive SQL silently.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 4:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\diff\sql_emitter.py`, `tests\diff\`, and the known-defect list in `C:\repos\tsql-util-tool-source\docs\plans\` (missing type diff, noisy constraint names, ALTER VIEW needing GO). Those defects are fixed here by design.
+- Do not format the SQL here.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test schema_emit`
+- `cargo test --test schema_changes`
+
+---
+
+## Expected Tests
+
+- view_alter_uses_valid_batch
+- type_swap_preserves_dependents (assert staged order)
+- quote_identifier_escapes_bracket: `assert!(emit_schema_sql(&changes)?.contains("[a]]b]"))`
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/diff tests/schema_emit.rs Cargo.toml Cargo.lock
+git commit -m "feat: emit dependency-safe SQL Server DDL"
+```

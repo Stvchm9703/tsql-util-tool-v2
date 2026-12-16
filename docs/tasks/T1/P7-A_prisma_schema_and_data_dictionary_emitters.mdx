@@ -1,0 +1,94 @@
+---
+id: T1-P7A
+taskNumber: 1
+phase: 7
+minor: "A"
+title: "Prisma schema and data dictionary emitters"
+plan: "docs/superpowers/plans/2026-12-16-rust-offline-core.md"
+---
+
+# Task 7.A — Prisma schema and data dictionary emitters
+
+## Objective
+
+Port the Prisma schema generator and the Markdown data dictionary generator so they produce the same documented output as the Python tool from a `DescriptionSet`.
+
+Depends on: T1-P1A, T1-P6A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/prisma/mod.rs
+- src/prisma/model.rs
+- src/prisma/emit.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod prisma;`)
+- src/template/mod.rs (export `render_data_dictionary` if you place it here)
+
+---
+
+## Required Public APIs
+
+```rust
+pub fn render_prisma(set: &DescriptionSet) -> Result<String, ToolError>;
+pub fn render_data_dictionary(set: &DescriptionSet) -> Result<String, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Prisma output covers tables, views (with the provenance from T1-P1A), table types and indexes like Python `prisma/{mapper,emitter}.py`.
+- A SQL type Prisma cannot represent returns `Err(Unsupported)` naming the column — do not emit invalid Prisma.
+- Dictionary lists objects by qualified name (e.g. `dbo.Users`) and their columns in deterministic (alphabetical object, ordinal column) order.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-offline-core.md` (find the heading `### Task 7:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Reference (read-only): `C:\repos\tsql-util-tool-source\src\tsql_util\prisma\` and `generate\data_dictionary.py`, `tests\prisma\`.
+- Automated tests are NOT required for this task; instead do the manual verification in Steps (these emitters are checked end-to-end by the CLI smoke in T1-P8A).
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features. This task has NO required automated tests (non-core); do not write a test suite.
+- [ ] Run the verification commands below and confirm each result described.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo build`
+- `cargo clippy --all-targets --all-features`
+- Write a throwaway `examples/` or `#[test] #[ignore]` snippet if you want; then delete it. Confirm by eye: render a small DescriptionSet and check `dbo.Users` appears in the dictionary and a `model` block appears in Prisma.
+
+---
+
+## Expected Tests
+
+- None required (non-core task); verification is by the commands above.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/lib.rs src/prisma src/template
+git commit -m "feat: port Prisma and dictionary generation"
+```

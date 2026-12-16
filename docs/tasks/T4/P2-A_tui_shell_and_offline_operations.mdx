@@ -1,0 +1,100 @@
+---
+id: T4-P2A
+taskNumber: 4
+phase: 2
+minor: "A"
+title: "TUI shell and offline operations"
+plan: "docs/superpowers/plans/2026-12-16-rust-interfaces-release.md"
+---
+
+# Task 2.A — TUI shell and offline operations
+
+## Objective
+
+Add the Ratatui terminal UI skeleton (`tsql-util tui` command) with a state machine separated from rendering, terminal setup/restore guarded by RAII, and menu actions for the offline commands: parse, diff, generate, init-template, version-check and Prisma output. Actions call `usecases::offline` directly (never spawn the CLI).
+
+Depends on: T1-P8A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/tui/mod.rs
+- src/tui/state.rs
+- src/tui/views.rs
+
+### Modify
+
+- src/lib.rs (add `pub mod tui;`)
+- src/cli.rs (add `tui` subcommand)
+- src/main.rs
+- Cargo.toml (add `ratatui`, `crossterm`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub async fn run_tui(project: &Path) -> Result<(), ToolError>;   // Err if stdin/stdout is not a TTY
+pub enum UiEvent { /* key presses, tick, async result */ }
+pub enum UiAction { /* None, Quit, RunOffline(..), ... */ }
+impl UiState { pub fn handle(&mut self, event: UiEvent) -> UiAction; }
+```
+
+---
+
+## Required Behaviors
+
+- Main menu lists exactly: Parse, Diff, Generate, Init template, Version check, Prisma output, (placeholders added by later tasks: Backup, Restore, Datasync, Migrations), Quit.
+- Each offline action has: input form (paths), a PREVIEW screen showing the exact source/target paths and version warnings, then Confirm/Cancel. Nothing is written before Confirm; Cancel returns to menu with no files created.
+- If stdin/stdout is not a terminal, `run_tui` returns Err immediately BEFORE enabling raw mode, so the terminal is never corrupted. A `TerminalGuard` (Drop) always restores the terminal, also on panic/error.
+- State logic (`UiState::handle`) is pure and testable without a terminal; `views.rs` only draws.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-interfaces-release.md` (find the heading `### Task 2:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- No automated tests required; verify manually (see Steps). Keep `handle` pure so tests can be added later.
+- No duplicated business logic: call `usecases::offline` functions.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features. This task has NO required automated tests (non-core); do not write a test suite.
+- [ ] Run the verification commands below and confirm each result described.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo build`
+- `cargo clippy --all-targets --all-features`
+- Run `cargo run -- tui` in a real terminal: walk through Parse -> Cancel (confirm no output dir created), then Version check on two sample dirs; press q and confirm the terminal is restored.
+- Run `echo | cargo run -- tui` (no TTY) and confirm a clean error message and non-zero exit, with the terminal not in raw mode.
+
+---
+
+## Expected Tests
+
+- None required (non-core task); verification is by the commands above.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/tui src/lib.rs src/cli.rs src/main.rs Cargo.toml Cargo.lock
+git commit -m "feat: add offline TUI workflows"
+```

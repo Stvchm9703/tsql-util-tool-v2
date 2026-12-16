@@ -1,0 +1,104 @@
+---
+id: T3-P2A
+taskNumber: 3
+phase: 2
+minor: "A"
+title: "Deterministic keyed data plan with soft-delete policy"
+plan: "docs/superpowers/plans/2026-12-16-rust-data-migrations.md"
+---
+
+# Task 2.A — Deterministic keyed data plan with soft-delete policy
+
+## Objective
+
+Compute, from a validated before-snapshot (optional), after-snapshot and a per-table policy, the exact set of INSERT (key only in after), UPDATE (key in both, mutable values differ) and soft-DELETE (key only in a COMPLETE before snapshot) operations, with before-images for down. Never plan a hard delete.
+
+Depends on: T3-P1A. Do not start until those are in `docs/tasks/done.yml`.
+
+---
+
+## Target Files
+
+### Create
+
+- src/data/plan.rs
+- tests/data_plan.rs
+
+### Modify
+
+- src/data/mod.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub enum AuditClock { ServerLocal, ServerUtc }
+pub struct SoftDeletePolicy { pub status_column: String, pub deleted_value: String, pub created_by: String, pub created_on: String,
+    pub modified_by: String, pub modified_on: String, pub actor: String, pub audit_clock: AuditClock }
+pub struct TablePolicy { pub table: String, pub key_columns: Vec<String>, pub collation: String, pub soft_delete: Option<SoftDeletePolicy> }
+
+pub fn plan_data_change(before: Option<(&Path, &TableSnapshot)>, after: (&Path, &TableSnapshot), policy: &TablePolicy) -> Result<DataPlan, ToolError>;
+impl DataPlan { pub fn soft_deleted_count(&self) -> usize; pub fn insert_count(&self)->usize; pub fn update_count(&self)->usize; }
+```
+
+---
+
+## Required Behaviors
+
+- Soft delete happens ONLY when `before` is a complete Parquet snapshot AND `after` is a complete Parquet snapshot AND the policy has `soft_delete`. A partial CSV `after` yields `soft_deleted_count() == 0` always, regardless of omitted keys.
+- Removed keys with no `soft_delete` policy (but complete inputs) -> `Err` (preflight error), never silent skip and never hard delete.
+- Key columns must be explicit, non-null and unique in each input. Duplicate/NULL key -> `Err`. Keys that are different strings but equal under the table's collation (e.g. `abc` vs `ABC` under a case-insensitive collation) -> `Err` (or, if the collation cannot be emulated offline, fail closed with a message saying live validation is needed).
+- Soft-delete plan stamps `status_column = deleted_value`, `modified_by = actor`, `modified_on` = server clock per `audit_clock` (never client time) and NEVER touches `created_by/created_on`.
+- Rows identical in both inputs are ignored. Generated/identity/rowversion columns are not updated.
+- The plan holds ordered operations plus references (paths/offsets), not a fully materialized huge table; large inputs may spill to temp Parquet.
+
+---
+
+## Implementation Constraints
+
+- READ FIRST: the plan section for this task in `docs/superpowers/plans/2026-12-16-rust-data-migrations.md` (find the heading `### Task 2:`) and the approved design `docs/superpowers/specs/2026-12-16-rust-rewrite-design.md`. If this file and the plan differ, this file wins; if still unclear, STOP and report instead of guessing.
+- Source repository `C:\repos\tsql-util-tool-source` is READ-ONLY and contains private data: never copy snapshot rows or files from it; use tiny synthetic fixtures you write yourself.
+- Do not touch or stage unrelated files (`.codegraph/`, `.pi/`, `readme.md`, other tasks' files). Stage ONLY the paths in the commit command below.
+- Target: SQL Server 2017 (compatibility level 140) only. Never add another database engine, never hard-DELETE rows, never log row values or credentials.
+- Rust edition 2024, toolchain 1.100. Public functions return `Result<_, ToolError>`. Prefer `cargo add <crate>` and then confirm the version compiles; do not invent crate APIs — read the crate docs (docs.rs) if unsure.
+- If a prerequisite task's API is missing or differs from this file, do NOT redesign it: report the mismatch in your final message (and file an issue per the task-management skill if you are blocked).
+- Background: audit columns RecordStatus/CreatedBy/CreatedOn/ModifiedBy/ModifiedOn are the DEFAULT profile; the deleted value (e.g. `'D'`) is NEVER assumed — it must come from policy.
+- Pure planning: no DB access in this task.
+
+---
+
+## Steps
+
+- [ ] Read the plan section and design spec (see first constraint) and the reference files named above.
+- [ ] Write ONLY the tests listed under Expected Tests (they cover the core logic; do not add extra test suites). Run the first verify command and confirm they FAIL because the new API is missing (not because of a typo).
+- [ ] Implement the Target Files with the smallest code that satisfies Required Behaviors. No extra features.
+- [ ] Run the verify commands below until they pass.
+- [ ] Walk through every bullet in Required Behaviors once and confirm it holds (edge cases).
+- [ ] Run `cargo fmt` then `cargo clippy --all-targets --all-features` and fix warnings in your files.
+- [ ] Commit with the Suggested Commit command (only listed paths).
+- [ ] Move this task's entry from `active.yml` to `done.yml` (task-management Op 4), with `completed:` date and `commit:` hash.
+
+Verify commands:
+
+- `cargo test --test data_plan`
+- `cargo test --test snapshot_modes`
+
+---
+
+## Expected Tests
+
+- complete_diff_soft_deletes_only_before_only_keys: counts of insert/update/soft-delete and configured status/actor.
+- csv_patch_never_deletes_omitted_keys: `assert_eq!(patch_plan.soft_deleted_count(), 0)`.
+- duplicate_collated_key_fails.
+- missing_audit_policy_fails.
+- modified_on_uses_configured_clock.
+
+---
+
+## Suggested Commit
+
+```bash
+git add src/data tests/data_plan.rs
+git commit -m "feat: plan keyed updates and safe soft deletion"
+```
