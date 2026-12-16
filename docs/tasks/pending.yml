@@ -1,5 +1,1 @@
-tasks:
-  - id: T5-P3A
-    title: "Document parallel jobs and restore data load"
-    file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
-    depends_on: [T5-P2A, T5-P2B, T5-P2C, T5-P4B]
+tasks: []

@@ -138,3 +138,8 @@ tasks:
     file: docs/tasks/T5/P2-C_parallel_datasync_planning.mdx
     completed: 2026-12-16
     commit: 715e7ee
+  - id: T5-P4B
+    title: "Backup --archive and restore from .7z"
+    file: docs/tasks/T5/P4-B_backup_restore_archive_wiring.mdx
+    completed: 2026-12-16
+    commit: d882f44
