@@ -29,6 +29,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 dotenvy = "0.15.7"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
+sevenz-rust2 = "0.28.0"
 
 [dev-dependencies]
 sha2 = "0.11.3"

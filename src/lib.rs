@@ -1,5 +1,6 @@
 //! tsql-util-tool-v2: offline T-SQL description, diff and generation tooling.
 
+pub mod archive;
 pub mod backup;
 pub mod cli;
 pub mod data;
