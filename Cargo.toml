@@ -8,3 +8,5 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 thiserror = "2"
 sqlparser = "0.64.0"
+sqruff-lib = "0.44.0"
+hashbrown = "0.17.2"
