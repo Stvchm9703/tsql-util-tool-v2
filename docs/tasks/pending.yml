@@ -2,15 +2,11 @@ tasks:
   - id: T3-P8A
     title: "Migration authoring, datasync and migrate CLI"
     file: docs/tasks/T3/P8-A_migration_authoring_datasync_and_migrate_cli.mdx
-    depends_on: [T3-P7A, T1-P8A, T2-P5A]
-  - id: T4-P2A
-    title: "TUI shell and offline operations"
-    file: docs/tasks/T4/P2-A_tui_shell_and_offline_operations.mdx
-    depends_on: [T1-P8A]
+    depends_on: [T3-P7A, T1-P8A, T2-P5B]
   - id: T4-P3A
     title: "TUI live backup and restore screens"
     file: docs/tasks/T4/P3-A_tui_live_backup_and_restore_screens.mdx
-    depends_on: [T4-P2A, T2-P5A]
+    depends_on: [T4-P2A, T2-P5B]
   - id: T4-P4A
     title: "TUI migration authoring, history and guarded execution"
     file: docs/tasks/T4/P4-A_tui_migration_authoring_history_and_guarded_execution.mdx

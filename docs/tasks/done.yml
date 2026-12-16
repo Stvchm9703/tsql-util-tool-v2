@@ -63,21 +63,23 @@ tasks:
     title: "Migration config, applied-state tracker and append-only history"
     file: docs/tasks/T3/P4-A_migration_config_applied_state_tracker_and_append_only_history.mdx
     completed: 2026-12-16
-
   - id: T1-P8A
     title: "Offline use cases and Clap commands"
     file: docs/tasks/T1/P8-A_offline_use_cases_and_clap_commands.mdx
     completed: 2026-12-16
     commit: 2d7c4f9
-
   - id: T3-P5A
     title: "Transactional apply (up) with bound staging and phase reports"
     file: docs/tasks/T3/P5-A_transactional_apply_up_with_bound_staging_and_phase_reports.mdx
     completed: 2026-12-16
     commit: 8856028
-
   - id: T3-P6A
     title: "Exact and logical down"
     file: docs/tasks/T3/P6-A_exact_and_logical_down.mdx
     completed: 2026-12-16
     commit: d0a6d1f
+  - id: T2-P5B
+    title: "fix_env_load_for_backup_restore"
+    file: docs/tasks/T2/P5-B_fix_env_load_for_backup_restore.mdx
+    completed: 2026-12-16
+    commit: 57fe50d
