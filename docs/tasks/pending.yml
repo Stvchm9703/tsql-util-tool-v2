@@ -7,10 +7,6 @@ tasks:
     title: "Live CLI use cases: backup and restore"
     file: docs/tasks/T2/P5-A_live_cli_use_cases_backup_and_restore.mdx
     depends_on: [T2-P3A, T2-P4A, T1-P8A]
-  - id: T3-P3A
-    title: "Immutable SQL and data-sidecar migration bundle"
-    file: docs/tasks/T3/P3-A_immutable_sql_and_data_sidecar_migration_bundle.mdx
-    depends_on: [T3-P2A]
   - id: T3-P4A
     title: "Migration config, applied-state tracker and append-only history"
     file: docs/tasks/T3/P4-A_migration_config_applied_state_tracker_and_append_only_history.mdx
