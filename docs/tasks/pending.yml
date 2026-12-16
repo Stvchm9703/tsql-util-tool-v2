@@ -1,16 +1,8 @@
 tasks:
-  - id: T1-P7A
-    title: "Prisma schema and data dictionary emitters"
-    file: docs/tasks/T1/P7-A_prisma_schema_and_data_dictionary_emitters.mdx
-    depends_on: [T1-P1A, T1-P6A]
   - id: T1-P8A
     title: "Offline use cases and Clap commands"
     file: docs/tasks/T1/P8-A_offline_use_cases_and_clap_commands.mdx
     depends_on: [T1-P2A, T1-P3A, T1-P4A, T1-P6A, T1-P7A]
-  - id: T2-P3A
-    title: "Snapshot manifest and complete Parquet backup with SQL export"
-    file: docs/tasks/T2/P3-A_snapshot_manifest_and_complete_parquet_backup_with_sql_export.mdx
-    depends_on: [T2-P1A, T2-P2A, T1-P5A]
   - id: T2-P5A
     title: "Live CLI use cases: backup and restore"
     file: docs/tasks/T2/P5-A_live_cli_use_cases_backup_and_restore.mdx
