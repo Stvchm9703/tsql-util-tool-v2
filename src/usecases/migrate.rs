@@ -15,14 +15,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::legacy_csv::convert_legacy_csv;
 use crate::data::manifest::TableSnapshot;
-use crate::data::plan::plan_data_change;
+use crate::data::plan::{TablePolicy, plan_data_change};
 use crate::data::snapshot::validate_snapshot;
 use crate::db::DbSession;
-use crate::description::TableDescription;
+use crate::description::{Engine, TableDescription};
 use crate::error::ToolError;
 use crate::migration::diagnostics::DIAGNOSTICS_DIR;
 use crate::migration::file::{parse_migration_filename, write_schema_migration};
@@ -704,8 +706,8 @@ pub struct DatasyncArgs {
     /// Plan only tables whose qualified or bare name starts with this
     /// prefix.
     pub table_prefix: Option<String>,
-    /// Number of parallel workers (plumbing for later parallel planning;
-    /// the loop stays sequential for now).
+    /// Number of parallel worker threads used to plan and write the
+    /// per-table bundles (clamped to the table count; 1 = sequential).
     pub jobs: usize,
 }
 
@@ -743,47 +745,159 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
         )));
     }
 
-    // One bundle per table; versions must stay unique and ordered, so
-    // tables after the first get later second-offset stamps.
+    // Validate every table and stamp its version BEFORE any worker
+    // starts: the version is fixed by the list position (`base +
+    // index`) exactly as in a sequential run, so file names and
+    // versions never depend on thread timing, and a missing keys
+    // config fails before any file is written.
     let base = unix_secs_now();
-    for (index, entry) in selected.iter().enumerate() {
-        // Keys config comes from the validated project config, never
-        // from the snapshot files.
-        let policy = cfg
-            .data_tables
-            .iter()
-            .find(|p| p.table == entry.table)
-            .ok_or_else(|| {
-                ToolError::Validation(format!(
-                    "table {}: no [[data_tables]] keys config in migrate.toml",
-                    entry.table
-                ))
-            })?;
-        let before_entry = before.tables.iter().find(|t| t.table == entry.table);
-        let plan = plan_data_change(
-            before_entry.map(|entry| (args.source.as_path(), entry)),
-            (args.target.as_path(), entry),
-            policy,
-        )?;
-        let meta = MigrationMeta {
-            version: utc_version_from_unix(base + index as u64),
-            author: author.clone(),
-            engine: cfg.engine.clone(),
-            kind: MigrationKind::Data,
-            // The bundle's down restores before images and soft-deletes
-            // inserted keys: a reviewed logical rollback.
-            rollback: RollbackKind::Logical,
-        };
-        let bundle = write_bundle(&plan, &args.output, &meta)?;
+    let jobs: Vec<DatasyncJob> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            // Keys config comes from the validated project config,
+            // never from the snapshot files.
+            let policy = cfg
+                .data_tables
+                .iter()
+                .find(|p| p.table == entry.table)
+                .ok_or_else(|| {
+                    ToolError::Validation(format!(
+                        "table {}: no [[data_tables]] keys config in migrate.toml",
+                        entry.table
+                    ))
+                })?;
+            Ok(DatasyncJob {
+                entry,
+                policy,
+                before_entry: before.tables.iter().find(|t| t.table == entry.table),
+                version: utc_version_from_unix(base + index as u64),
+            })
+        })
+        .collect::<Result<Vec<_>, ToolError>>()?;
+
+    // Scoped worker pool over a shared work index: each worker plans
+    // and writes one table at a time, holding only that table's plan,
+    // and records the small per-table outcome at its list position.
+    // `thread::scope` joins every worker before this function
+    // continues, so `run_datasync` stays synchronous.
+    let outcomes: Vec<Mutex<Option<Result<DatasyncOutcome, ToolError>>>> =
+        jobs.iter().map(|_| Mutex::new(None)).collect();
+    let next_index = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let worker_count = args.jobs.min(jobs.len()).max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    // Stop claiming new tables once any table has failed;
+                    // tables already in flight still finish so their
+                    // bundles can be rolled back below.
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(index) else {
+                        break;
+                    };
+                    let result = plan_and_write_job(&args, &author, &cfg.engine, job);
+                    let mut slot = outcomes[index]
+                        .lock()
+                        .expect("datasync outcome slot poisoned");
+                    if result.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    *slot = Some(result);
+                }
+            });
+        }
+    });
+
+    // First error in table order, plus every bundle this run wrote.
+    let mut first_error: Option<ToolError> = None;
+    let mut written: Vec<DatasyncOutcome> = Vec::new();
+    for slot in &outcomes {
+        match slot.lock().expect("datasync outcome slot poisoned").take() {
+            Some(Ok(outcome)) => written.push(outcome),
+            Some(Err(error)) => first_error = first_error.or(Some(error)),
+            None => {
+                // Never dispatched because an earlier table failed.
+            }
+        }
+    }
+
+    if let Some(error) = first_error {
+        // All-or-nothing: remove every bundle (SQL file plus its
+        // same-name `.data/` sidecar dir) written by THIS run.
+        for outcome in &written {
+            let _ = fs::remove_file(&outcome.sql_path);
+            let _ = fs::remove_dir_all(outcome.sql_path.with_extension("data"));
+        }
+        return Err(error);
+    }
+
+    // Table-ordered summary, identical to a sequential run.
+    for outcome in &written {
         println!(
             "wrote {} ({} insert(s), {} update(s), {} soft-delete(s))",
-            bundle.sql_path.display(),
-            plan.insert_count(),
-            plan.update_count(),
-            plan.soft_deleted_count()
+            outcome.sql_path.display(),
+            outcome.inserts,
+            outcome.updates,
+            outcome.soft_deletes
         );
     }
     Ok(())
+}
+
+/// One selected table with its pre-resolved keys policy and its
+/// pre-assigned version stamp (from the table's list position).
+struct DatasyncJob<'a> {
+    entry: &'a TableSnapshot,
+    policy: &'a TablePolicy,
+    before_entry: Option<&'a TableSnapshot>,
+    version: String,
+}
+
+/// The on-disk result of one finished table. Only this small summary
+/// is kept per table, never the full plan.
+struct DatasyncOutcome {
+    sql_path: PathBuf,
+    inserts: usize,
+    updates: usize,
+    soft_deletes: usize,
+}
+
+/// Plan one table and write its bundle. Runs on a worker thread; every
+/// input is an immutable borrow owned by `run_datasync`, which
+/// `thread::scope` guarantees outlives the worker.
+fn plan_and_write_job(
+    args: &DatasyncArgs,
+    author: &str,
+    engine: &Engine,
+    job: &DatasyncJob,
+) -> Result<DatasyncOutcome, ToolError> {
+    let plan = plan_data_change(
+        job.before_entry.map(|entry| (args.source.as_path(), entry)),
+        (args.target.as_path(), job.entry),
+        job.policy,
+    )?;
+    let meta = MigrationMeta {
+        version: job.version.clone(),
+        author: author.to_string(),
+        engine: engine.clone(),
+        kind: MigrationKind::Data,
+        // The bundle's down restores before images and soft-deletes
+        // inserted keys: a reviewed logical rollback.
+        rollback: RollbackKind::Logical,
+    };
+    let bundle = write_bundle(&plan, &args.output, &meta)?;
+    Ok(DatasyncOutcome {
+        sql_path: bundle.sql_path,
+        inserts: plan.insert_count(),
+        updates: plan.update_count(),
+        soft_deletes: plan.soft_deleted_count(),
+    })
 }
 
 /// A table matches the optional prefix on its qualified or bare name
