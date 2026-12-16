@@ -10,3 +10,10 @@ thiserror = "2"
 sqlparser = "0.64.0"
 sqruff-lib = "0.44.0"
 hashbrown = "0.17.2"
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "net"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
+futures = "0.3.34"
+tiberius = { version = "0.13", default-features = false, features = ["tds73"] }
+
+[features]
+live-tests = []
