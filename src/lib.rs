@@ -1,6 +1,7 @@
 //! tsql-util-tool-v2: offline T-SQL description, diff and generation tooling.
 
 pub mod backup;
+pub mod cli;
 pub mod data;
 pub mod db;
 pub mod description;
@@ -11,5 +12,6 @@ pub mod prisma;
 pub mod restore;
 pub mod sql;
 pub mod template;
+pub mod usecases;
 
 pub use description::*;
