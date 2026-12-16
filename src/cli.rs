@@ -43,7 +43,11 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::error::ToolError;
-use crate::usecases::{live, offline};
+use crate::usecases::migrate::{
+    ConvertCsvArgs, DatasyncArgs, DownArgs, HistoryArgs, InitArgs, LoadArgs, NewArgs, StatusArgs,
+    UpArgs,
+};
+use crate::usecases::{live, migrate, offline};
 
 /// Offline T-SQL description, diff and generation tooling.
 #[derive(Parser)]
@@ -170,12 +174,155 @@ enum Command {
         strict: bool,
     },
 
+    /// Author and apply auditable migrations (see `migrate --help`).
+    Migrate {
+        #[command(subcommand)]
+        command: MigrateCommand,
+    },
+
+    /// Plan a keyed data change between two snapshots into a migration
+    /// bundle (SQL + `.data/` sidecars; no MERGE).
+    Datasync {
+        /// Source (before) snapshot directory (`manifest.toml` + data).
+        source: PathBuf,
+
+        /// Target (after) snapshot directory (`manifest.toml` + data).
+        target: PathBuf,
+
+        /// Directory to write the migration bundle(s) into.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Migration project dir holding migrate.toml (default: the
+        /// current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Plan only tables whose qualified or bare name starts with
+        /// this prefix.
+        #[arg(long)]
+        table_prefix: Option<String>,
+    },
+
+    /// Convert a legacy complete CSV snapshot into validated Parquet.
+    ConvertCsv {
+        /// Legacy complete CSV snapshot file.
+        source_csv: PathBuf,
+
+        /// TOML description of the table.
+        #[arg(long)]
+        table: PathBuf,
+
+        /// Snapshot directory to write the Parquet and manifest into.
+        #[arg(short, long)]
+        dest: PathBuf,
+
+        /// Confirm the source CSV is a COMPLETE snapshot; without it
+        /// nothing is written.
+        #[arg(long)]
+        confirm_complete: bool,
+    },
+
     /// Interactive terminal UI for the offline (and, in later tasks, the
     /// live and migration) commands.
     Tui {
         /// Project directory the TUI resolves relative input paths
         /// against (default: the current directory).
         #[arg(long)]
+        project: Option<PathBuf>,
+    },
+}
+
+/// Subcommands of `migrate`.
+#[derive(Subcommand)]
+enum MigrateCommand {
+    /// Create migrate.toml, migrations/ and .gitignore in a new project.
+    Init {
+        /// Project directory (default: the current directory).
+        project: Option<PathBuf>,
+
+        /// Overwrite an existing migrate.toml.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Author a new schema migration file.
+    New {
+        /// Migration name (slugified into the file name).
+        name: String,
+
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Source (before) description dir; requires --from-target.
+        #[arg(long)]
+        from_source: Option<PathBuf>,
+
+        /// Target (after) description dir; requires --from-source.
+        #[arg(long)]
+        from_target: Option<PathBuf>,
+
+        /// Author identity; defaults to migrate.toml default_author.
+        #[arg(long)]
+        author: Option<String>,
+    },
+
+    /// Apply every pending migration in version order.
+    Up {
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Keep applying after a failed migration (the exit code still
+        /// reports the failures at the end).
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+
+    /// Roll back the last N applied migrations.
+    #[command(alias = "down")]
+    Rollback {
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Number of migrations to roll back (newest first).
+        #[arg(long, default_value_t = 1)]
+        steps: u32,
+    },
+
+    /// List applied/pending/drifted/missing migrations.
+    Status {
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Exit non-zero when anything is pending, drifted or missing.
+        #[arg(long)]
+        exit_code: bool,
+
+        /// Print nothing; only the exit code reflects the state.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+
+    /// Baseline a database's schema without stamping data bundles.
+    Load {
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Schema-only SQL script to execute first (e.g. a `diff`
+        /// output).
+        #[arg(long)]
+        schema: Option<PathBuf>,
+    },
+
+    /// List the append-only migration history and failed-run diagnostics.
+    History {
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
         project: Option<PathBuf>,
     },
 }
@@ -277,6 +424,91 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 )))
             }
         }
+        Command::Migrate { command } => match command {
+            MigrateCommand::Init { project, force } => migrate::run_init(InitArgs {
+                project: cwd_dir(project)?,
+                force,
+            }),
+            MigrateCommand::New {
+                name,
+                project,
+                from_source,
+                from_target,
+                author,
+            } => migrate::run_new(NewArgs {
+                project: cwd_dir(project)?,
+                name,
+                from_source,
+                from_target,
+                author,
+            }),
+            MigrateCommand::Up {
+                project,
+                continue_on_error,
+            } => {
+                tokio_runtime()?.block_on(migrate::run_up(UpArgs {
+                    project: cwd_dir(project)?,
+                    continue_on_error,
+                }))?;
+                Ok(())
+            }
+            MigrateCommand::Rollback { project, steps } => {
+                tokio_runtime()?.block_on(migrate::run_down(DownArgs {
+                    project: cwd_dir(project)?,
+                    steps,
+                }))?;
+                Ok(())
+            }
+            MigrateCommand::Status {
+                project,
+                exit_code,
+                quiet,
+            } => {
+                tokio_runtime()?.block_on(migrate::run_status(StatusArgs {
+                    project: cwd_dir(project)?,
+                    exit_code,
+                    quiet,
+                }))?;
+                Ok(())
+            }
+            MigrateCommand::Load { project, schema } => {
+                tokio_runtime()?.block_on(migrate::run_load(LoadArgs {
+                    project: cwd_dir(project)?,
+                    schema,
+                }))?;
+                Ok(())
+            }
+            MigrateCommand::History { project } => {
+                tokio_runtime()?.block_on(migrate::run_history(HistoryArgs {
+                    project: cwd_dir(project)?,
+                }))?;
+                Ok(())
+            }
+        },
+        Command::Datasync {
+            source,
+            target,
+            output,
+            project,
+            table_prefix,
+        } => migrate::run_datasync(DatasyncArgs {
+            source,
+            target,
+            output,
+            project: cwd_dir(project)?,
+            table_prefix,
+        }),
+        Command::ConvertCsv {
+            source_csv,
+            table,
+            dest,
+            confirm_complete,
+        } => migrate::run_convert_csv(ConvertCsvArgs {
+            source_csv,
+            table,
+            dest,
+            confirm_complete,
+        }),
         Command::Tui { project } => {
             // The TUI is a library call (never a subprocess); the runtime
             // is only needed for run_tui's async signature.
@@ -287,6 +519,16 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             tokio_runtime()?.block_on(crate::tui::run_tui(&dir))?;
             Ok(())
         }
+    }
+}
+
+/// Resolve an optional `-C PROJECT` argument, defaulting to the current
+/// directory.
+fn cwd_dir(project: Option<PathBuf>) -> Result<PathBuf, ToolError> {
+    match project {
+        Some(dir) => Ok(dir),
+        None => std::env::current_dir()
+            .map_err(|e| ToolError::Other(format!("cannot resolve the current directory: {e}"))),
     }
 }
 

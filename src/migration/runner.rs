@@ -43,11 +43,12 @@ use crate::migration::MigrationBundle;
 use crate::migration::config::MigrationConfig;
 use crate::migration::diagnostics;
 use crate::migration::file::{
-    bundle_checksum, hex_digest, parse_migration_filename, validate_relative,
+    bundle_checksum, hex_digest, parse_migration_filename, reject_sqlcmd, validate_relative,
 };
 use crate::migration::history::{HistoryEvent, append_history, failure_history_event};
 use crate::migration::repository::legacy_up_checksum;
 use crate::migration::tracker::record_applied;
+use crate::sql::split_go_batches;
 
 /// Upper bound of rows buffered while streaming one sidecar file.
 pub(crate) const READ_BATCH_ROWS: usize = 5000;
@@ -318,7 +319,6 @@ struct Preflight {
     table: String,
     manifest: BundleManifest,
     data_dir: PathBuf,
-    keys: Vec<String>,
     identity_needed: bool,
 }
 
@@ -443,7 +443,6 @@ async fn preflight(
         table,
         manifest,
         data_dir,
-        keys: policy.key_columns.clone(),
         identity_needed,
     })
 }
@@ -1007,4 +1006,436 @@ fn civil_from_days(days: i64) -> (i64, u64, u64) {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u64;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u64;
     (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+// ---------------------------------------------------------------------------
+// Schema-only migrations (no `.data` sidecars)
+// ---------------------------------------------------------------------------
+//
+// `migrate new` authors schema-only `.sql` files and legacy Python-era
+// projects hold schema-only files with no sidecars; the data runner above
+// requires a `.data` bundle, so these files run through the dedicated
+// schema path below. It shares the data runner's transaction + exclusive
+// application lock, tracker row and append-only history row.
+
+/// Fresh unique run id (for CLI-authored history rows such as baselines).
+pub fn new_run_id() -> String {
+    let (secs, nanos) = unix_now();
+    format_run_id(secs, nanos)
+}
+
+/// Current UTC time in history-row text form.
+pub fn utc_now_text() -> String {
+    format_timestamp(unix_now().0)
+}
+
+/// Current UTC migration version stamp `YYYYMMDD_HHMMSS` (authoring helper
+/// for `migrate new` and `datasync`).
+pub fn utc_version_now() -> String {
+    utc_version_from_unix(unix_now().0)
+}
+
+/// UTC migration version stamp `YYYYMMDD_HHMMSS` of a Unix timestamp.
+/// Callers may offset the seconds to keep multi-bundle versions unique and
+/// ordered.
+pub fn utc_version_from_unix(secs: u64) -> String {
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{year:04}{month:02}{day:02}_{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Apply one SCHEMA-only migration file (a bundle with no `.data`
+/// sidecars) inside a single transaction under the same exclusive
+/// application lock as the data runner.
+///
+/// Phase naming (documented decision): the schema path reuses the data
+/// runner's contract where the phases coincide — `preflight` (bundle kind,
+/// engine, SQLCMD and rerun checks), `lock`, `update` (script batch
+/// execution: the schema analogue of the data runner's first write phase),
+/// `tracker`, `history`, `commit`. A data bundle routed here is refused at
+/// preflight before any DB write.
+pub async fn apply_schema_up(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+) -> Result<AttemptReport, MigrationFailure> {
+    let (secs, nanos) = unix_now();
+    let mut ctx = RunContext {
+        run_id: format_run_id(secs, nanos),
+        version: String::new(),
+        started_at: format_timestamp(secs),
+        table: String::new(),
+        counts: Counts::default(),
+        identity_insert_on: false,
+        in_transaction: false,
+    };
+
+    match bundle_version(bundle) {
+        Ok(version) => ctx.version = version,
+        Err(source) => {
+            return Err(schema_failure(session, ctx, "up", "preflight", source).await);
+        }
+    }
+
+    match run_schema_up(session, bundle, cfg, &mut ctx).await {
+        Ok(()) => Ok(AttemptReport {
+            run_id: ctx.run_id,
+            version: ctx.version,
+            direction: "up".to_string(),
+            started_at: ctx.started_at,
+            finished_at: format_timestamp(unix_now().0),
+            phase: "commit".to_string(),
+            counts: ctx.counts,
+            error_category: None,
+        }),
+        Err((phase, source)) => Err(schema_failure(session, ctx, "up", &phase, source).await),
+    }
+}
+
+/// Apply one SCHEMA-only migration as a tool-managed run of the project
+/// at `project`; on failure this writes the redacted local diagnostic to
+/// `{project}/_diagnostics/<run-id>.json` and the concise `failed` history
+/// row, exactly like [`apply_up_in_project`].
+pub async fn apply_schema_up_in_project(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_schema_up(session, bundle, cfg).await {
+        Ok(report) => return Ok(report),
+        Err(failure) => failure,
+    };
+    let event = failure_history_event(bundle, cfg, &failure.report);
+    diagnostics::record_failure(
+        project,
+        session,
+        &event,
+        &failure.report,
+        &failure.source.to_string(),
+    )
+    .await;
+    Err(failure)
+}
+
+/// Roll one SCHEMA-only migration file back (down) inside a single
+/// transaction under the same exclusive application lock.
+///
+/// Refused at `preflight` (no DB writes, tracker row untouched) when the
+/// file has no `-- migrate:down` section: an unprovable automatic down is
+/// never guessed. Phase naming mirrors [`apply_schema_up`] plus the data
+/// runner's `tracker` row removal (the tracker row, never a data row).
+pub async fn apply_schema_down(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+) -> Result<AttemptReport, MigrationFailure> {
+    let (secs, nanos) = unix_now();
+    let mut ctx = RunContext {
+        run_id: format_run_id(secs, nanos),
+        version: String::new(),
+        started_at: format_timestamp(secs),
+        table: String::new(),
+        counts: Counts::default(),
+        identity_insert_on: false,
+        in_transaction: false,
+    };
+
+    match bundle_version(bundle) {
+        Ok(version) => ctx.version = version,
+        Err(source) => {
+            return Err(schema_failure(session, ctx, "down", "preflight", source).await);
+        }
+    }
+
+    match run_schema_down(session, bundle, cfg, &mut ctx).await {
+        Ok(()) => Ok(AttemptReport {
+            run_id: ctx.run_id,
+            version: ctx.version,
+            direction: "down".to_string(),
+            started_at: ctx.started_at,
+            finished_at: format_timestamp(unix_now().0),
+            phase: "commit".to_string(),
+            counts: ctx.counts,
+            error_category: None,
+        }),
+        Err((phase, source)) => Err(schema_failure(session, ctx, "down", &phase, source).await),
+    }
+}
+
+/// Roll one SCHEMA-only migration back as a tool-managed run of the
+/// project at `project`; on failure this writes the redacted local
+/// diagnostic and the concise `failed` history row, exactly like
+/// [`apply_down_in_project`].
+pub async fn apply_schema_down_in_project(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_schema_down(session, bundle, cfg).await {
+        Ok(report) => return Ok(report),
+        Err(failure) => failure,
+    };
+    let event = failure_history_event(bundle, cfg, &failure.report);
+    diagnostics::record_failure(
+        project,
+        session,
+        &event,
+        &failure.report,
+        &failure.source.to_string(),
+    )
+    .await;
+    Err(failure)
+}
+
+/// Shared preflight of the schema path: no writes, so any refusal leaves
+/// the session and the database untouched.
+async fn schema_preflight(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    version: &str,
+) -> Result<(), ToolError> {
+    // Only sidecar-free files take this path; data bundles belong to the
+    // data runner (their rows are staged from `.data`, never from SQL).
+    if !bundle.sidecars.is_empty() {
+        return Err(ToolError::Validation(
+            "schema runner refuses a bundle with .data sidecars; use the data runner".into(),
+        ));
+    }
+    // SQLCMD-only syntax never runs through this runner; legacy files skip
+    // the format-2 checks in `read_migration`, so re-check here.
+    reject_sqlcmd(&bundle.up_sql)?;
+    if let Some(down_sql) = &bundle.down_sql {
+        reject_sqlcmd(down_sql)?;
+    }
+    // Engine: SQL Server 2017 (compatibility level 140) only.
+    match cfg.engine {
+        Engine::SqlServer {
+            compatibility_level: 140,
+        } => {}
+        Engine::SqlServer {
+            compatibility_level,
+        } => {
+            return Err(ToolError::EngineMismatch(format!(
+                "config engine compatibility level {compatibility_level} is not the live target 140"
+            )));
+        }
+    }
+    // Rerun of an applied version is refused before any write.
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    validate_name("tracking table", &tracking)?;
+    let applied = session
+        .query(
+            &format!("SELECT 1 FROM {tracking} WHERE version = @P1"),
+            &[DbValue::Text(version.to_string())],
+        )
+        .await?;
+    if !applied.is_empty() {
+        return Err(ToolError::Validation(format!(
+            "migration {version} is already applied; rerun refused"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_schema_up(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    ctx: &mut RunContext,
+) -> Result<(), (String, ToolError)> {
+    // ---- preflight (no writes) ----
+    schema_preflight(session, bundle, cfg, &ctx.version)
+        .await
+        .map_err(|source| ("preflight".to_string(), source))?;
+
+    // ---- lock: one transaction, one exclusive application lock ----
+    session
+        .begin()
+        .await
+        .map_err(|source| ("lock".to_string(), source))?;
+    ctx.in_transaction = true;
+    acquire_applock(session)
+        .await
+        .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- update: the script, batch by batch (GO splitting) ----
+    execute_script_batches(session, &bundle.up_sql)
+        .await
+        .map_err(|source| ("update".to_string(), source))?;
+
+    // ---- tracker: the applied-state row ----
+    record_applied(session, bundle)
+        .await
+        .map_err(|source| ("tracker".to_string(), source))?;
+
+    // ---- history: one append-only success row ----
+    append_history(session, &success_history_event(bundle, cfg, ctx))
+        .await
+        .map_err(|source| ("history".to_string(), source))?;
+
+    // ---- commit ----
+    session
+        .commit()
+        .await
+        .map_err(|source| ("commit".to_string(), source))?;
+    ctx.in_transaction = false;
+    Ok(())
+}
+
+async fn run_schema_down(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    ctx: &mut RunContext,
+) -> Result<(), (String, ToolError)> {
+    // ---- preflight: same checks, minus the rerun rule ----
+    if !bundle.sidecars.is_empty() {
+        return Err((
+            "preflight".to_string(),
+            ToolError::Validation(
+                "schema runner refuses a bundle with .data sidecars; use the data runner".into(),
+            ),
+        ));
+    }
+    let down_sql = bundle.down_sql.clone().ok_or_else(|| {
+        (
+            "preflight".to_string(),
+            ToolError::Validation(
+                "schema migration has no down section; automatic down refused".into(),
+            ),
+        )
+    })?;
+    reject_sqlcmd(&down_sql).map_err(|source| ("preflight".to_string(), source))?;
+    match cfg.engine {
+        Engine::SqlServer {
+            compatibility_level: 140,
+        } => {}
+        Engine::SqlServer {
+            compatibility_level,
+        } => {
+            return Err((
+                "preflight".to_string(),
+                ToolError::EngineMismatch(format!(
+                    "config engine compatibility level {compatibility_level} is not the live target 140"
+                )),
+            ));
+        }
+    }
+
+    // ---- lock ----
+    session
+        .begin()
+        .await
+        .map_err(|source| ("lock".to_string(), source))?;
+    ctx.in_transaction = true;
+    acquire_applock(session)
+        .await
+        .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- update: the down script, batch by batch ----
+    execute_script_batches(session, &down_sql)
+        .await
+        .map_err(|source| ("update".to_string(), source))?;
+
+    // ---- tracker: remove the applied-state row (never a data row) ----
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    validate_name("tracking table", &tracking).map_err(|source| ("tracker".to_string(), source))?;
+    session
+        .execute(
+            &format!("DELETE FROM {tracking} WHERE version = @P1"),
+            &[DbValue::Text(ctx.version.clone())],
+        )
+        .await
+        .map_err(|source| ("tracker".to_string(), source))?;
+
+    // ---- history: one append-only down row ----
+    append_history(session, &schema_down_history_event(bundle, cfg, ctx))
+        .await
+        .map_err(|source| ("history".to_string(), source))?;
+
+    // ---- commit ----
+    session
+        .commit()
+        .await
+        .map_err(|source| ("commit".to_string(), source))?;
+    ctx.in_transaction = false;
+    Ok(())
+}
+
+/// Execute one script section batch by batch (`GO` splitting); a section
+/// that is empty after trimming executes nothing.
+async fn execute_script_batches(
+    session: &mut impl DbSession,
+    script: &str,
+) -> Result<(), ToolError> {
+    for batch in split_go_batches(script)? {
+        if !batch.sql.trim().is_empty() {
+            session.execute(&batch.sql, &[]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort transaction rollback, then the failure report (schema
+/// path). `IDENTITY_INSERT` is never touched here, so only the open
+/// transaction needs restoring.
+async fn schema_failure(
+    session: &mut impl DbSession,
+    mut ctx: RunContext,
+    direction: &str,
+    phase: &str,
+    source: ToolError,
+) -> MigrationFailure {
+    if ctx.in_transaction {
+        let _ = session.rollback().await;
+        ctx.in_transaction = false;
+    }
+    MigrationFailure {
+        report: AttemptReport {
+            run_id: ctx.run_id,
+            version: ctx.version,
+            direction: direction.to_string(),
+            started_at: ctx.started_at,
+            finished_at: format_timestamp(unix_now().0),
+            phase: phase.to_string(),
+            counts: ctx.counts,
+            error_category: Some(error_category(&source)),
+        },
+        source,
+    }
+}
+
+/// The append-only down history row of one schema rollback.
+fn schema_down_history_event(
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    ctx: &RunContext,
+) -> HistoryEvent {
+    let checksum_kind = if bundle.checksum == legacy_up_checksum(bundle) {
+        "legacy-up"
+    } else {
+        "bundle-sha256"
+    };
+    HistoryEvent {
+        run_id: ctx.run_id.clone(),
+        version: ctx.version.clone(),
+        direction: "down".to_string(),
+        outcome: "succeeded".to_string(),
+        author: cfg.default_author.clone(),
+        started_at: ctx.started_at.clone(),
+        finished_at: format_timestamp(unix_now().0),
+        checksum_kind: checksum_kind.to_string(),
+        checksum: bundle.checksum.clone(),
+        inserted: 0,
+        updated: 0,
+        soft_deleted: 0,
+    }
 }

@@ -129,6 +129,14 @@ pub async fn run_restore(desc_dir: &Path, strict: bool) -> Result<RestoreReport,
 // Connection handling
 // ---------------------------------------------------------------------------
 
+/// True when a non-empty `DATABASE_CONNECTION` is configured, after
+/// best-effort `.env` loading. Read-only check; the value itself never
+/// leaves this function.
+pub(crate) fn connection_configured() -> bool {
+    let _ = dotenvy::dotenv();
+    env::var("DATABASE_CONNECTION").is_ok_and(|value| !value.trim().is_empty())
+}
+
 /// Connect to SQL Server using `DATABASE_CONNECTION`.
 ///
 /// `.env` is loaded best-effort first (a missing or unreadable `.env` is
@@ -151,7 +159,9 @@ pub async fn run_restore(desc_dir: &Path, strict: bool) -> Result<RestoreReport,
 /// returned [`SqlServerSession`] connects straight into that database.
 /// The second return value is the effective database name (for
 /// [`BackupOptions::db_name`]).
-async fn session_from_env(db_name: Option<&str>) -> Result<(SqlServerSession, String), ToolError> {
+pub(crate) async fn session_from_env(
+    db_name: Option<&str>,
+) -> Result<(SqlServerSession, String), ToolError> {
     // Best effort: a missing or unreadable .env simply falls back to the
     // environment; only a *parse* failure is remembered. The error value is
     // deliberately dropped: its Display echoes the raw .env line.

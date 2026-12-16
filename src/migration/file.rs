@@ -7,7 +7,7 @@
 //! and SQLCMD-only syntax (`:r`, `$(var)`) in bundle SQL is rejected.
 
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -301,4 +301,109 @@ fn read_format_two(
         checksum,
         sidecars,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Authoring (`migrate new`)
+// ---------------------------------------------------------------------------
+
+/// Author a new SCHEMA-only migration file `<version>_<slug>.sql` in
+/// `root`, published atomically (temp file + rename).
+///
+/// Intentional format decision: authored schema files use the legacy
+/// section format (checksum = SHA-256 of the trimmed up section, no
+/// `migration-format: 2` header), because a format-2 header requires a
+/// `data-bundle` manifest and is reserved for tool-written data bundles.
+/// The header comments still carry the audit fields: `-- version:` MUST
+/// equal the file-name timestamp and `-- author:` is the configured
+/// author identity.
+///
+/// Fails closed when: the version is not an `YYYYMMDD_HHMMSS` stamp; the
+/// slug is not a safe lowercase token; the author is empty; the up or
+/// down section embeds SQLCMD-only syntax or a `-- migrate:*` marker; or
+/// `root` already holds a migration with the same version.
+pub fn write_schema_migration(
+    root: &Path,
+    version: &str,
+    slug: &str,
+    author: &str,
+    up_sql: &str,
+    down_sql: &str,
+) -> Result<PathBuf, ToolError> {
+    // Version must be the file-name timestamp pattern.
+    let bytes = version.as_bytes();
+    let valid = bytes.len() == 15
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'_'
+        && bytes[9..].iter().all(u8::is_ascii_digit);
+    if !valid {
+        return Err(ToolError::Validation(format!(
+            "migration version must be YYYYMMDD_HHMMSS: {version}"
+        )));
+    }
+    if slug.is_empty()
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(ToolError::Validation(format!(
+            "migration slug must be lowercase [a-z0-9_]: {slug}"
+        )));
+    }
+    if author.trim().is_empty() {
+        return Err(ToolError::Validation(
+            "migration author must not be empty".into(),
+        ));
+    }
+
+    // Embedded section markers would corrupt the file's own structure.
+    for (label, section) in [("up", up_sql), ("down", down_sql)] {
+        reject_sqlcmd(section)?;
+        if section
+            .lines()
+            .any(|line| is_marker(line, "migrate:up") || is_marker(line, "migrate:down"))
+        {
+            return Err(ToolError::Validation(format!(
+                "the {label} section embeds a -- migrate:* marker"
+            )));
+        }
+    }
+
+    fs::create_dir_all(root)?;
+
+    // Duplicate versions are rejected up front.
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && let Some((existing, _)) = parse_migration_filename(name)
+            && existing == version
+        {
+            return Err(ToolError::Validation(format!(
+                "duplicate migration version {version} already exists in {}",
+                root.display()
+            )));
+        }
+    }
+
+    let mut text = String::new();
+    text.push_str("-- Migration authored by tsql-util (`migrate new`).\n");
+    text.push_str(&format!("-- version: {version}\n"));
+    text.push_str(&format!("-- author: {}\n", author.trim()));
+    text.push_str("-- engine: sqlserver\n-- kind: schema\n");
+    text.push_str("-- rollback: author the down section by hand (empty until then)\n");
+    text.push_str("\n-- migrate:up\n");
+    text.push_str(up_sql.trim());
+    text.push_str("\n\n-- migrate:down\n");
+    text.push_str(down_sql.trim());
+    text.push('\n');
+
+    // Defensive: the authored file must never contain SQLCMD-only syntax.
+    reject_sqlcmd(&text)?;
+
+    let name = format!("{version}_{slug}.sql");
+    let tmp = root.join(format!("{name}.tmp"));
+    fs::write(&tmp, &text)?;
+    let path = root.join(&name);
+    fs::rename(&tmp, &path)?;
+    Ok(path)
 }

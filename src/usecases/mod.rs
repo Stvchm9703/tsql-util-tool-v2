@@ -4,4 +4,5 @@
 //! interface duplicates core logic.
 
 pub mod live;
+pub mod migrate;
 pub mod offline;
