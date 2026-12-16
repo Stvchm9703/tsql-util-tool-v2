@@ -1264,6 +1264,14 @@ fn expand_view_columns(set: &mut DescriptionSet, rank: &HashMap<String, usize>) 
     }
 }
 
+/// Run the offline view-provenance resolver over a description set whose
+/// views already carry raw server bodies (catalog extraction), so
+/// alias-expanded view columns and their sources are recorded.
+pub(crate) fn resolve_view_provenance(set: &mut DescriptionSet) {
+    let rank = rank_objects(set);
+    expand_view_columns(set, &rank);
+}
+
 /// Resolve one view's SELECT list into ordered columns with provenance. If the
 /// body cannot be parsed, the view keeps its verbatim body and empty columns
 /// (never invented).
