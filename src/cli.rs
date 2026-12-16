@@ -168,12 +168,19 @@ enum Command {
         /// also the number of database connections opened.
         #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
         jobs: usize,
+
+        /// After a successful backup, pack the output directory into a
+        /// verified <output>.7z archive and remove the directory.
+        #[arg(long)]
+        archive: bool,
     },
 
     /// Recreate the objects of a description directory in the live
-    /// database, in dependency order.
+    /// database, in dependency order; the source may also be a `.7z`
+    /// backup archive (extracted to a temp dir).
     Restore {
-        /// Description directory (as produced by `backup` or `parse`).
+        /// Description directory (as produced by `backup` or `parse`) or
+        /// a `.7z` backup archive.
         desc_dir: PathBuf,
 
         /// Abort at the first failing object instead of collecting
@@ -181,9 +188,7 @@ enum Command {
         #[arg(long)]
         strict: bool,
 
-        /// Skip loading table data from the backup's Parquet snapshots
-        /// (accepted now; data loading arrives with a later update and
-        /// has no effect until then).
+        /// Skip loading table data from the backup's Parquet snapshots.
         #[arg(long)]
         skip_data: bool,
 
@@ -224,8 +229,7 @@ enum Command {
         table_prefix: Option<String>,
 
         /// Parallel workers, 1 to max(1, 75% of this machine's logical
-        /// cores); default 4 capped by that max (planning stays
-        /// sequential for now).
+        /// cores); default 4 capped by that max.
         #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
         jobs: usize,
     },
@@ -427,6 +431,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             skip_data,
             emit_sql,
             jobs,
+            archive,
         } => {
             let args = live::BackupArgs {
                 output,
@@ -435,6 +440,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 skip_data,
                 emit_sql,
                 jobs,
+                archive,
             };
             tokio_runtime()?.block_on(live::run_backup(args))?;
             Ok(())

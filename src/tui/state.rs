@@ -1612,6 +1612,9 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         // The TUI form has no worker-count input yet; the default
         // worker limit applies (behavior stays sequential for now).
         jobs: crate::usecases::parallel::default_jobs(),
+        // The TUI form has no archive toggle; TUI backups stay
+        // unarchived (the CLI's `--archive` packs them).
+        archive: false,
     };
     Ok((
         Screen::BackupProgress { summary: None },

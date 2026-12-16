@@ -45,10 +45,14 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process;
 
+use crate::archive::{self, ArchiveSummary};
 use crate::backup::{BackupOptions, backup_database};
 use crate::data::SnapshotManifest;
+use crate::data::snapshot::sha256_file;
 use crate::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
 use crate::description::{DescriptionSet, TypeDescription, read_description};
 use crate::error::ToolError;
@@ -71,6 +75,9 @@ pub struct BackupArgs {
     /// Number of parallel workers (also the number of database sessions
     /// opened for the run).
     pub jobs: usize,
+    /// After a successful backup, pack the output directory into a
+    /// verified `<output>.7z` archive and remove the directory.
+    pub archive: bool,
 }
 
 /// Back up the live database behind `DATABASE_CONNECTION` (or
@@ -86,7 +93,25 @@ pub struct BackupArgs {
 /// credentials, an unreadable catalog object, a table that could not be
 /// dumped — returns an [`Err`] and no success line is printed, so the
 /// caller exits non-zero without any credential in the error text.
+///
+/// With `opts.archive` the finished backup directory is packed into
+/// `<output>.7z` (refused up front, before connecting, when that file
+/// already exists) and verified by unpacking it into a temp dir; only
+/// then is the directory removed. A packing or verification failure
+/// keeps the backup directory and removes the partial archive.
 pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError> {
+    // `--archive`: refuse before connecting when `<output>.7z` already
+    // exists (pack_dir refuses too, but only after the backup ran, so
+    // this check keeps the database out of a doomed run).
+    let archive_path = opts.archive.then(|| archive_path_for(&opts.output));
+    if let Some(path) = &archive_path {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(ToolError::Validation(format!(
+                "archive already exists: {}",
+                path.display()
+            )));
+        }
+    }
     // `jobs` sessions are opened before any work; if any of them fails
     // to open the command aborts with no partial backup on disk.
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), opts.jobs).await?;
@@ -99,6 +124,9 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
     };
     let manifest = backup_database(&mut sessions, &opts.output, &backup_opts).await?;
     print_backup_summary(&opts.output, &manifest)?;
+    if let Some(path) = &archive_path {
+        archive_backup_dir(&opts.output, &manifest, path)?;
+    }
     Ok(manifest)
 }
 
@@ -117,13 +145,46 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
 /// any work (a failure to open any of them aborts with no partial
 /// restore); the object phase is sequential on the first session, and the
 /// data phase loads tables concurrently, one session per table.
+///
+/// `desc_dir` may also be a `.7z` backup archive (see `backup
+/// --archive`): it is unpacked into a fresh temp directory first
+/// (`extracted N files from <archive>`) and the restore then runs from
+/// that directory exactly as for a plain one; the temp directory is
+/// removed on success and on failure alike. Detection lives here (not
+/// in the CLI) so the TUI inherits it.
 pub async fn run_restore(
     desc_dir: &Path,
     jobs: usize,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport, ToolError> {
+    if archive::is_7z_archive(desc_dir) {
+        let guard = TempDirGuard::create("tsql-util-restore-extract")?;
+        let summary = archive::unpack(desc_dir, guard.path())?;
+        println!(
+            "extracted {} files from {}",
+            summary.files,
+            desc_dir.display()
+        );
+        return restore_from_dir(guard.path(), jobs, opts).await;
+    }
+    restore_from_dir(desc_dir, jobs, opts).await
+}
+
+/// Open the sessions and run the restore from a plain description
+/// directory, printing the object and data reports.
+async fn restore_from_dir(
+    dir: &Path,
+    jobs: usize,
+    opts: &RestoreOptions,
+) -> Result<RestoreReport, ToolError> {
     let (mut sessions, _) = sessions_from_env(None, jobs).await?;
-    let report = restore_descriptions(&mut sessions, desc_dir, opts).await?;
+    let report = restore_descriptions(&mut sessions, dir, opts).await?;
+    print_restore_report(&report);
+    Ok(report)
+}
+
+/// Print the object and data-load reports of a finished restore run.
+fn print_restore_report(report: &RestoreReport) {
     println!(
         "created {} objects, {} failed",
         report.created.len(),
@@ -151,7 +212,169 @@ pub async fn run_restore(
             println!("  failed {name}: {err}");
         }
     }
-    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Backup archiving and archive extraction
+// ---------------------------------------------------------------------------
+
+/// Archive path for a backup output: `.7z` appended to the OUTPUT path
+/// as given (`out` -> `out.7z`).
+fn archive_path_for(output: &Path) -> PathBuf {
+    let mut os = output.as_os_str().to_os_string();
+    os.push(".7z");
+    PathBuf::from(os)
+}
+
+/// Pack the finished backup directory `output` into `archive_path` and
+/// verify the archive by unpacking it into a fresh temp dir and
+/// comparing file count, total bytes and every manifest sha256 against
+/// the unpacked Parquet files. Only after full verification is the
+/// backup directory removed and `archived N files (B bytes) to
+/// <archive>` printed; a packing or verification failure keeps the
+/// directory and removes the partial or unverified archive.
+fn archive_backup_dir(
+    output: &Path,
+    manifest: &SnapshotManifest,
+    archive_path: &Path,
+) -> Result<(), ToolError> {
+    let packed = match archive::pack_dir(output, archive_path) {
+        Ok(packed) => packed,
+        Err(e) => {
+            remove_partial_archive(archive_path);
+            return Err(e);
+        }
+    };
+    if let Err(e) = verify_packed_archive(archive_path, manifest, packed) {
+        remove_partial_archive(archive_path);
+        return Err(e);
+    }
+    // Verified: the archive is the durable copy now, so the directory
+    // is only removed after verification passed.
+    fs::remove_dir_all(output)?;
+    println!(
+        "archived {} files ({} bytes) to {}",
+        packed.files,
+        packed.bytes,
+        archive_path.display()
+    );
+    Ok(())
+}
+
+/// Unpack `archive_path` into a fresh temp dir and verify the unpacked
+/// tree against the backup (the temp dir is always removed).
+fn verify_packed_archive(
+    archive_path: &Path,
+    manifest: &SnapshotManifest,
+    packed: ArchiveSummary,
+) -> Result<(), ToolError> {
+    let guard = TempDirGuard::create("tsql-util-archive-verify")?;
+    archive::unpack(archive_path, guard.path())?;
+    verify_unpacked_backup(guard.path(), manifest, packed)
+}
+
+/// Best-effort removal of a partial or unverified archive: the final
+/// path plus pack_dir's `.tmp` working file.
+fn remove_partial_archive(archive_path: &Path) {
+    let _ = fs::remove_file(archive_path);
+    let mut os = archive_path.as_os_str().to_os_string();
+    os.push(".tmp");
+    let _ = fs::remove_file(PathBuf::from(os));
+}
+
+/// Verify that a directory unpacked from a backup archive matches the
+/// backup it was packed from: same regular-file count and total byte
+/// count as `packed`, and every manifest entry's data file present with
+/// the recorded SHA-256. With `--skip-data` the manifest lists no
+/// tables, so verification reduces to the count/byte comparison.
+fn verify_unpacked_backup(
+    unpacked: &Path,
+    manifest: &SnapshotManifest,
+    packed: ArchiveSummary,
+) -> Result<(), ToolError> {
+    let (files, bytes) = dir_stats(unpacked)?;
+    if files != packed.files || bytes != packed.bytes {
+        return Err(ToolError::Validation(format!(
+            "archive verify failed: expected {} files ({} bytes), found {} files ({} bytes)",
+            packed.files, packed.bytes, files, bytes
+        )));
+    }
+    for table in &manifest.tables {
+        let digest = sha256_file(&unpacked.join(&table.path))?;
+        if !digest.eq_ignore_ascii_case(&table.sha256) {
+            return Err(ToolError::Validation(format!(
+                "archive verify failed: {} sha256 mismatch (expected {}, computed {})",
+                table.table, table.sha256, digest
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Recursive regular-file count and total byte count under `dir`.
+fn dir_stats(dir: &Path) -> Result<(u64, u64), ToolError> {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+            } else {
+                files += 1;
+                bytes += entry.metadata()?.len();
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// A fresh, uniquely named empty directory under `std::env::temp_dir()`
+/// that is removed (best-effort, recursively) when the guard is
+/// dropped. Used for archive verification and `.7z` restore
+/// extraction, so the temp dir goes away on success and on every
+/// failure path alike.
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> Result<Self, ToolError> {
+        Ok(TempDirGuard {
+            path: unique_temp_dir(prefix)?,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Create a fresh, uniquely named (and empty) directory under
+/// `std::env::temp_dir()`. Uniqueness comes from `create_dir` refusing
+/// an existing path; the attempt counter also covers leftovers from an
+/// earlier run that reused the same process id.
+fn unique_temp_dir(prefix: &str) -> Result<PathBuf, ToolError> {
+    let base = env::temp_dir();
+    for attempt in 0..u32::MAX {
+        let candidate = base.join(format!("{prefix}-{}-{attempt}", process::id()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ToolError::Validation(
+        "could not create a unique temporary directory".into(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -440,5 +663,76 @@ mod tests {
     fn missing_key_is_none() {
         assert_eq!(lenient("OTHER=x\n# DATABASE_CONNECTION=y\n"), None);
         assert_eq!(lenient(""), None);
+    }
+}
+
+#[cfg(test)]
+mod archive_verify_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use crate::archive;
+    use crate::data::SnapshotManifest;
+    use crate::data::manifest::{SnapshotFormat, SnapshotMode, TableSnapshot};
+    use crate::data::snapshot::sha256_file;
+
+    use super::{TempDirGuard, verify_unpacked_backup};
+
+    /// Write a synthetic backup-shaped directory — `manifest.toml` plus
+    /// `data/dbo.demo.parquet` whose manifest entry records the file's
+    /// real sha256 — and return the backup's in-memory manifest.
+    fn synthetic_backup(dir: &Path) -> SnapshotManifest {
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let rel = "data/dbo.demo.parquet";
+        let data_path = dir.join(rel);
+        // Not real Parquet: verification only digests bytes.
+        fs::write(&data_path, b"PAR1\x00\x01payload\x02").unwrap();
+        let digest = sha256_file(&data_path).unwrap();
+        let manifest = SnapshotManifest {
+            snapshot_format_version: 1,
+            engine: "sqlserver".into(),
+            dialect: "tsql".into(),
+            tables: vec![TableSnapshot {
+                table: "dbo.demo".into(),
+                mode: SnapshotMode::Complete,
+                format: SnapshotFormat::Parquet,
+                path: rel.into(),
+                row_count: 1,
+                sha256: digest,
+                provenance: None,
+            }],
+        };
+        let manifest_text = toml::to_string(&manifest).unwrap();
+        fs::write(dir.join("manifest.toml"), manifest_text).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn archive_verify_roundtrip() {
+        let backup = TempDirGuard::create("tsql-util-test-src").unwrap();
+        let work = TempDirGuard::create("tsql-util-test-arch").unwrap();
+        let manifest = synthetic_backup(backup.path());
+        let archive_path = work.path().join("backup.7z");
+        let packed = archive::pack_dir(backup.path(), &archive_path).unwrap();
+
+        // A faithful unpack verifies.
+        let unpacked = TempDirGuard::create("tsql-util-test-out").unwrap();
+        archive::unpack(&archive_path, unpacked.path()).unwrap();
+        assert!(verify_unpacked_backup(unpacked.path(), &manifest, packed).is_ok());
+
+        // One corrupted byte in the unpacked data file (same length, so
+        // the byte count still matches) fails the digest check.
+        let data = unpacked.path().join("data/dbo.demo.parquet");
+        let mut bytes = fs::read(&data).unwrap();
+        bytes[3] ^= 0xff;
+        fs::write(&data, bytes).unwrap();
+        assert!(verify_unpacked_backup(unpacked.path(), &manifest, packed).is_err());
+
+        // A corrupted manifest digest fails against a faithful unpack.
+        let faithful = TempDirGuard::create("tsql-util-test-out2").unwrap();
+        archive::unpack(&archive_path, faithful.path()).unwrap();
+        let mut bad = manifest.clone();
+        bad.tables[0].sha256 = "0".repeat(64);
+        assert!(verify_unpacked_backup(faithful.path(), &bad, packed).is_err());
     }
 }
