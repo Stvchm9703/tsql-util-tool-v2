@@ -103,3 +103,8 @@ tasks:
     file: docs/tasks/T3/P8-A_migration_authoring_datasync_and_migrate_cli.mdx
     completed: 2026-12-16
     commit: eca0737
+  - id: T4-P4A
+    title: "TUI migration authoring, history and guarded execution"
+    file: docs/tasks/T4/P4-A_tui_migration_authoring_history_and_guarded_execution.mdx
+    completed: 2026-12-16
+    commit: f42ad30
