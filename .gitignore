@@ -3,3 +3,7 @@
 
 .codegraph/
 .tokensave/
+
+# gnerated
+snapshots/
+.env

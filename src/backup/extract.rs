@@ -230,7 +230,11 @@ pub async fn extract_descriptions(
     for r in &rows {
         let schema = cat::row_text(r, "schema_name").unwrap_or_default();
         let name = cat::row_text(r, "object_name").unwrap_or_default();
-        let kind = cat::row_text(r, "object_kind").unwrap_or_default();
+        // sys.objects.type is char(2): single-letter kinds arrive as "P ", "V ".
+        let kind = cat::row_text(r, "object_kind")
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
         let body = cat::row_text(r, "body").ok_or_else(|| {
             ToolError::Unsupported(format!(
                 "module {schema}.{name}: no SQL definition returned by the server"
@@ -261,7 +265,7 @@ pub async fn extract_descriptions(
             }),
             other => {
                 return Err(ToolError::Unsupported(format!(
-                    "module {schema}.{name}: unsupported object kind {other}"
+                    "module {schema}.{name}: unsupported object kind {other:?}"
                 )));
             }
         }

@@ -38,6 +38,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures::{Stream, StreamExt};
 use parquet::arrow::ArrowWriter;
+use tracing_indicatif::span_ext::IndicatifSpanExt;
 use sha2::{Digest, Sha256};
 
 use crate::db::{DbRow, DbValue};
@@ -194,12 +195,18 @@ fn cells_to_array(kind: ColKind, rows: &[Vec<Option<Cell>>], i: usize) -> ArrayR
 /// row count and the SHA-256 hex digest of the written file; the caller
 /// renames the temp file only after this succeeds, so a half-written file
 /// is never published under its final name.
+#[tracing::instrument(level = "info", skip_all, fields(table = table_label))]
 pub(crate) async fn write_table_parquet<'a>(
     table_label: &str,
     columns: &[String],
     tmp_path: &Path,
     stream: &mut Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>>,
 ) -> Result<(u64, String), ToolError> {
+    // Progress: one bar per table, counting streamed rows. The total row
+    // count is not known up front, so this stays a spinner until done.
+    let span = tracing::Span::current();
+    span.pb_set_message(table_label);
+    span.pb_set_style(&crate::progress::rows_style());
     let mut file_opt: Option<File> = Some(File::create(tmp_path)?);
     let mut kinds: Vec<Option<ColKind>> = vec![None; columns.len()];
     let mut schema: Option<SchemaRef> = None;
@@ -269,6 +276,7 @@ pub(crate) async fn write_table_parquet<'a>(
                 &kinds,
                 &pending,
             )?;
+            span.pb_inc(pending.len() as u64);
             pending.clear();
         }
     }

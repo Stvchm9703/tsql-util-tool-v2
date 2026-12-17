@@ -10,6 +10,7 @@ pub mod diff;
 pub mod error;
 pub mod migration;
 pub mod prisma;
+pub mod progress;
 pub mod restore;
 pub mod sql;
 pub mod template;

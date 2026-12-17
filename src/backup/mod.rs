@@ -16,6 +16,7 @@ use crate::db::DbSession;
 use crate::description::{DescriptionSet, Engine, write_description};
 use crate::error::ToolError;
 use crate::sql::format::format_sql_or_original;
+use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 pub use extract::extract_descriptions;
 
@@ -70,7 +71,13 @@ pub async fn backup_database<S: DbSession>(
         ));
     };
     fs::create_dir_all(dest)?;
-    let set = extract_descriptions(&mut *catalog).await?;
+    let catalog_span = tracing::info_span!("extract_catalog");
+    catalog_span.pb_set_style(&crate::progress::rows_style());
+    catalog_span.pb_set_message("reading catalog");
+    let set = {
+        let _guard = catalog_span.enter();
+        extract_descriptions(&mut *catalog).await?
+    };
     // The description tree is the canonical record; raw SQL bodies are kept
     // byte-for-byte by the writer.
     write_description(dest, &set)?;
@@ -110,7 +117,11 @@ pub async fn backup_database<S: DbSession>(
         .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
         .map(|t| {
             let label = format!("{}.{}", t.schema, t.name);
-            let rel = format!("data/{label}.parquet");
+            let rel = format!(
+                "data/{}.{}.parquet",
+                crate::description::safe_file_component(&t.schema),
+                crate::description::safe_file_component(&t.name)
+            );
             let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
             TableTask {
                 sql: select_sql(&t.schema, &t.name, &columns),
@@ -141,10 +152,17 @@ pub async fn backup_database<S: DbSession>(
     // NOTE (unchanged guarantee): parallel connections give no single
     // point-in-time snapshot; neither did the sequential backup (no
     // snapshot transaction is taken).
+    let data_span = tracing::info_span!("backup_data");
+    data_span.pb_set_message("tables");
+    data_span.pb_set_style(&crate::progress::counted_style());
+    let entered_span = data_span.clone();
+    let _data_guard = entered_span.enter();
+    data_span.pb_set_length(tasks.len() as u64);
     let mut workers = FuturesUnordered::new();
     for session in sessions.iter_mut().take(opts.jobs.max(1)) {
         let shared = Arc::clone(&shared);
         let tasks = &tasks;
+        let data_bar = data_span.clone();
         workers.push(async move {
             loop {
                 // Fail-fast: stop dispatching the moment a table failed.
@@ -190,6 +208,7 @@ pub async fn backup_database<S: DbSession>(
                         Err(e)
                     }
                 };
+                data_bar.pb_inc(1);
                 let mut g = shared.lock().expect("backup work queue");
                 match outcome {
                     Ok(entry) => g.results[index] = Some(entry),
@@ -293,12 +312,25 @@ fn emit_sql_sidecars(dest: &Path, set: &DescriptionSet, engine: &Engine) -> Resu
                 .map(|f| (f.schema.as_str(), f.name.as_str(), f.body.as_str())),
         )
         .collect();
+    let span = tracing::info_span!("emit_sql");
+    span.pb_set_message("sql sidecars");
+    span.pb_set_style(&crate::progress::counted_style());
+    let _span_guard = span.enter();
+    span.pb_set_length(objects.len() as u64);
     for (schema, name, body) in objects {
         let formatted = format_sql_or_original(body, engine)?;
         if let Some(warning) = &formatted.warning {
             eprintln!("warning: {schema}.{name}: {warning}");
         }
-        fs::write(sql_dir.join(format!("{schema}.{name}.sql")), &formatted.sql)?;
+        fs::write(
+            sql_dir.join(format!(
+                "{}.{}.sql",
+                crate::description::safe_file_component(schema),
+                crate::description::safe_file_component(name)
+            )),
+            &formatted.sql,
+        )?;
+        span.pb_inc(1);
     }
     Ok(())
 }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::ToolError;
+use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 use super::model::{
     DESCRIPTION_SCHEMA_VERSION, DependenciesDoc, DescriptionSet, FunctionDoc, IndexDoc,
@@ -204,12 +205,19 @@ pub fn write_description(root: &Path, set: &DescriptionSet) -> Result<(), ToolEr
         )?;
     }
 
-    // Phase 2: all names validated — write everything.
+    // Phase 2: all names validated — write everything. One bar over the
+    // full plan: the object count is known, so this is a counted bar.
+    let span = tracing::info_span!("write_description");
+    span.pb_set_message(&root.display().to_string());
+    span.pb_set_style(&crate::progress::counted_style());
+    let _span_guard = span.enter();
+    span.pb_set_length(plan.len() as u64);
     for (path, content) in &plan {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(ToolError::Io)?;
         }
         std::fs::write(path, content).map_err(ToolError::Io)?;
+        span.pb_inc(1);
     }
     Ok(())
 }
@@ -226,8 +234,37 @@ fn add_object<T: Serialize>(
     validate_object_name(&schema)?;
     validate_object_name(&name)?;
     let text = toml::to_string(doc).map_err(|e| ToolError::Toml(e.to_string()))?;
-    plan.push((root.join(dir).join(format!("{schema}.{name}.toml")), text));
+    plan.push((
+        root.join(dir).join(format!(
+            "{}.{}.toml",
+            safe_file_component(&schema),
+            safe_file_component(&name)
+        )),
+        text,
+    ));
     Ok(())
+}
+
+/// Percent-encode characters that cannot appear in a Windows file name.
+///
+/// Object names come straight from the catalog (`sys.objects`, `sys.indexes`,
+/// ...) and may legally contain `< > : " / \ | ? *` or control characters, but
+/// those characters are invalid in file names on Windows (os error 123). Each
+/// such character is encoded as `%XX`; `%` itself is always encoded as `%25`
+/// so the mapping is injective and two different catalog names can never
+/// collapse onto one file name. Decoding is never needed: the object's real
+/// name is authoritative inside the TOML body, the file stem is only a key.
+pub fn safe_file_component(name: &str) -> String {
+    const INVALID: &str = "<>:\"/\\|?*";
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch == '%' || ch.is_ascii_control() || INVALID.contains(ch) {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Reject names that would produce a path outside `root`: `..` segments,

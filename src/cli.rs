@@ -374,6 +374,11 @@ pub fn run() -> i32 {
 }
 
 fn dispatch(command: Command) -> Result<(), ToolError> {
+    // Progress bars for CLI long tasks. The TUI owns its own screen and
+    // must not get terminal-control noise on stderr.
+    if !matches!(command, Command::Tui { .. }) {
+        crate::progress::init();
+    }
     match command {
         Command::Parse {
             ddl_dir,

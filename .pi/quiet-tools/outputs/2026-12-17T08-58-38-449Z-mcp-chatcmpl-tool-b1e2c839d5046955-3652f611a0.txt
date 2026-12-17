@@ -1,0 +1,2936 @@
+Found 17 tools matching "web":
+
+rea_analyze_web_bundle
+  Capture JavaScript source from one selected CDP page and statically derive a chunk graph, route and endpoint candidates, vendor fingerprints, page-declared WebMCP metadata, and optionally fetch source maps from the selected target origin or explicitly requested origins. JavaScript is parsed but never executed.
+
+  Shape:
+    type __schema0 = string;
+    type __schema1 = string[];
+    type __schema2 = string;
+    type __schema3 = number;
+    type __schema4 = boolean;
+    type __schema5 = boolean;
+    type __schema6 = boolean;
+    type __schema7 = boolean;
+    type __schema8 = boolean;
+    type __schema9 = boolean;
+    type __schema10 = true;
+    type __schema11 = boolean;
+    
+    { cdp_endpoint: __schema0; allowed_origins?: __schema1; target_id: __schema2; observation_ms?: __schema3; include_accessibility_text?: __schema4; include_console_text?: __schema5; include_json_body_shapes?: __schema6; include_websocket_shapes?: __schema7; include_storage_keys?: __schema8; include_storage_fingerprints?: __schema9; include_script_sources?: __schema10; fetch_source_maps?: __schema11; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_analyze_web_bundle","server":"rea"})
+
+rea_compare_web_captures
+  Compare passive web captures by providing before and after, each with the complete inspect_web_page normalized_result in inspection and an optional complete discover_webmcp_tools normalized_result in webmcp; or compare recorded scenarios by passing complete capture_browser_scenario normalized_result objects in before_scenario and after_scenario with an optional normalization policy. Use exactly one input group. Network comparison includes observed HTTP requests and WebSocket frame streams; same-URL connections are compared as an unordered collection of ordered streams, retaining connection counts without claiming stable identity between individual connections. Scenario comparison aligns exact step IDs, records deterministic literal normalization, and returns every artifact-level difference plus alignment failures inline. Missing or truncated evidence never proves equality.
+
+  Parameters:
+    before (object) - The earlier or left-hand observation to compare.
+      inspection (object) *required* - Complete normalized_result from inspect_web_page, including capture identity, observations, completeness, and limitations.
+        browser (object) *required*
+          product (string) *required*
+          protocol_version (string) *required*
+          revision (string) *required*
+          user_agent (string) *required*
+          js_version (string) *required*
+        target (object) *required*
+          target_id (string) *required* - Exact CDP target identifier selected from the endpoint's target listing.
+          type (string) *required*
+          title (string) *required*
+          url (string) *required*
+          origin (string) *required*
+          attached *required* - Discovery-reported debugger attachment state; null means unknown
+            anyOf:
+              - boolean
+              - null
+        capture_window (object) *required*
+          started_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          ended_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          observation_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        completeness (object) *required*
+          status (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated") *required* - Current lifecycle or verification status.
+          conditions (array) *required* [minItems: 1] [maxItems: 3]
+            items (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated")
+          policy_filtered_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          attach_limited_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          truncated_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          unavailable_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          excluded (array) *required*
+            items (object)
+              section (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline") *required*
+              reason (enum: "disallowed_origin", "unsupported_url", "unattributed_origin", "not_approved", "out_of_target_scope", "provider_unavailable", "invalid_protocol_value", "resource_budget_exhausted") *required*
+              count *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+          dropped_events (object) *required*
+            scripts (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            network_requests (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            console_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            websocket_connections (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            websocket_frames (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            webmcp_tools (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            timeline_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        frames (array) *required*
+          items (object)
+            frame_id (string) *required*
+            parent_frame_id *required*
+              anyOf:
+                - string
+                - null
+            url (string) *required*
+            origin *required*
+              anyOf:
+                - string
+                - null
+        dom (object) *required*
+          total_nodes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          nodes (array) *required*
+            items (object)
+              index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              parent_index (integer) *required* [minimum: -1] [maximum: 9007199254740991]
+              node_type (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              node_name (string) *required*
+              node_value_length (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              attribute_names (array) *required*
+                items (string)
+        accessibility (object) *required*
+          total_nodes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          text_capture (object) *required*
+            status (enum: "not_approved", "included", "unavailable") *required* - Current lifecycle or verification status.
+            retained_bytes (integer) *required* - Byte count for retained. [minimum: 0] [maximum: 9007199254740991]
+            excluded_fields (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          nodes (array) *required*
+            items (object)
+              node_id (string) *required*
+              parent_id *required*
+                anyOf:
+                  - string
+                  - null
+              role *required*
+                anyOf:
+                  - string
+                  - null
+              name *required* - Exact name used by this operation.
+                anyOf:
+                  - string
+                  - null
+              description *required*
+                anyOf:
+                  - string
+                  - null
+              ignored (boolean) *required*
+              states (array) [default: []]
+                items (object)
+                  name (string) *required* - Exact name used by this operation.
+                  value *required*
+                    anyOf:
+                      - boolean
+                      - number
+                      - string
+        scripts (object) *required*
+          total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          items (array) *required*
+            items (object)
+              script_key (string) *required* [pattern: "^scr_[a-f0-9]{64}(?:_[0-9]+)?$"]
+              frame_id [default: null]
+                anyOf:
+                  - string
+                  - null
+              url (string) *required*
+              origin *required*
+                anyOf:
+                  - string
+                  - null
+              cdp_hash *required* - Producer-reported script hash; null when unavailable.
+                anyOf:
+                  - string
+                  - null
+              length *required* - Producer-reported script length; null when unavailable.
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              is_module *required* - Producer-reported module classification; null when unavailable.
+                anyOf:
+                  - boolean
+                  - null
+              language *required*
+                anyOf:
+                  - string
+                  - null
+              source_map_url *required*
+                anyOf:
+                  - string
+                  - null
+              resource_reconciliation *required*
+                oneOf:
+                  - object
+                    status (const "exact") *required* - Current lifecycle or verification status.
+                    resource_key (string) *required*
+                  - object
+                    status (const "ambiguous") *required* - Current lifecycle or verification status.
+                    candidate_resource_keys (array) *required*
+                      items (string)
+                  - object
+                    status (const "unmatched") *required* - Current lifecycle or verification status.
+                    reason (const "no_exact_sanitized_url") *required*
+              source *required*
+                oneOf:
+                  - object
+                    included (const false) *required*
+                    reason (string) *required*
+                  - object
+                    included (const true) *required*
+                    artifact (object) *required*
+                      sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                      bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      media_type (string) *required* [minLength: 1]
+                      charset (const "utf-8") *required*
+                      text (string) *required*
+        resources (array) *required*
+          items (object)
+            resource_key (string) *required* [pattern: "^res_[a-f0-9]{64}$"]
+            url (string) *required*
+            origin *required*
+              anyOf:
+                - string
+                - null
+            type (string) *required*
+            mime_type (string) *required*
+            content_size *required*
+              anyOf:
+                - number [minimum: 0]
+                - null
+        network (object) *required*
+          requests (array) *required*
+            items (object)
+              request_id (string) *required*
+              url (string) *required*
+              origin *required*
+                anyOf:
+                  - string
+                  - null
+              method (string) *required*
+              resource_type *required*
+                anyOf:
+                  - string
+                  - null
+              status *required* - Current lifecycle or verification status.
+                anyOf:
+                  - number
+                  - null
+              mime_type *required*
+                anyOf:
+                  - string
+                  - null
+              encoded_data_length *required*
+                anyOf:
+                  - number [minimum: 0]
+                  - null
+              redirects (array)
+                items (object)
+                  url (string) *required*
+                  response_url (string) *required*
+                  method (string) *required*
+                  resource_type *required*
+                    anyOf:
+                      - string
+                      - null
+                  status *required* - Current lifecycle or verification status.
+                    anyOf:
+                      - number
+                      - null
+                  mime_type *required*
+                    anyOf:
+                      - string
+                      - null
+                  encoded_data_length *required*
+                    anyOf:
+                      - number [minimum: 0]
+                      - null
+                  request_timestamp *required*
+                    anyOf:
+                      - number
+                      - null
+                  redirect_event_timestamp *required*
+                    anyOf:
+                      - number
+                      - null
+              initiator (object) *required*
+                type (string) *required*
+                url *required*
+                  anyOf:
+                    - string
+                    - null
+                line *required*
+                  anyOf:
+                    - integer [minimum: 0] [maximum: 9007199254740991]
+                    - null
+                column *required*
+                  anyOf:
+                    - integer [minimum: 0] [maximum: 9007199254740991]
+                    - null
+              body_shapes (object) *required*
+                status (enum: "not_approved", "included", "partial", "unavailable") *required* - Current lifecycle or verification status.
+                request *required*
+                  anyOf:
+                    - object
+                      root_type (enum: "object", "array", "string", "number", "boolean", "null") *required*
+                      node_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                      max_depth_observed (integer) *required* - Maximum permitted depth observed for this operation. [minimum: 0] [maximum: 9007199254740991]
+                      properties (array) *required*
+                        items (object)
+                          path (array) *required* - Local filesystem path used by this operation. [minItems: 1]
+                            items
+                              oneOf:
+                                - object
+                                  kind (const "property") *required*
+                                  name (string) *required* - Exact name used by this operation.
+                                - object
+                                  kind (const "array-element") *required*
+                          types (array) *required* [minItems: 1]
+                            items (enum: "object", "array", "string", "number", "boolean", "null")
+                          observations (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                    - null
+                response *required*
+                  anyOf:
+                    - object
+                      root_type (enum: "object", "array", "string", "number", "boolean", "null") *required*
+                      node_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                      max_depth_observed (integer) *required* - Maximum permitted depth observed for this operation. [minimum: 0] [maximum: 9007199254740991]
+                      properties (array) *required*
+                        items (object)
+                          path (array) *required* - Local filesystem path used by this operation. [minItems: 1]
+                            items
+                              oneOf:
+                                - object
+                                  kind (const "property") *required*
+                                  name (string) *required* - Exact name used by this operation.
+                                - object
+                                  kind (const "array-element") *required*
+                          types (array) *required* [minItems: 1]
+                            items (enum: "object", "array", "string", "number", "boolean", "null")
+                          observations (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                    - null
+          websocket_connections (array) *required*
+            items (object)
+              request_id (string) *required*
+              url (string) *required*
+              events (array) *required*
+                items (object)
+                  direction (enum: "sent", "received") *required* - Direction in which to traverse or compare relationships.
+                  opcode (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                  payload_bytes *required* - Byte count for payload.
+                    anyOf:
+                      - integer [minimum: 0] [maximum: 9007199254740991]
+                      - null
+                  payload_shape *required*
+                    anyOf:
+                      - object
+                        format (enum: "json", "text", "binary") *required* - Declared input artifact format.
+                        json_shape *required*
+                          anyOf:
+                            - object
+                              root_type (enum: "object", "array", "string", "number", "boolean", "null") *required*
+                              node_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                              max_depth_observed (integer) *required* - Maximum permitted depth observed for this operation. [minimum: 0] [maximum: 9007199254740991]
+                              properties (array) *required*
+                                items (object)
+                                  path (array) *required* - Local filesystem path used by this operation. [minItems: 1]
+                                    items
+                                      oneOf:
+                                        - object
+                                          kind (const "property") *required*
+                                          name (string) *required* - Exact name used by this operation.
+                                        - object
+                                          kind (const "array-element") *required*
+                                  types (array) *required* [minItems: 1]
+                                    items (enum: "object", "array", "string", "number", "boolean", "null")
+                                  observations (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                            - null
+                      - null
+          coverage_started_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          prior_activity_available (const false) *required*
+        console (object) *required*
+          events (array) *required*
+            items (object)
+              type (string) *required*
+              timestamp (number) *required*
+              argument_types (array) *required*
+                items (string)
+              url *required*
+                anyOf:
+                  - string
+                  - null
+              line *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              column *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              text_capture (object) *required*
+                status (enum: "not_approved", "included") *required* - Current lifecycle or verification status.
+                values (array) *required*
+                  items (object)
+                    argument_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                    type (string) *required*
+                    text (string) *required*
+                retained_bytes (integer) *required* - Byte count for retained. [minimum: 0] [maximum: 9007199254740991]
+          coverage_started_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          prior_activity_available (const false) *required*
+        workers (array) *required*
+          items (object)
+            target_id (string) *required* - Exact CDP target identifier selected from the endpoint's target listing.
+            type (string) *required*
+            url (string) *required*
+            origin *required*
+              anyOf:
+                - string
+                - null
+            attached (boolean) *required*
+            opener_target_id [default: null]
+              anyOf:
+                - string
+                - null
+            parent_frame_id [default: null]
+              anyOf:
+                - string
+                - null
+        metadata (object) *required*
+          responses (array) *required*
+            items (object)
+              request_id (string) *required*
+              url (string) *required*
+              mime_type *required*
+                anyOf:
+                  - string
+                  - null
+              content_length *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              content_encoding *required*
+                anyOf:
+                  - string
+                  - null
+              csp (object) *required*
+                directives (array) *required*
+                  items (object)
+                    name (string) *required* - Exact name used by this operation.
+                    sources (array) *required*
+                      items (object)
+                        kind (enum: "keyword", "scheme", "approved_origin", "external_origin", "other") *required*
+                        value *required*
+                          anyOf:
+                            - string
+                            - null
+                nonce_count (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                hash_count (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              links (array) *required*
+                items (object)
+                  href *required*
+                    anyOf:
+                      - string
+                      - null
+                  destination_scope (enum: "approved", "outside_policy", "unsupported") *required*
+                  rel (array) *required*
+                    items (string)
+                  as *required*
+                    anyOf:
+                      - string
+                      - null
+                  type *required*
+                    anyOf:
+                      - string
+                      - null
+                  crossorigin *required*
+                    anyOf:
+                      - string
+                      - null
+              policies (object) *required*
+                coop *required*
+                  anyOf:
+                    - string
+                    - null
+                coep *required*
+                  anyOf:
+                    - string
+                    - null
+                corp *required*
+                  anyOf:
+                    - string
+                    - null
+                referrer_policy *required*
+                  anyOf:
+                    - string
+                    - null
+                x_content_type_options *required*
+                  anyOf:
+                    - string
+                    - null
+                permissions_policy_features (array) *required*
+                  items (string)
+          dom_urls (array) *required*
+            items (object)
+              node_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              attribute (enum: "href", "src", "action", "formaction", "poster") *required*
+              url *required*
+                anyOf:
+                  - string
+                  - null
+              destination_scope (enum: "approved", "outside_policy", "unsupported") *required*
+          agent_hints (array) *required*
+            items (object)
+              mechanism (enum: "link_rel", "dom_link_rel", "well_known_resource", "response_header") *required*
+              declaration (string) *required*
+              url *required*
+                anyOf:
+                  - string
+                  - null
+              trust (const "page-declared-untrusted") *required*
+          excluded_dom_urls (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          headers_allowlisted (const true) *required*
+        storage (object) *required*
+          origin (string) *required*
+          usage_bytes *required* - Byte count for usage.
+            anyOf:
+              - number [minimum: 0]
+              - null
+          quota_bytes *required* - Byte count for quota.
+            anyOf:
+              - number [minimum: 0]
+              - null
+          local_storage_keys (array) *required*
+            items (string)
+          session_storage_keys (array) *required*
+            items (string)
+          indexed_db_names (array) *required*
+            items (string)
+          cache_names (array) *required*
+            items (string)
+          content_fingerprints (array) [default: []]
+            items (object)
+              scope (enum: "cookie", "local_storage", "session_storage", "indexed_db_schema", "indexed_db_record", "cache_entry") *required*
+              identity_sha256 (string) *required* - Exact SHA-256 digest of identity. [pattern: "^[a-f0-9]{64}$"]
+              value_sha256 *required* - Exact SHA-256 digest of value.
+                anyOf:
+                  - string [pattern: "^[a-f0-9]{64}$"]
+                  - null
+              complete (boolean) *required*
+          fingerprint_algorithm (const "sha256") [default: "sha256"]
+          fingerprints_complete (boolean) [default: false]
+          values_redacted (const true) *required*
+        limitations (array) *required*
+          items (string)
+      webmcp - Complete normalized_result from discover_webmcp_tools for this capture, or null when it was not recorded.
+        anyOf:
+          - object
+            browser (object) *required*
+              product (string) *required*
+              protocol_version (string) *required*
+              revision (string) *required*
+              user_agent (string) *required*
+              js_version (string) *required*
+            target (object) *required*
+              target_id (string) *required* - Exact CDP target identifier selected from the endpoint's target listing.
+              url (string) *required*
+              origin (string) *required*
+            status (enum: "available", "unavailable") *required* - Current lifecycle or verification status.
+            tools (object) *required*
+              total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              items (array) *required*
+                items (object)
+                  tool_key (string) *required* [pattern: "^webmcp_[a-f0-9]{64}$"]
+                  name (string) *required* - Exact name used by this operation.
+                  description (string) *required*
+                  frame_id (string) *required*
+                  frame_url (string) *required*
+                  owner_origin (string) *required*
+                  declaration_kind (enum: "declarative", "imperative") *required*
+                  input_schema *required*
+                    anyOf:
+                      - schema
+                      - null
+                  input_schema_sha256 *required* - Exact SHA-256 digest of input schema.
+                    anyOf:
+                      - string [pattern: "^[a-f0-9]{64}$"]
+                      - null
+                  annotations (object) *required*
+                    read_only *required*
+                      anyOf:
+                        - boolean
+                        - null
+                    untrusted_content *required*
+                      anyOf:
+                        - boolean
+                        - null
+                    consequential
+                      anyOf:
+                        - boolean
+                        - null
+                    autosubmit *required*
+                      anyOf:
+                        - boolean
+                        - null
+                  registration_source *required*
+                    anyOf:
+                      - object
+                        url (string) *required*
+                        line *required*
+                          anyOf:
+                            - integer [minimum: 0] [maximum: 9007199254740991]
+                            - null
+                        column *required*
+                          anyOf:
+                            - integer [minimum: 0] [maximum: 9007199254740991]
+                            - null
+                      - null
+                  trust (const "page-declared-untrusted") *required*
+            completeness (object) *required*
+              status (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated") *required* - Current lifecycle or verification status.
+              conditions (array) *required* [minItems: 1] [maxItems: 3]
+                items (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated")
+              policy_filtered_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              attach_limited_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              truncated_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              unavailable_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              excluded (array) *required*
+                items (object)
+                  section (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline") *required*
+                  reason (enum: "disallowed_origin", "unsupported_url", "unattributed_origin", "not_approved", "out_of_target_scope", "provider_unavailable", "invalid_protocol_value", "resource_budget_exhausted") *required*
+                  count *required*
+                    anyOf:
+                      - integer [minimum: 0] [maximum: 9007199254740991]
+                      - null
+              dropped_events (object) *required*
+                scripts (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                network_requests (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                console_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                websocket_connections (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                websocket_frames (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                webmcp_tools (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                timeline_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            limitations (array) *required*
+              items (string)
+          - null
+    after (object) - The later or right-hand observation to compare.
+      inspection (object) *required* - Complete normalized_result from inspect_web_page, including capture identity, observations, completeness, and limitations.
+        browser (object) *required*
+          product (string) *required*
+          protocol_version (string) *required*
+          revision (string) *required*
+          user_agent (string) *required*
+          js_version (string) *required*
+        target (object) *required*
+          target_id (string) *required* - Exact CDP target identifier selected from the endpoint's target listing.
+          type (string) *required*
+          title (string) *required*
+          url (string) *required*
+          origin (string) *required*
+          attached *required* - Discovery-reported debugger attachment state; null means unknown
+            anyOf:
+              - boolean
+              - null
+        capture_window (object) *required*
+          started_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          ended_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          observation_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        completeness (object) *required*
+          status (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated") *required* - Current lifecycle or verification status.
+          conditions (array) *required* [minItems: 1] [maxItems: 3]
+            items (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated")
+          policy_filtered_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          attach_limited_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          truncated_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          unavailable_sections (array) *required*
+            items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+          excluded (array) *required*
+            items (object)
+              section (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline") *required*
+              reason (enum: "disallowed_origin", "unsupported_url", "unattributed_origin", "not_approved", "out_of_target_scope", "provider_unavailable", "invalid_protocol_value", "resource_budget_exhausted") *required*
+              count *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+          dropped_events (object) *required*
+            scripts (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            network_requests (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            console_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            websocket_connections (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            websocket_frames (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            webmcp_tools (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            timeline_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        frames (array) *required*
+          items (object)
+            frame_id (string) *required*
+            parent_frame_id *required*
+              anyOf:
+                - string
+                - null
+            url (string) *required*
+            origin *required*
+              anyOf:
+                - string
+                - null
+        dom (object) *required*
+          total_nodes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          nodes (array) *required*
+            items (object)
+              index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              parent_index (integer) *required* [minimum: -1] [maximum: 9007199254740991]
+              node_type (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              node_name (string) *required*
+              node_value_length (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              attribute_names (array) *required*
+                items (string)
+        accessibility (object) *required*
+          total_nodes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          text_capture (object) *required*
+            status (enum: "not_approved", "included", "unavailable") *required* - Current lifecycle or verification status.
+            retained_bytes (integer) *required* - Byte count for retained. [minimum: 0] [maximum: 9007199254740991]
+            excluded_fields (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          nodes (array) *required*
+            items (object)
+              node_id (string) *required*
+              parent_id *required*
+                anyOf:
+                  - string
+                  - null
+              role *required*
+                anyOf:
+                  - string
+                  - null
+              name *required* - Exact name used by this operation.
+                anyOf:
+                  - string
+                  - null
+              description *required*
+                anyOf:
+                  - string
+                  - null
+              ignored (boolean) *required*
+              states (array) [default: []]
+                items (object)
+                  name (string) *required* - Exact name used by this operation.
+                  value *required*
+                    anyOf:
+                      - boolean
+                      - number
+                      - string
+        scripts (object) *required*
+          total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          items (array) *required*
+            items (object)
+              script_key (string) *required* [pattern: "^scr_[a-f0-9]{64}(?:_[0-9]+)?$"]
+              frame_id [default: null]
+                anyOf:
+                  - string
+                  - null
+              url (string) *required*
+              origin *required*
+                anyOf:
+                  - string
+                  - null
+              cdp_hash *required* - Producer-reported script hash; null when unavailable.
+                anyOf:
+                  - string
+                  - null
+              length *required* - Producer-reported script length; null when unavailable.
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              is_module *required* - Producer-reported module classification; null when unavailable.
+                anyOf:
+                  - boolean
+                  - null
+              language *required*
+                anyOf:
+                  - string
+                  - null
+              source_map_url *required*
+                anyOf:
+                  - string
+                  - null
+              resource_reconciliation *required*
+                oneOf:
+                  - object
+                    status (const "exact") *required* - Current lifecycle or verification status.
+                    resource_key (string) *required*
+                  - object
+                    status (const "ambiguous") *required* - Current lifecycle or verification status.
+                    candidate_resource_keys (array) *required*
+                      items (string)
+                  - object
+                    status (const "unmatched") *required* - Current lifecycle or verification status.
+                    reason (const "no_exact_sanitized_url") *required*
+              source *required*
+                oneOf:
+                  - object
+                    included (const false) *required*
+                    reason (string) *required*
+                  - object
+                    included (const true) *required*
+                    artifact (object) *required*
+                      sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                      bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      media_type (string) *required* [minLength: 1]
+                      charset (const "utf-8") *required*
+                      text (string) *required*
+        resources (array) *required*
+          items (object)
+            resource_key (string) *required* [pattern: "^res_[a-f0-9]{64}$"]
+            url (string) *required*
+            origin *required*
+              anyOf:
+                - string
+                - null
+            type (string) *required*
+            mime_type (string) *required*
+            content_size *required*
+              anyOf:
+                - number [minimum: 0]
+                - null
+        network (object) *required*
+          requests (array) *required*
+            items (object)
+              request_id (string) *required*
+              url (string) *required*
+              origin *required*
+                anyOf:
+                  - string
+                  - null
+              method (string) *required*
+              resource_type *required*
+                anyOf:
+                  - string
+                  - null
+              status *required* - Current lifecycle or verification status.
+                anyOf:
+                  - number
+                  - null
+              mime_type *required*
+                anyOf:
+                  - string
+                  - null
+              encoded_data_length *required*
+                anyOf:
+                  - number [minimum: 0]
+                  - null
+              redirects (array)
+                items (object)
+                  url (string) *required*
+                  response_url (string) *required*
+                  method (string) *required*
+                  resource_type *required*
+                    anyOf:
+                      - string
+                      - null
+                  status *required* - Current lifecycle or verification status.
+                    anyOf:
+                      - number
+                      - null
+                  mime_type *required*
+                    anyOf:
+                      - string
+                      - null
+                  encoded_data_length *required*
+                    anyOf:
+                      - number [minimum: 0]
+                      - null
+                  request_timestamp *required*
+                    anyOf:
+                      - number
+                      - null
+                  redirect_event_timestamp *required*
+                    anyOf:
+                      - number
+                      - null
+              initiator (object) *required*
+                type (string) *required*
+                url *required*
+                  anyOf:
+                    - string
+                    - null
+                line *required*
+                  anyOf:
+                    - integer [minimum: 0] [maximum: 9007199254740991]
+                    - null
+                column *required*
+                  anyOf:
+                    - integer [minimum: 0] [maximum: 9007199254740991]
+                    - null
+              body_shapes (object) *required*
+                status (enum: "not_approved", "included", "partial", "unavailable") *required* - Current lifecycle or verification status.
+                request *required*
+                  anyOf:
+                    - object
+                      root_type (enum: "object", "array", "string", "number", "boolean", "null") *required*
+                      node_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                      max_depth_observed (integer) *required* - Maximum permitted depth observed for this operation. [minimum: 0] [maximum: 9007199254740991]
+                      properties (array) *required*
+                        items (object)
+                          path (array) *required* - Local filesystem path used by this operation. [minItems: 1]
+                            items
+                              oneOf:
+                                - object
+                                  kind (const "property") *required*
+                                  name (string) *required* - Exact name used by this operation.
+                                - object
+                                  kind (const "array-element") *required*
+                          types (array) *required* [minItems: 1]
+                            items (enum: "object", "array", "string", "number", "boolean", "null")
+                          observations (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                    - null
+                response *required*
+                  anyOf:
+                    - object
+                      root_type (enum: "object", "array", "string", "number", "boolean", "null") *required*
+                      node_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                      max_depth_observed (integer) *required* - Maximum permitted depth observed for this operation. [minimum: 0] [maximum: 9007199254740991]
+                      properties (array) *required*
+                        items (object)
+                          path (array) *required* - Local filesystem path used by this operation. [minItems: 1]
+                            items
+                              oneOf:
+                                - object
+                                  kind (const "property") *required*
+                                  name (string) *required* - Exact name used by this operation.
+                                - object
+                                  kind (const "array-element") *required*
+                          types (array) *required* [minItems: 1]
+                            items (enum: "object", "array", "string", "number", "boolean", "null")
+                          observations (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                    - null
+          websocket_connections (array) *required*
+            items (object)
+              request_id (string) *required*
+              url (string) *required*
+              events (array) *required*
+                items (object)
+                  direction (enum: "sent", "received") *required* - Direction in which to traverse or compare relationships.
+                  opcode (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                  payload_bytes *required* - Byte count for payload.
+                    anyOf:
+                      - integer [minimum: 0] [maximum: 9007199254740991]
+                      - null
+                  payload_shape *required*
+                    anyOf:
+                      - object
+                        format (enum: "json", "text", "binary") *required* - Declared input artifact format.
+                        json_shape *required*
+                          anyOf:
+                            - object
+                              root_type (enum: "object", "array", "string", "number", "boolean", "null") *required*
+                              node_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                              max_depth_observed (integer) *required* - Maximum permitted depth observed for this operation. [minimum: 0] [maximum: 9007199254740991]
+                              properties (array) *required*
+                                items (object)
+                                  path (array) *required* - Local filesystem path used by this operation. [minItems: 1]
+                                    items
+                                      oneOf:
+                                        - object
+                                          kind (const "property") *required*
+                                          name (string) *required* - Exact name used by this operation.
+                                        - object
+                                          kind (const "array-element") *required*
+                                  types (array) *required* [minItems: 1]
+                                    items (enum: "object", "array", "string", "number", "boolean", "null")
+                                  observations (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                            - null
+                      - null
+          coverage_started_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          prior_activity_available (const false) *required*
+        console (object) *required*
+          events (array) *required*
+            items (object)
+              type (string) *required*
+              timestamp (number) *required*
+              argument_types (array) *required*
+                items (string)
+              url *required*
+                anyOf:
+                  - string
+                  - null
+              line *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              column *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              text_capture (object) *required*
+                status (enum: "not_approved", "included") *required* - Current lifecycle or verification status.
+                values (array) *required*
+                  items (object)
+                    argument_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                    type (string) *required*
+                    text (string) *required*
+                retained_bytes (integer) *required* - Byte count for retained. [minimum: 0] [maximum: 9007199254740991]
+          coverage_started_at (string) *required* [format: "date-time"] [pattern: "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"]
+          prior_activity_available (const false) *required*
+        workers (array) *required*
+          items (object)
+            target_id (string) *required* - Exact CDP target identifier selected from the endpoint's target listing.
+            type (string) *required*
+            url (string) *required*
+            origin *required*
+              anyOf:
+                - string
+                - null
+            attached (boolean) *required*
+            opener_target_id [default: null]
+              anyOf:
+                - string
+                - null
+            parent_frame_id [default: null]
+              anyOf:
+                - string
+                - null
+        metadata (object) *required*
+          responses (array) *required*
+            items (object)
+              request_id (string) *required*
+              url (string) *required*
+              mime_type *required*
+                anyOf:
+                  - string
+                  - null
+              content_length *required*
+                anyOf:
+                  - integer [minimum: 0] [maximum: 9007199254740991]
+                  - null
+              content_encoding *required*
+                anyOf:
+                  - string
+                  - null
+              csp (object) *required*
+                directives (array) *required*
+                  items (object)
+                    name (string) *required* - Exact name used by this operation.
+                    sources (array) *required*
+                      items (object)
+                        kind (enum: "keyword", "scheme", "approved_origin", "external_origin", "other") *required*
+                        value *required*
+                          anyOf:
+                            - string
+                            - null
+                nonce_count (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                hash_count (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              links (array) *required*
+                items (object)
+                  href *required*
+                    anyOf:
+                      - string
+                      - null
+                  destination_scope (enum: "approved", "outside_policy", "unsupported") *required*
+                  rel (array) *required*
+                    items (string)
+                  as *required*
+                    anyOf:
+                      - string
+                      - null
+                  type *required*
+                    anyOf:
+                      - string
+                      - null
+                  crossorigin *required*
+                    anyOf:
+                      - string
+                      - null
+              policies (object) *required*
+                coop *required*
+                  anyOf:
+                    - string
+                    - null
+                coep *required*
+                  anyOf:
+                    - string
+                    - null
+                corp *required*
+                  anyOf:
+                    - string
+                    - null
+                referrer_policy *required*
+                  anyOf:
+                    - string
+                    - null
+                x_content_type_options *required*
+                  anyOf:
+                    - string
+                    - null
+                permissions_policy_features (array) *required*
+                  items (string)
+          dom_urls (array) *required*
+            items (object)
+              node_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              attribute (enum: "href", "src", "action", "formaction", "poster") *required*
+              url *required*
+                anyOf:
+                  - string
+                  - null
+              destination_scope (enum: "approved", "outside_policy", "unsupported") *required*
+          agent_hints (array) *required*
+            items (object)
+              mechanism (enum: "link_rel", "dom_link_rel", "well_known_resource", "response_header") *required*
+              declaration (string) *required*
+              url *required*
+                anyOf:
+                  - string
+                  - null
+              trust (const "page-declared-untrusted") *required*
+          excluded_dom_urls (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+          headers_allowlisted (const true) *required*
+        storage (object) *required*
+          origin (string) *required*
+          usage_bytes *required* - Byte count for usage.
+            anyOf:
+              - number [minimum: 0]
+              - null
+          quota_bytes *required* - Byte count for quota.
+            anyOf:
+              - number [minimum: 0]
+              - null
+          local_storage_keys (array) *required*
+            items (string)
+          session_storage_keys (array) *required*
+            items (string)
+          indexed_db_names (array) *required*
+            items (string)
+          cache_names (array) *required*
+            items (string)
+          content_fingerprints (array) [default: []]
+            items (object)
+              scope (enum: "cookie", "local_storage", "session_storage", "indexed_db_schema", "indexed_db_record", "cache_entry") *required*
+              identity_sha256 (string) *required* - Exact SHA-256 digest of identity. [pattern: "^[a-f0-9]{64}$"]
+              value_sha256 *required* - Exact SHA-256 digest of value.
+                anyOf:
+                  - string [pattern: "^[a-f0-9]{64}$"]
+                  - null
+              complete (boolean) *required*
+          fingerprint_algorithm (const "sha256") [default: "sha256"]
+          fingerprints_complete (boolean) [default: false]
+          values_redacted (const true) *required*
+        limitations (array) *required*
+          items (string)
+      webmcp - Complete normalized_result from discover_webmcp_tools for this capture, or null when it was not recorded.
+        anyOf:
+          - object
+            browser (object) *required*
+              product (string) *required*
+              protocol_version (string) *required*
+              revision (string) *required*
+              user_agent (string) *required*
+              js_version (string) *required*
+            target (object) *required*
+              target_id (string) *required* - Exact CDP target identifier selected from the endpoint's target listing.
+              url (string) *required*
+              origin (string) *required*
+            status (enum: "available", "unavailable") *required* - Current lifecycle or verification status.
+            tools (object) *required*
+              total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              items (array) *required*
+                items (object)
+                  tool_key (string) *required* [pattern: "^webmcp_[a-f0-9]{64}$"]
+                  name (string) *required* - Exact name used by this operation.
+                  description (string) *required*
+                  frame_id (string) *required*
+                  frame_url (string) *required*
+                  owner_origin (string) *required*
+                  declaration_kind (enum: "declarative", "imperative") *required*
+                  input_schema *required*
+                    anyOf:
+                      - schema
+                      - null
+                  input_schema_sha256 *required* - Exact SHA-256 digest of input schema.
+                    anyOf:
+                      - string [pattern: "^[a-f0-9]{64}$"]
+                      - null
+                  annotations (object) *required*
+                    read_only *required*
+                      anyOf:
+                        - boolean
+                        - null
+                    untrusted_content *required*
+                      anyOf:
+                        - boolean
+                        - null
+                    consequential
+                      anyOf:
+                        - boolean
+                        - null
+                    autosubmit *required*
+                      anyOf:
+                        - boolean
+                        - null
+                  registration_source *required*
+                    anyOf:
+                      - object
+                        url (string) *required*
+                        line *required*
+                          anyOf:
+                            - integer [minimum: 0] [maximum: 9007199254740991]
+                            - null
+                        column *required*
+                          anyOf:
+                            - integer [minimum: 0] [maximum: 9007199254740991]
+                            - null
+                      - null
+                  trust (const "page-declared-untrusted") *required*
+            completeness (object) *required*
+              status (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated") *required* - Current lifecycle or verification status.
+              conditions (array) *required* [minItems: 1] [maxItems: 3]
+                items (enum: "complete_within_window", "policy_filtered", "attach_limited", "truncated")
+              policy_filtered_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              attach_limited_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              truncated_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              unavailable_sections (array) *required*
+                items (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline")
+              excluded (array) *required*
+                items (object)
+                  section (enum: "frames", "dom", "accessibility", "scripts", "script_sources", "resources", "network_requests", "network_initiators", "console_events", "console_text", "websocket_connections", "websocket_frames", "websocket_shapes", "json_body_shapes", "workers", "storage", "storage_keys", "metadata", "webmcp_tools", "screenshot", "source_maps", "timeline") *required*
+                  reason (enum: "disallowed_origin", "unsupported_url", "unattributed_origin", "not_approved", "out_of_target_scope", "provider_unavailable", "invalid_protocol_value", "resource_budget_exhausted") *required*
+                  count *required*
+                    anyOf:
+                      - integer [minimum: 0] [maximum: 9007199254740991]
+                      - null
+              dropped_events (object) *required*
+                scripts (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                network_requests (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                console_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                websocket_connections (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                websocket_frames (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                webmcp_tools (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                timeline_events (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                total (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+            limitations (array) *required*
+              items (string)
+          - null
+    before_scenario (object) - Earlier complete normalized_result from capture_browser_scenario.
+      browser (object) *required*
+        mode (enum: "launch", "connect") *required* - Operation mode that selects the requested behavior.
+        process_ownership (enum: "provider-owned", "external") *required*
+        cleanup (enum: "terminated-owned-process", "disconnected-external") *required*
+        product (string) *required* [minLength: 1]
+        version (string) *required* [minLength: 1]
+      scenario (object) *required*
+        start_origin (string) *required* [minLength: 1]
+        action_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+        secret_references (array) *required*
+          items (string) [minLength: 1]
+        network_content (object) *required*
+          request_body (boolean) *required*
+          response_body (boolean) *required*
+          header_values (boolean) *required*
+        event_families (array)
+          items (enum: "console", "page-errors", "network", "websockets", "frames", "workers", "popups", "downloads")
+      duration_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+      steps (array) *required* [minItems: 1]
+        items
+          anyOf:
+            - object
+              step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              step_id (string) *required* [minLength: 1]
+              action (string) *required* [minLength: 1]
+              elapsed_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              before_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              after_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              event_sequence_start (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+              event_sequence_end (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              artifacts (object) *required*
+                screenshot *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                        media_type (const "image/png") *required*
+                        data_base64 (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                dom *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                accessibility *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                url *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        url (string) *required*
+                        origin *required*
+                          anyOf:
+                            - string
+                            - null
+                        query_parameter_names (array) *required*
+                          items (string)
+                        redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                history *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        length (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        current_url (object) *required*
+                          url (string) *required*
+                          origin *required*
+                            anyOf:
+                              - string
+                              - null
+                          query_parameter_names (array) *required*
+                            items (string)
+                          redacted (boolean) *required*
+                        navigation_entries (array) *required*
+                          items (object)
+                            type (enum: "navigate", "reload", "back_forward", "prerender", "unknown") *required*
+                            name (object) *required* - Exact name used by this operation.
+                              url (string) *required*
+                              origin *required*
+                                anyOf:
+                                  - string
+                                  - null
+                              query_parameter_names (array) *required*
+                                items (string)
+                              redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                storage *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        cookies (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        local_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        session_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+              completeness *required*
+                oneOf:
+                  - object
+                    status (const "complete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const true) *required*
+                    missing_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "incomplete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "truncated") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required*
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+              status (const "completed") *required* - Current lifecycle or verification status.
+              error (null) *required* - Structured, caller-actionable error when the operation fails.
+            - object
+              step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              step_id (string) *required* [minLength: 1]
+              action (string) *required* [minLength: 1]
+              elapsed_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              before_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              after_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              event_sequence_start (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+              event_sequence_end (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              artifacts (object) *required*
+                screenshot *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                        media_type (const "image/png") *required*
+                        data_base64 (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                dom *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                accessibility *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                url *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        url (string) *required*
+                        origin *required*
+                          anyOf:
+                            - string
+                            - null
+                        query_parameter_names (array) *required*
+                          items (string)
+                        redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                history *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        length (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        current_url (object) *required*
+                          url (string) *required*
+                          origin *required*
+                            anyOf:
+                              - string
+                              - null
+                          query_parameter_names (array) *required*
+                            items (string)
+                          redacted (boolean) *required*
+                        navigation_entries (array) *required*
+                          items (object)
+                            type (enum: "navigate", "reload", "back_forward", "prerender", "unknown") *required*
+                            name (object) *required* - Exact name used by this operation.
+                              url (string) *required*
+                              origin *required*
+                                anyOf:
+                                  - string
+                                  - null
+                              query_parameter_names (array) *required*
+                                items (string)
+                              redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                storage *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        cookies (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        local_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        session_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+              completeness *required*
+                oneOf:
+                  - object
+                    status (const "complete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const true) *required*
+                    missing_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "incomplete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "truncated") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required*
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+              status (enum: "failed", "cancelled") *required* - Current lifecycle or verification status.
+              error (string) *required* - Structured, caller-actionable error when the operation fails.
+      events (object) *required*
+        retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        dropped (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        items (array) *required*
+          items
+            anyOf:
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "console") *required*
+                level (string) *required* [minLength: 1]
+                text (string) *required*
+                url *required*
+                  anyOf:
+                    - object
+                      url (string) *required*
+                      origin *required*
+                        anyOf:
+                          - string
+                          - null
+                      query_parameter_names (array) *required*
+                        items (string)
+                      redacted (boolean) *required*
+                    - null
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "page-error") *required*
+                message (string) *required*
+                stack *required*
+                  anyOf:
+                    - string
+                    - null
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "response") *required*
+                status (integer) *required* - Current lifecycle or verification status. [minimum: 100] [maximum: 599]
+                failure (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request-failed") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (string) *required* [minLength: 1]
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request-finished") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request-unfinished") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (null) *required*
+                reason (enum: "capture-ended", "cancelled") *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "network-content") *required*
+                transaction_id (string) *required* [minLength: 1]
+                source_event_sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                phase (enum: "request", "response") *required* - Current plan or execution phase of the operation.
+                headers *required*
+                  anyOf:
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "unavailable") *required*
+                      message (string) *required* [minLength: 1]
+                    - object
+                      state (const "captured") *required*
+                      items (array) *required*
+                        items (object)
+                          name (string) *required* - Exact name used by this operation. [minLength: 1]
+                          value *required*
+                            anyOf:
+                              - string
+                              - null
+                          redacted (boolean) *required*
+                body *required*
+                  anyOf:
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "not_exposed") *required*
+                    - object
+                      state (const "unavailable") *required*
+                      reason (enum: "request-failed", "response-unfinished", "body-read-failed", "body-read-timeout", "cancelled", "capture-ended") *required*
+                      message (string) *required* [minLength: 1]
+                    - object
+                      state (const "captured") *required*
+                      representation (enum: "browser-exposed-request-bytes", "playwright-response-body-bytes", "browser-decoded-response-bytes") *required*
+                      encoding (const "base64") *required*
+                      content (string) *required*
+                      bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                      media_type *required*
+                        anyOf:
+                          - string
+                          - null
+                      redacted (boolean) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "websocket-opened", "websocket-closed") *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "websocket-frame-sent", "websocket-frame-received") *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                payload_bytes (integer) *required* - Byte count for payload. [minimum: 0] [maximum: 9007199254740991]
+                truncated (boolean) *required*
+                payload_type (const "text") *required*
+                payload_text (string) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "websocket-frame-sent", "websocket-frame-received") *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                payload_bytes (integer) *required* - Byte count for payload. [minimum: 0] [maximum: 9007199254740991]
+                truncated (boolean) *required*
+                payload_type (const "binary") *required*
+                payload_text (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "frame-attached", "frame-detached", "frame-navigated", "worker-created", "worker-closed", "popup-opened", "popup-closed") *required*
+                url *required*
+                  anyOf:
+                    - object
+                      url (string) *required*
+                      origin *required*
+                        anyOf:
+                          - string
+                          - null
+                      query_parameter_names (array) *required*
+                        items (string)
+                      redacted (boolean) *required*
+                    - null
+                name *required* - Exact name used by this operation.
+                  anyOf:
+                    - string
+                    - null
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "download-cancelled") *required*
+                suggested_filename (string) *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+      completeness *required*
+        oneOf:
+          - object
+            status (const "complete") *required* - Current lifecycle or verification status.
+            equality_eligible (const true) *required*
+            missing_sections (array) *required* [minItems: 0] [maxItems: 0]
+              items
+            truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+              items
+          - object
+            status (const "incomplete") *required* - Current lifecycle or verification status.
+            equality_eligible (const false) *required*
+            missing_sections (array) *required* [minItems: 1]
+              items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+            truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+              items
+          - object
+            status (const "truncated") *required* - Current lifecycle or verification status.
+            equality_eligible (const false) *required*
+            missing_sections (array) *required*
+              items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+            truncated_sections (array) *required* [minItems: 1]
+              items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+      limitations (array) *required*
+        items (string) [minLength: 1]
+    after_scenario (object) - Later complete normalized_result from capture_browser_scenario.
+      browser (object) *required*
+        mode (enum: "launch", "connect") *required* - Operation mode that selects the requested behavior.
+        process_ownership (enum: "provider-owned", "external") *required*
+        cleanup (enum: "terminated-owned-process", "disconnected-external") *required*
+        product (string) *required* [minLength: 1]
+        version (string) *required* [minLength: 1]
+      scenario (object) *required*
+        start_origin (string) *required* [minLength: 1]
+        action_count (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+        secret_references (array) *required*
+          items (string) [minLength: 1]
+        network_content (object) *required*
+          request_body (boolean) *required*
+          response_body (boolean) *required*
+          header_values (boolean) *required*
+        event_families (array)
+          items (enum: "console", "page-errors", "network", "websockets", "frames", "workers", "popups", "downloads")
+      duration_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+      steps (array) *required* [minItems: 1]
+        items
+          anyOf:
+            - object
+              step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              step_id (string) *required* [minLength: 1]
+              action (string) *required* [minLength: 1]
+              elapsed_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              before_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              after_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              event_sequence_start (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+              event_sequence_end (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              artifacts (object) *required*
+                screenshot *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                        media_type (const "image/png") *required*
+                        data_base64 (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                dom *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                accessibility *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                url *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        url (string) *required*
+                        origin *required*
+                          anyOf:
+                            - string
+                            - null
+                        query_parameter_names (array) *required*
+                          items (string)
+                        redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                history *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        length (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        current_url (object) *required*
+                          url (string) *required*
+                          origin *required*
+                            anyOf:
+                              - string
+                              - null
+                          query_parameter_names (array) *required*
+                            items (string)
+                          redacted (boolean) *required*
+                        navigation_entries (array) *required*
+                          items (object)
+                            type (enum: "navigate", "reload", "back_forward", "prerender", "unknown") *required*
+                            name (object) *required* - Exact name used by this operation.
+                              url (string) *required*
+                              origin *required*
+                                anyOf:
+                                  - string
+                                  - null
+                              query_parameter_names (array) *required*
+                                items (string)
+                              redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                storage *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        cookies (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        local_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        session_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+              completeness *required*
+                oneOf:
+                  - object
+                    status (const "complete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const true) *required*
+                    missing_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "incomplete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "truncated") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required*
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+              status (const "completed") *required* - Current lifecycle or verification status.
+              error (null) *required* - Structured, caller-actionable error when the operation fails.
+            - object
+              step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              step_id (string) *required* [minLength: 1]
+              action (string) *required* [minLength: 1]
+              elapsed_ms (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              before_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              after_url (object) *required*
+                url (string) *required*
+                origin *required*
+                  anyOf:
+                    - string
+                    - null
+                query_parameter_names (array) *required*
+                  items (string)
+                redacted (boolean) *required*
+              event_sequence_start (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+              event_sequence_end (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+              artifacts (object) *required*
+                screenshot *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                        media_type (const "image/png") *required*
+                        data_base64 (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                dom *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                accessibility *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                        bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        text (string) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                url *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        url (string) *required*
+                        origin *required*
+                          anyOf:
+                            - string
+                            - null
+                        query_parameter_names (array) *required*
+                          items (string)
+                        redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                history *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        length (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                        current_url (object) *required*
+                          url (string) *required*
+                          origin *required*
+                            anyOf:
+                              - string
+                              - null
+                          query_parameter_names (array) *required*
+                            items (string)
+                          redacted (boolean) *required*
+                        navigation_entries (array) *required*
+                          items (object)
+                            type (enum: "navigate", "reload", "back_forward", "prerender", "unknown") *required*
+                            name (object) *required* - Exact name used by this operation.
+                              url (string) *required*
+                              origin *required*
+                                anyOf:
+                                  - string
+                                  - null
+                              query_parameter_names (array) *required*
+                                items (string)
+                              redacted (boolean) *required*
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+                storage *required*
+                  oneOf:
+                    - object
+                      state (const "captured") *required*
+                      value (object) *required*
+                        cookies (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                domain (string) *required*
+                                path (string) *required* - Local filesystem path used by this operation.
+                                secure (boolean) *required*
+                                http_only (boolean) *required*
+                                same_site (enum: "Strict", "Lax", "None") *required*
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        local_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                        session_storage (array) *required*
+                          items
+                            oneOf:
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "hashed") *required*
+                                value_sha256 (string) *required* - Exact SHA-256 digest of value. [pattern: "^[a-f0-9]{64}$"]
+                              - object
+                                name (string) *required* - Exact name used by this operation.
+                                value_state (const "redacted-secret") *required*
+                                value_sha256 (null) *required* - Exact SHA-256 digest of value.
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "missing") *required*
+                      reason (string) *required* [minLength: 1]
+                    - object
+                      state (const "truncated") *required*
+                      observed (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      reason (string) *required* [minLength: 1]
+              completeness *required*
+                oneOf:
+                  - object
+                    status (const "complete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const true) *required*
+                    missing_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "incomplete") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+                      items
+                  - object
+                    status (const "truncated") *required* - Current lifecycle or verification status.
+                    equality_eligible (const false) *required*
+                    missing_sections (array) *required*
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+                    truncated_sections (array) *required* [minItems: 1]
+                      items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+              status (enum: "failed", "cancelled") *required* - Current lifecycle or verification status.
+              error (string) *required* - Structured, caller-actionable error when the operation fails.
+      events (object) *required*
+        retained (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        dropped (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+        items (array) *required*
+          items
+            anyOf:
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "console") *required*
+                level (string) *required* [minLength: 1]
+                text (string) *required*
+                url *required*
+                  anyOf:
+                    - object
+                      url (string) *required*
+                      origin *required*
+                        anyOf:
+                          - string
+                          - null
+                      query_parameter_names (array) *required*
+                        items (string)
+                      redacted (boolean) *required*
+                    - null
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "page-error") *required*
+                message (string) *required*
+                stack *required*
+                  anyOf:
+                    - string
+                    - null
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "response") *required*
+                status (integer) *required* - Current lifecycle or verification status. [minimum: 100] [maximum: 599]
+                failure (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request-failed") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (string) *required* [minLength: 1]
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request-finished") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                transaction_id (string) *required* [minLength: 1]
+                redirected_from_transaction_id *required*
+                  anyOf:
+                    - string [minLength: 1]
+                    - null
+                redirected_from_transaction_state (enum: "root", "unknown")
+                method (string) *required* [minLength: 1]
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                resource_type (string) *required* [minLength: 1]
+                header_names (array) *required*
+                  items (string)
+                kind (const "request-unfinished") *required*
+                status (null) *required* - Current lifecycle or verification status.
+                failure (null) *required*
+                reason (enum: "capture-ended", "cancelled") *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "network-content") *required*
+                transaction_id (string) *required* [minLength: 1]
+                source_event_sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                phase (enum: "request", "response") *required* - Current plan or execution phase of the operation.
+                headers *required*
+                  anyOf:
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "unavailable") *required*
+                      message (string) *required* [minLength: 1]
+                    - object
+                      state (const "captured") *required*
+                      items (array) *required*
+                        items (object)
+                          name (string) *required* - Exact name used by this operation. [minLength: 1]
+                          value *required*
+                            anyOf:
+                              - string
+                              - null
+                          redacted (boolean) *required*
+                body *required*
+                  anyOf:
+                    - object
+                      state (const "not_requested") *required*
+                    - object
+                      state (const "not_exposed") *required*
+                    - object
+                      state (const "unavailable") *required*
+                      reason (enum: "request-failed", "response-unfinished", "body-read-failed", "body-read-timeout", "cancelled", "capture-ended") *required*
+                      message (string) *required* [minLength: 1]
+                    - object
+                      state (const "captured") *required*
+                      representation (enum: "browser-exposed-request-bytes", "playwright-response-body-bytes", "browser-decoded-response-bytes") *required*
+                      encoding (const "base64") *required*
+                      content (string) *required*
+                      bytes (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                      sha256 (string) *required* [pattern: "^[a-f0-9]{64}$"]
+                      media_type *required*
+                        anyOf:
+                          - string
+                          - null
+                      redacted (boolean) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "websocket-opened", "websocket-closed") *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "websocket-frame-sent", "websocket-frame-received") *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                payload_bytes (integer) *required* - Byte count for payload. [minimum: 0] [maximum: 9007199254740991]
+                truncated (boolean) *required*
+                payload_type (const "text") *required*
+                payload_text (string) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "websocket-frame-sent", "websocket-frame-received") *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+                payload_bytes (integer) *required* - Byte count for payload. [minimum: 0] [maximum: 9007199254740991]
+                truncated (boolean) *required*
+                payload_type (const "binary") *required*
+                payload_text (null) *required*
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (enum: "frame-attached", "frame-detached", "frame-navigated", "worker-created", "worker-closed", "popup-opened", "popup-closed") *required*
+                url *required*
+                  anyOf:
+                    - object
+                      url (string) *required*
+                      origin *required*
+                        anyOf:
+                          - string
+                          - null
+                      query_parameter_names (array) *required*
+                        items (string)
+                      redacted (boolean) *required*
+                    - null
+                name *required* - Exact name used by this operation.
+                  anyOf:
+                    - string
+                    - null
+              - object
+                sequence (integer) *required* [minimum: 1] [maximum: 9007199254740991]
+                step_index (integer) *required* [minimum: 0] [maximum: 9007199254740991]
+                kind (const "download-cancelled") *required*
+                suggested_filename (string) *required*
+                url (object) *required*
+                  url (string) *required*
+                  origin *required*
+                    anyOf:
+                      - string
+                      - null
+                  query_parameter_names (array) *required*
+                    items (string)
+                  redacted (boolean) *required*
+      completeness *required*
+        oneOf:
+          - object
+            status (const "complete") *required* - Current lifecycle or verification status.
+            equality_eligible (const true) *required*
+            missing_sections (array) *required* [minItems: 0] [maxItems: 0]
+              items
+            truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+              items
+          - object
+            status (const "incomplete") *required* - Current lifecycle or verification status.
+            equality_eligible (const false) *required*
+            missing_sections (array) *required* [minItems: 1]
+              items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+            truncated_sections (array) *required* [minItems: 0] [maxItems: 0]
+              items
+          - object
+            status (const "truncated") *required* - Current lifecycle or verification status.
+            equality_eligible (const false) *required*
+            missing_sections (array) *required*
+              items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+            truncated_sections (array) *required* [minItems: 1]
+              items (enum: "action", "screenshot", "dom", "accessibility", "url", "history", "storage", "events", "frames", "workers", "popups", "websockets")
+      limitations (array) *required*
+        items (string) [minLength: 1]
+    normalization (object) - Exact-literal rules committed in the comparison result. [default: {"rules":[]}]
+      rules (array) [default: []]
+        items (object)
+          rule_id (string) *required* - Stable rule identity; rules execute in rule_id order. [minLength: 1]
+          artifacts (array) *required* - Artifact families whose durable string fields use this rule. [minItems: 1]
+            items (enum: "action_state", "dom", "accessibility", "url", "history", "storage", "events")
+          match (string) *required* - Exact public literal to replace; regular expressions are not used. [minLength: 1]
+          replacement (string) *required* - Recorded replacement text used in normalized comparison.
+  Parameter summary only. Full input schema: mcp({"describe":"rea_compare_web_captures","server":"rea"})
+
+rea_export_web_scripts
+  Export JavaScript bytes already retained in one local inspect_web_page or capture_browser_scenario JSON capture (normalized result or complete Evidence). Writes scripts and a digest-verified manifest into an absent absolute output_directory. Returns all source URLs, script or transaction/event references, unavailable states, and an analysis_input for analyze_javascript_application when any bytes were exported. Include script sources in inspect_web_page or select capture.network.response_body in scenarios. No refetch or execution. Safe unambiguous URL layouts preserve relative module paths; versions, query variants, inline scripts, and path collisions are isolated with explicit resolution limitations.
+
+  Shape:
+    type __schema0 = __schema1;
+    type __schema2 = __schema1;
+    type __schema1 = string;
+    
+    { capture_path: __schema0; output_directory: __schema2; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_export_web_scripts","server":"rea"})
+
+rea_trace_web_module_imports
+  Trace one exported website script's outgoing native ES imports/re-exports, using exact URL and optional selected import-map context. Reads a local export_web_scripts manifest and verifies the selected source's SHA-256/size; returns source positions, native resolved URLs or exact errors, every matching captured candidate and explicit unknown execution. Query/fragment identities are preserved. Computed imports and bundler IDs remain unknown. Select importer_url for unknown inline/document-base context. Caller-supplied Chromium executes only a trusted REA resolver stub in an owned context with page requests locally fulfilled/blocked; no captured application execution or asset refetch. Requires absolute REA_BROWSER_EXECUTABLE for literal imports. 32 MiB manifest, 16 MiB source, 4 MiB map and 20-second native deadline; cleanup may extend the deadline.
+
+  Shape:
+    type __schema0 = __schema1;
+    type __schema2 = number;
+    type __schema3 = __schema4;
+    type __schema5 = { path: __schema1; base_url: string; };
+    type __schema1 = string;
+    type __schema4 = string;
+    
+    { manifest_path: __schema0; script_index: __schema2; importer_url?: __schema3; import_map?: __schema5; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_trace_web_module_imports","server":"rea"})
+
+rea_trace_web_source_location
+  Trace one generated position in an exported website script through an explicitly paired local source map. Verifies manifest, selected script and map SHA-256/byte identities; returns every equal-position mapping, reported source/root, resolved source URL, embedded sourcesContent and original position inline. One-based lines and zero-based UTF-16 columns; greatest generated position <= requested across lines. Duplicate sources and generated-only mappings remain distinct. Caller-selected pairing does not establish deployment authenticity or execution. Regular maps and inline indexed sections only; external section URLs are unsupported. No network access or application execution; uses the pinned upstream codec in an owned Node process with private temporary files, independent 192 MiB old-generation heap and 20-second deadline. 4 MiB map, 32 MiB reply; complete evidence or actionable resource failure. Cleanup may extend the deadline.
+
+  Shape:
+    type __schema0 = __schema1;
+    type __schema2 = number;
+    type __schema3 = { path: __schema1; url: string; };
+    type __schema4 = { line: number; column: number; };
+    type __schema1 = string;
+    
+    { manifest_path: __schema0; script_index: __schema2; source_map: __schema3; generated_position: __schema4; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_trace_web_source_location","server":"rea"})
+
+rea_capture_web_screenshot
+  Capture the current visible viewport of one configured page as an inline, content-addressed PNG artifact. The operation never scrolls, navigates, or evaluates page JavaScript.
+
+  Shape:
+    type __schema0 = string;
+    type __schema1 = string[];
+    type __schema2 = string;
+    
+    { cdp_endpoint: __schema0; allowed_origins?: __schema1; target_id: __schema2; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_capture_web_screenshot","server":"rea"})
+
+rea_compare_web_screenshots
+  Compare two self-verifying PNG screenshot artifacts with local pixel metrics. Returns exact changed-pixel ratios and channel deltas without OCR or external services.
+
+  Shape:
+    type __schema0 = { sha256: __schema1; bytes: __schema2; media_type: __schema3; data_base64: __schema4; };
+    type __schema5 = number;
+    type __schema1 = string;
+    type __schema2 = number;
+    type __schema3 = "image/png";
+    type __schema4 = string;
+    
+    { before: __schema0; after: __schema0; channel_threshold?: __schema5; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_compare_web_screenshots","server":"rea"})
+
+rea_inspect_web_event_listeners
+  Inspect listeners registered directly on the first main-document CSS match in one selected CDP page. Returns event flags, native callback locations, source ownership and exact script text/digests inline. Does not dispatch events, evaluate JavaScript or invoke handlers. Delegated ancestor/framework listeners and execution history remain unknown. Releases REA's object group and transport, preserving the external page.
+
+  Shape:
+    type __schema0 = string;
+    type __schema1 = string[];
+    type __schema2 = string;
+    type __schema3 = string;
+    
+    { cdp_endpoint: __schema0; allowed_origins?: __schema1; target_id: __schema2; selector: __schema3; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_inspect_web_event_listeners","server":"rea"})
+
+rea_inspect_web_network_capture
+  Request detail summary for capture identity and counts; then page retained records with inspect_analysis_view kind capture (preview or complete), avoiding repeated decoding. Default detail complete preserves existing inline delivery. Inspect retained local HAR 1.2, native mitmproxy, Fiddler SAZ or aioquic 1.5.0 JSON qlog 0.3 events without contacting recorded URLs. Returns original ordinals, pointers/byte ranges/archive member names, preserved producer fields, precise numeric representations and exact exposed binary bytes inline. Excludes known transport credentials and explicitly marked values. Decodes every record before optional ordinal selection; malformed or oversized captures return no partial success. Duplicate JSON members are invalid; prototype-named members such as __proto__ are preserved as ordinary own JSON members without prototype mutation. Qlog reports trace-scoped STREAM interval unions and endpoint loss declarations; it does not recover bodies, prove network loss or correlate PCAP. Other qlog layouts are unsupported. Uses pinned upstream parsers, owned temporary files and bounded offline processes. SAZ preserves HTTP fields, XML metadata and encoded body/message bytes without replay or HAR conversion; encrypted archives are unsupported. Native mitmproxy requires caller-supplied mitmdump 12.2.3 on Linux. Browser transaction IDs, runtime attribution and original bytes of HAR Unicode text remain unknown.
+
+  Shape:
+    type __schema0 = string;
+    type __schema1 = "har" | "mitmproxy" | "saz" | "qlog";
+    type __schema2 = __schema3;
+    type __schema5 = __schema6;
+    type __schema7 = __schema8;
+    type __schema3 = __schema4[];
+    type __schema6 = string[];
+    type __schema8 = "complete" | "summary";
+    type __schema4 = number;
+    
+    { capture_path: __schema0; format: __schema1; record_ordinals?: __schema2; sensitive_values?: __schema5; detail?: __schema7; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_inspect_web_network_capture","server":"rea"})
+
+rea_inspect_web_page
+  Passively inspect one selected page target through CDP without evaluating JavaScript, navigating, clicking, closing, or mutating the page. If no origin filter is supplied, capture is scoped to the target's current origin. Returns DOM structure, accessibility, scripts, resources, attach-window network and console metadata, workers, and redacted storage inventory as Evidence.
+
+  Shape:
+    type __schema1 = string;
+    type __schema2 = string[];
+    type __schema3 = string;
+    type __schema4 = number;
+    type __schema5 = boolean;
+    type __schema6 = boolean;
+    type __schema7 = boolean;
+    type __schema8 = boolean;
+    type __schema9 = boolean;
+    type __schema10 = boolean;
+    type __schema11 = false;
+    type __schema13 = true;
+    
+    { cdp_endpoint: __schema1; allowed_origins?: __schema2; target_id: __schema3; observation_ms?: __schema4; include_accessibility_text?: __schema5; include_console_text?: __schema6; include_json_body_shapes?: __schema7; include_websocket_shapes?: __schema8; include_storage_keys?: __schema9; include_storage_fingerprints?: __schema10; include_script_sources?: __schema11 | __schema13; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_inspect_web_page","server":"rea"})
+
+rea_observe_web_execution
+  Instrument one selected CDP page for a finite, externally driven precise coverage window. Resets execution counters and prevents optimized execution until stopped. Returns complete nested UTF-16 ranges/counts, independently hashed script text and request initiator associations by session script ID. Does not navigate, click, evaluate selected code or close the externally owned page. Navigation ends document-scoped collection; workers and UI causality remain outside this claim. Emits an actual armed progress notification before external actions.
+
+  Shape:
+    type __schema0 = string;
+    type __schema1 = string[];
+    type __schema2 = string;
+    type __schema3 = number;
+    
+    { cdp_endpoint: __schema0; allowed_origins?: __schema1; target_id: __schema2; observation_ms?: __schema3; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_observe_web_execution","server":"rea"})
+
+rea_observe_web_session
+  Arm a CDP observation window of the requested duration while the user operates the page. By default it follows the selected target's current origin; an explicit origin list controls which origins may be retained. Records navigation, redirect, lifecycle, and failure events.
+
+  Shape:
+    type __schema0 = string;
+    type __schema1 = string[];
+    type __schema2 = string;
+    type __schema3 = number;
+    
+    { cdp_endpoint: __schema0; allowed_origins?: __schema1; target_id: __schema2; observation_ms?: __schema3; }
+  Parameter summary only. Full input schema: mcp({"describe":"rea_observe_web_session","server":"rea"})
+
+
+12 of 17 — offset: 12 for more

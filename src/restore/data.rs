@@ -38,6 +38,7 @@ use crate::data::snapshot::{TypedValue, open_table_rows, sha256_file};
 use crate::db::{DbSession, DbValue};
 use crate::description::{TableDescription, read_description};
 use crate::error::ToolError;
+use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 /// Bound-parameter budget per INSERT statement (SQL Server caps at 2100).
 const PARAM_BUDGET: usize = 2000;
@@ -267,11 +268,18 @@ async fn load_worker<'a, S: DbSession>(
 
 /// Load one table on its worker session: verify the snapshot file, then one
 /// transaction holding the whole load, so a failure rolls back to empty.
+#[tracing::instrument(level = "info", skip_all, fields(table = %item.qn))]
 async fn load_one<S: DbSession>(
     session: &mut S,
     desc_dir: &Path,
     item: &LoadItem,
 ) -> Result<u64, ToolError> {
+    // Progress: the manifest records the snapshot's row count, so this is
+    // a counted bar; chunks increment it as they are inserted.
+    let span = tracing::Span::current();
+    span.pb_set_message(&item.qn);
+    span.pb_set_style(&crate::progress::counted_style());
+    span.pb_set_length(item.entry.row_count);
     // Fail closed before touching the database: the file must exist under
     // the snapshot root and match the manifest's digest.
     let path = safe_join(desc_dir, &item.entry.path)?;
@@ -387,6 +395,7 @@ async fn stream_insert<S: DbSession>(
         total += 1;
         if chunk.len() >= rows_per_stmt {
             flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
+            tracing::Span::current().pb_inc(chunk.len() as u64);
             chunk.clear();
         }
     }
@@ -398,6 +407,7 @@ async fn stream_insert<S: DbSession>(
     }
     if !chunk.is_empty() {
         flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
+        tracing::Span::current().pb_inc(chunk.len() as u64);
     }
     Ok(total)
 }

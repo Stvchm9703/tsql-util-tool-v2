@@ -230,6 +230,10 @@ pub async fn connect_sqlserver(cfg: &SqlServerConfig) -> Result<SqlServerSession
     tcfg.authentication(AuthMethod::sql_server(&cfg.username, &cfg.password));
     // The driver is built without TLS support; do not negotiate encryption.
     tcfg.encryption(EncryptionLevel::NotSupported);
+    // Backups stream millions of rows; the driver's 30s default command
+    // timeout aborts the stream while the server prepares the next batch.
+    // Wait indefinitely instead (abort stays possible via Ctrl-C).
+    tcfg.command_timeout(None);
 
     let addr = tcfg.get_addr();
     let tcp = TcpStream::connect(&addr)

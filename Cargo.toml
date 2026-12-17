@@ -30,6 +30,10 @@ dotenvy = "0.15.7"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 sevenz-rust2 = "0.28.0"
+tracing-indicatif = "0.3.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+indicatif = "0.18"
 
 [dev-dependencies]
 sha2 = "0.11.3"

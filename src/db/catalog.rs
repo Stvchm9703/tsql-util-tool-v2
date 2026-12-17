@@ -120,7 +120,7 @@ SELECT s.name AS schema_name, o.name AS object_name, \
 p.name AS parameter_name, p.parameter_id, \
 TYPE_NAME(p.user_type_id) AS type_name, \
 p.max_length, p.precision, p.scale, p.is_output, \
-OBJECT_DEFINITION(p.default_object_id) AS default_definition \
+CAST(p.default_value AS nvarchar(max)) AS default_definition \
 FROM sys.parameters p \
 JOIN sys.objects o ON o.object_id = p.object_id \
 JOIN sys.schemas s ON s.schema_id = o.schema_id \
