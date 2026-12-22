@@ -385,7 +385,7 @@ pub fn plan_data_change(
         None => None,
     };
 
-    let before_complete = before_staged.as_ref().is_some_and(|s| {
+    let before_complete = before_staged.as_ref().is_some_and(|_s| {
         before
             .map(|(_, e)| {
                 matches!(

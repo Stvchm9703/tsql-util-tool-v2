@@ -98,6 +98,7 @@ fn datasync_args(
         output: output.into(),
         project: project.into(),
         table_prefix: None,
+        exclude_tables: Vec::new(),
         jobs,
     }
 }

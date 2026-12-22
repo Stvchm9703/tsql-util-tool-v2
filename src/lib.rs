@@ -13,6 +13,7 @@ pub mod prisma;
 pub mod progress;
 pub mod restore;
 pub mod sql;
+pub mod table_filter;
 pub mod template;
 pub mod tui;
 pub mod usecases;

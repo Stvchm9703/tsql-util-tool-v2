@@ -39,10 +39,10 @@ version-check SOURCE TARGET
 
 live (needs `DATABASE_CONNECTION`):
 ```
-backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive]
+backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--exclude-table PATTERN] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive]
   description tree + complete, validated Parquet snapshots; --emit-sql also exports object SQL (raw fallback with warning per object)
   --jobs: tables pulled in parallel, one connection each; --archive: pack into a verified OUTPUT.7z, then remove the directory
-restore DESC_DIR|BACKUP.7z [--strict] [--skip-data] [-j|--jobs N]
+restore DESC_DIR|BACKUP.7z [--strict] [--skip-data] [--exclude-table PATTERN] [-j|--jobs N]
   recreate objects in dependency order, then load table data from the backup's Parquet snapshots (only into tables created by this run; constraints re-checked after load); --strict aborts at first error
 ```
 
@@ -57,7 +57,7 @@ migrate rollback | down [-C PROJECT] [--steps N]
 migrate status [-C PROJECT] [--exit-code] [--quiet]
 migrate load [-C PROJECT] [--schema PATH]
 migrate history [-C PROJECT]
-datasync SOURCE TARGET -o OUTPUT [-C PROJECT] [--table-prefix PREFIX] [-j|--jobs N]
+datasync SOURCE TARGET -o OUTPUT [-C PROJECT] [--table-prefix PREFIX] [--exclude-table PATTERN] [-j|--jobs N]
   keyed data change planned into a bundle (SQL + `.data/` sidecars, digests); no MERGE anywhere; tables planned on parallel threads, all-or-nothing
 convert-csv SOURCE-CSV --table DESCRIPTION-TOML -o DEST --confirm-complete
   legacy complete CSV snapshot -> validated Parquet

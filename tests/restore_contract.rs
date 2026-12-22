@@ -21,6 +21,7 @@ fn opts(strict: bool) -> RestoreOptions {
     RestoreOptions {
         strict,
         load_data: true,
+        exclude_tables: Vec::new(),
     }
 }
 
@@ -426,6 +427,7 @@ async fn restore_skip_data_loads_nothing() {
     let skip = RestoreOptions {
         strict: false,
         load_data: false,
+        exclude_tables: Vec::new(),
     };
     let report = restore_descriptions(&mut sessions, &root, &skip)
         .await
@@ -447,4 +449,45 @@ async fn restore_skip_data_loads_nothing() {
             .iter()
             .any(|(q, _)| q.contains("CONSTRAINT"))
     );
+}
+
+#[tokio::test]
+async fn restore_exclude_table_creates_but_does_not_load() {
+    let root = temp_root("exclude");
+    write_description(&root, &identity_users_set()).expect("write description tree");
+    let entry = snapshot_entry(&root, "dbo.users", 5);
+    write_manifest(&root, &[entry]);
+
+    let mut sessions = [FakeSession::new()];
+    let opts = RestoreOptions {
+        strict: false,
+        load_data: true,
+        exclude_tables: vec!["re:^dbo\\.USERS$".to_string()],
+    };
+    let report = restore_descriptions(&mut sessions, &root, &opts)
+        .await
+        .expect("restore with an excluded table must succeed");
+
+    assert!(report.created.contains(&"dbo.users".to_string()));
+    let data = report.data.expect("data phase ran");
+    assert!(data.loaded.is_empty(), "{data:?}");
+    assert!(
+        data.skipped
+            .iter()
+            .any(|(n, r)| n == "dbo.users" && r.contains("excluded")),
+        "{data:?}"
+    );
+    assert!(
+        !sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q.contains("INSERT INTO"))
+    );
+
+    let bad = RestoreOptions {
+        strict: false,
+        load_data: true,
+        exclude_tables: vec!["re:(".to_string()],
+    };
+    assert!(restore_descriptions(&mut sessions, &root, &bad).await.is_err());
 }

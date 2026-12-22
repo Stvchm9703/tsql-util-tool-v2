@@ -234,6 +234,10 @@ pub async fn connect_sqlserver(cfg: &SqlServerConfig) -> Result<SqlServerSession
     // timeout aborts the stream while the server prepares the next batch.
     // Wait indefinitely instead (abort stays possible via Ctrl-C).
     tcfg.command_timeout(None);
+    // nvarchar columns may hold lone UTF-16 surrogates (legal in SQL Server,
+    // invalid in Rust strings). Strict decoding aborts the whole backup with
+    // "nvarchar: invalid UTF-16 sequence"; decode lossily (U+FFFD) instead.
+    tcfg.lossy_utf16_decoding(true);
 
     let addr = tcfg.get_addr();
     let tcp = TcpStream::connect(&addr)

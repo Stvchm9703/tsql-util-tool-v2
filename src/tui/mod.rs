@@ -287,6 +287,7 @@ impl LiveTask {
 
     fn spawn_restore(args: RestoreArgs) -> Self {
         let strict = args.strict;
+        let exclude_tables = args.exclude_tables;
         let desc_dir = args.desc_dir;
         let (tx, rx) = mpsc::channel();
         let handle = tokio::spawn(async move {
@@ -300,6 +301,7 @@ impl LiveTask {
                         strict,
                         // The TUI restore form has no --skip-data toggle.
                         load_data: true,
+                        exclude_tables,
                     },
                 )
                 .await,
@@ -499,12 +501,14 @@ async fn run_migrate(args: MigrateArgs) -> Result<MigrateOutcome, ToolError> {
             output,
             project,
             table_prefix,
+            exclude_tables,
         } => run_datasync(DatasyncArgs {
             source,
             target,
             output,
             project,
             table_prefix,
+            exclude_tables,
             // The TUI form has no worker-count input yet.
             jobs: default_jobs(),
         })

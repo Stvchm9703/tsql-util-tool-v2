@@ -147,6 +147,7 @@ fn opts() -> BackupOptions {
     BackupOptions {
         skip_data: false,
         table_prefix: String::new(),
+        exclude_tables: Vec::new(),
         emit_sql: false,
         db_name: "contract".to_string(),
         jobs: 1,

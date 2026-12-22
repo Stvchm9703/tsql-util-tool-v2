@@ -6,4 +6,5 @@
 
 # gnerated
 snapshots/
+snapshot/
 .env

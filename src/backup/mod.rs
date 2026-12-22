@@ -16,6 +16,7 @@ use crate::db::DbSession;
 use crate::description::{DescriptionSet, Engine, write_description};
 use crate::error::ToolError;
 use crate::sql::format::format_sql_or_original;
+use crate::table_filter::TableFilter;
 use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 pub use extract::extract_descriptions;
@@ -28,6 +29,11 @@ pub struct BackupOptions {
     /// Dump only tables whose `schema.name` or bare name starts with this
     /// prefix (case-insensitive); empty selects every table.
     pub table_prefix: String,
+    /// Skip the data of tables matching any of these patterns: a
+    /// case-insensitive glob (`dbo.Log*`, `*_bk_*`) or, with the `re:`
+    /// prefix, a regex (see [`crate::table_filter`]). Applied after
+    /// `table_prefix`; the description tree still covers every table.
+    pub exclude_tables: Vec<String>,
     /// Also write formatted `.sql` sidecars under `<dest>/sql/`.
     pub emit_sql: bool,
     /// Database name of the backup (recorded with the backup run).
@@ -70,6 +76,7 @@ pub async fn backup_database<S: DbSession>(
             "backup requires at least one database session".into(),
         ));
     };
+    let exclude = TableFilter::new(&opts.exclude_tables)?;
     fs::create_dir_all(dest)?;
     let catalog_span = tracing::info_span!("extract_catalog");
     catalog_span.pb_set_style(&crate::progress::rows_style());
@@ -115,6 +122,7 @@ pub async fn backup_database<S: DbSession>(
         .tables
         .iter()
         .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
+        .filter(|t| !exclude.is_excluded(&t.schema, &t.name))
         .map(|t| {
             let label = format!("{}.{}", t.schema, t.name);
             let rel = format!(

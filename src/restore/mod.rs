@@ -24,6 +24,7 @@ use crate::sql::batch::split_go_batches;
 mod data;
 
 pub use data::DataLoadReport;
+use crate::table_filter::TableFilter;
 use data::{load_table_data, read_snapshot_manifest};
 
 /// Result of a restore run.
@@ -40,7 +41,7 @@ pub struct RestoreReport {
 }
 
 /// Options of [`restore_descriptions`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RestoreOptions {
     /// Abort at the first failing object instead of collecting failures
     /// in the report.
@@ -48,6 +49,11 @@ pub struct RestoreOptions {
     /// Load table data from the backup's Parquet snapshots after the
     /// objects are created; `--skip-data` disables the data phase.
     pub load_data: bool,
+    /// Do not load the data of tables matching these glob / `re:` regex
+    /// patterns (see [`crate::table_filter`]). The tables themselves are
+    /// still created; each excluded table is listed in the data report's
+    /// `skipped` entries.
+    pub exclude_tables: Vec<String>,
 }
 
 /// One object scheduled for restore.
@@ -134,18 +140,31 @@ pub async fn restore_descriptions<S: DbSession>(
     // missing `manifest.toml` is not an error: there is simply no data
     // phase. Only the first session is used when there is no data to load.
     if opts.load_data {
+        let exclude = TableFilter::new(&opts.exclude_tables)?;
         let manifest_path = source.join("manifest.toml");
         if manifest_path.is_file() {
             let manifest = read_snapshot_manifest(&manifest_path)?;
+            let mut excluded: Vec<(String, String)> = Vec::new();
             let created_tables: Vec<String> = set
                 .tables
                 .iter()
+                .filter(|t| report.created.contains(&format!("{}.{}", t.schema, t.name)))
+                .filter(|t| {
+                    let skip = exclude.is_excluded(&t.schema, &t.name);
+                    if skip {
+                        excluded.push((
+                            format!("{}.{}", t.schema, t.name),
+                            "excluded by --exclude-table".to_string(),
+                        ));
+                    }
+                    !skip
+                })
                 .map(|t| format!("{}.{}", t.schema, t.name))
-                .filter(|qn| report.created.contains(qn))
                 .collect();
-            report.data = Some(
-                load_table_data(sessions, source, &created_tables, &manifest, opts.strict).await?,
-            );
+            let mut data =
+                load_table_data(sessions, source, &created_tables, &manifest, opts.strict).await?;
+            data.skipped.extend(excluded);
+            report.data = Some(data);
         }
     }
     Ok(report)

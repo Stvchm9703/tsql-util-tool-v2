@@ -57,6 +57,7 @@ use crate::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
 use crate::description::{DescriptionSet, TypeDescription, read_description};
 use crate::error::ToolError;
 use crate::restore::{RestoreOptions, RestoreReport, restore_descriptions};
+use crate::table_filter::TableFilter;
 
 /// Arguments of [`run_backup`], as parsed from the `backup` subcommand.
 #[derive(Debug, Clone)]
@@ -68,6 +69,9 @@ pub struct BackupArgs {
     /// Dump only tables whose `schema.name` or bare name starts with this
     /// prefix (the description tree still covers every table).
     pub table_prefix: Option<String>,
+    /// Skip the data of tables matching these glob / `re:` regex patterns
+    /// (see [`BackupOptions::exclude_tables`]).
+    pub exclude_tables: Vec<String>,
     /// Description-only backup: no data files and no `manifest.toml`.
     pub skip_data: bool,
     /// Also export formatted `.sql` sidecars under `<output>/sql/`.
@@ -112,12 +116,15 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
             path.display()
         )));
     }
+    // Reject a malformed exclude pattern before touching the database.
+    TableFilter::new(&opts.exclude_tables)?;
     // `jobs` sessions are opened before any work; if any of them fails
     // to open the command aborts with no partial backup on disk.
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), opts.jobs).await?;
     let backup_opts = BackupOptions {
         skip_data: opts.skip_data,
         table_prefix: opts.table_prefix.clone().unwrap_or_default(),
+        exclude_tables: opts.exclude_tables.clone(),
         emit_sql: opts.emit_sql,
         db_name: database,
         jobs: opts.jobs,
@@ -157,6 +164,8 @@ pub async fn run_restore(
     jobs: usize,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport, ToolError> {
+    // Reject a malformed exclude pattern before extracting or connecting.
+    TableFilter::new(&opts.exclude_tables)?;
     if archive::is_7z_archive(desc_dir) {
         let guard = TempDirGuard::create("tsql-util-restore-extract")?;
         let summary = archive::unpack(desc_dir, guard.path())?;

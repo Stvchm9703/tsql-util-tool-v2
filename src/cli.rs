@@ -44,6 +44,7 @@ use clap::{Parser, Subcommand};
 
 use crate::error::ToolError;
 use crate::restore::RestoreOptions;
+use crate::table_filter;
 use crate::usecases::migrate::{
     ConvertCsvArgs, DatasyncArgs, DownArgs, HistoryArgs, InitArgs, LoadArgs, NewArgs, StatusArgs,
     UpArgs,
@@ -154,6 +155,15 @@ enum Command {
         #[arg(long)]
         table_prefix: Option<String>,
 
+        /// Skip the data of tables matching this case-insensitive pattern
+        /// (tested on `schema.name` and the bare name): a glob with `*`
+        /// wildcards (`dbo.Log*`, `*_bk_*`) or, with the `re:` prefix, a
+        /// regex (`re:^dbo\.(Log|Audit)`). Repeatable or comma-separated
+        /// (commas inside (), [] or {} do not split); descriptions still
+        /// cover every table.
+        #[arg(long = "exclude-table")]
+        exclude_tables: Vec<String>,
+
         /// Description-only backup: write the TOML tree but no data files
         /// and no manifest.toml.
         #[arg(long)]
@@ -192,6 +202,12 @@ enum Command {
         #[arg(long)]
         skip_data: bool,
 
+        /// Do not load the data of tables matching this pattern (glob
+        /// with `*`, or `re:<regex>`; see `backup --exclude-table`). The
+        /// tables are still created. Repeatable or comma-separated.
+        #[arg(long = "exclude-table")]
+        exclude_tables: Vec<String>,
+
         /// Parallel workers, 1 to max(1, 75% of this machine's logical
         /// cores); default 4 capped by that max. For restore this is
         /// also the number of database connections opened.
@@ -227,6 +243,12 @@ enum Command {
         /// this prefix.
         #[arg(long)]
         table_prefix: Option<String>,
+
+        /// Do not plan tables matching this pattern (glob with `*`, or
+        /// `re:<regex>`; see `backup --exclude-table`). Repeatable or
+        /// comma-separated.
+        #[arg(long = "exclude-table")]
+        exclude_tables: Vec<String>,
 
         /// Parallel workers, 1 to max(1, 75% of this machine's logical
         /// cores); default 4 capped by that max.
@@ -433,6 +455,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             output,
             db_name,
             table_prefix,
+            exclude_tables,
             skip_data,
             emit_sql,
             jobs,
@@ -442,6 +465,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 output,
                 db_name,
                 table_prefix,
+                exclude_tables: table_filter::split_all(&exclude_tables),
                 skip_data,
                 emit_sql,
                 jobs,
@@ -454,6 +478,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             desc_dir,
             strict,
             skip_data,
+            exclude_tables,
             jobs,
         } => {
             let report = tokio_runtime()?.block_on(live::run_restore(
@@ -462,6 +487,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 &RestoreOptions {
                     strict,
                     load_data: !skip_data,
+                    exclude_tables: table_filter::split_all(&exclude_tables),
                 },
             ))?;
             if report.failed.is_empty() {
@@ -542,6 +568,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             output,
             project,
             table_prefix,
+            exclude_tables,
             jobs,
         } => migrate::run_datasync(DatasyncArgs {
             source,
@@ -549,6 +576,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             output,
             project: cwd_dir(project)?,
             table_prefix,
+            exclude_tables: table_filter::split_all(&exclude_tables),
             jobs,
         }),
         Command::ConvertCsv {

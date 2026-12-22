@@ -6,7 +6,7 @@ $MSSQL_DATABASE = "FMS_UAT"
 # Execute your backup command
 Write-Host "Running backup for snapshot-$MSSQL_DATABASE-$timestamp..."
 
-cargo run -- backup -o "snapshots/${MSSQL_DATABASE}__${timestamp}" --db-name="${MSSQL_DATABASE}"
+cargo run -- backup -o "snapshots/${MSSQL_DATABASE}__${timestamp}" --db-name="${MSSQL_DATABASE}"  -j 12 --exclude-table "dbo.Log*,dbo.*_Old,dbo.*_(\d+)" --exclude-table "dbo.*_0507,dbo.*_261120"
 
 # tar -cf "snapshots_archive/FMS_UAT__${timestamp}.zip" "snapshots/FMS_UAT__${timestamp}"
 

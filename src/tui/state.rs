@@ -251,12 +251,14 @@ const BACKUP_FIELDS: &[FieldSpec] = &[
     text("Output directory"),
     text("Database name (optional; overrides the connection)"),
     text("Table prefix (optional)"),
+    text("Exclude tables (optional; glob * or re:<regex>; comma-separated)"),
     toggle("Skip data (descriptions only; no manifest)"),
     toggle("Emit SQL sidecars (formatted; original on formatter failure)"),
 ];
 const RESTORE_FIELDS: &[FieldSpec] = &[
     text("Description directory"),
     toggle("Strict (abort on the first failing object)"),
+    text("Exclude table data (optional; glob * or re:<regex>; comma-separated)"),
 ];
 const MIGRATE_INIT_FIELDS: &[FieldSpec] = &[
     text("Project directory"),
@@ -288,6 +290,7 @@ const DATASYNC_FIELDS: &[FieldSpec] = &[
     text("Output directory"),
     text("Migration project directory"),
     text("Table prefix (optional)"),
+    text("Exclude tables (optional; glob * or re:<regex>; comma-separated)"),
 ];
 const CONVERT_CSV_FIELDS: &[FieldSpec] = &[
     text("Legacy CSV snapshot"),
@@ -429,6 +432,8 @@ pub struct RestoreArgs {
     pub desc_dir: PathBuf,
     /// Abort on the first failing object instead of collecting failures.
     pub strict: bool,
+    /// Tables whose data is not loaded (glob or `re:<regex>` patterns).
+    pub exclude_tables: Vec<String>,
 }
 
 /// Terminal state of a backup run: cancelled, failed or complete.
@@ -553,6 +558,8 @@ pub enum MigrateArgs {
         project: PathBuf,
         /// Optional table-name prefix filter.
         table_prefix: Option<String>,
+        /// Exclusion patterns (glob or `re:<regex>`).
+        exclude_tables: Vec<String>,
     },
     /// `convert-csv`: explicit legacy complete-CSV conversion.
     ConvertCsv {
@@ -1581,6 +1588,14 @@ fn preview(command: OfflineCommand, lines: Vec<String>, scan: Option<Vec<PathBuf
 /// plus the arguments the event loop passes to
 /// `usecases::live::run_backup`. Fails (keeping the form open with an
 /// error) when the output directory is empty.
+/// Split a form's exclude-table text into patterns, rejecting an invalid
+/// regex so the form can show the error instead of failing mid-run.
+fn parse_excludes(text: Option<String>) -> Result<Vec<String>, String> {
+    let patterns = crate::table_filter::split_patterns(text.as_deref().unwrap_or(""));
+    crate::table_filter::TableFilter::new(&patterns).map_err(|e| e.to_string())?;
+    Ok(patterns)
+}
+
 fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction), String> {
     let output = match values.first() {
         Some(FieldValue::Text(value)) if !value.trim().is_empty() => {
@@ -1607,8 +1622,9 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         output,
         db_name: optional(1),
         table_prefix: optional(2),
-        skip_data: flag(3),
-        emit_sql: flag(4),
+        exclude_tables: parse_excludes(optional(3))?,
+        skip_data: flag(4),
+        emit_sql: flag(5),
         // The TUI form has no worker-count input yet; the default
         // worker limit applies (behavior stays sequential for now).
         jobs: crate::usecases::parallel::default_jobs(),
@@ -1638,9 +1654,17 @@ fn build_restore_confirm(values: &[FieldValue], base: &Path) -> Result<(Screen, 
         _ => return Err("'Description directory' must not be empty".to_string()),
     };
     let strict = matches!(values.get(1), Some(FieldValue::Bool(true)));
+    let exclude_tables = match values.get(2) {
+        Some(FieldValue::Text(value)) => parse_excludes(Some(value.clone()))?,
+        _ => Vec::new(),
+    };
     Ok((
         Screen::RestoreConfirm {
-            args: RestoreArgs { desc_dir, strict },
+            args: RestoreArgs {
+                desc_dir,
+                strict,
+                exclude_tables,
+            },
             typed: String::new(),
             summary: None,
             error: None,
@@ -1773,6 +1797,7 @@ fn build_migrate(
             let output = resolve(&text(2)?);
             let project = resolve(&text(3)?);
             let table_prefix = optional(4);
+            let exclude_tables = parse_excludes(optional(5))?;
             Ok((
                 Screen::MigrateProgress,
                 UiAction::RunMigrate(MigrateArgs::Datasync {
@@ -1781,6 +1806,7 @@ fn build_migrate(
                     output,
                     project,
                     table_prefix,
+                    exclude_tables,
                 }),
             ))
         }
@@ -2009,6 +2035,8 @@ mod tests {
         ui.handle(press(KeyCode::Tab));
         type_text(&mut ui, prefix);
         ui.handle(press(KeyCode::Tab));
+        type_text(&mut ui, r"dbo.Log*,re:_bk_\d{2,8}$");
+        ui.handle(press(KeyCode::Tab));
         ui.handle(press(KeyCode::Char(' '))); // skip data on
         ui.handle(press(KeyCode::Tab));
         ui.handle(press(KeyCode::Char(' '))); // emit sql on
@@ -2041,6 +2069,7 @@ mod tests {
         assert_eq!(args.output, PathBuf::from(r"C:\proj\out"));
         assert_eq!(args.db_name.as_deref(), Some("mydb"));
         assert_eq!(args.table_prefix.as_deref(), Some("dbo.A"));
+        assert_eq!(args.exclude_tables, vec!["dbo.Log*", r"re:_bk_\d{2,8}$"]);
         assert!(args.skip_data);
         assert!(args.emit_sql);
         assert!(matches!(ui.screen(), Screen::BackupProgress { .. }));

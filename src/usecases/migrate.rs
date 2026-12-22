@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::table_filter::TableFilter;
 use crate::data::legacy_csv::convert_legacy_csv;
 use crate::data::manifest::TableSnapshot;
 use crate::data::plan::{TablePolicy, plan_data_change};
@@ -706,6 +707,9 @@ pub struct DatasyncArgs {
     /// Plan only tables whose qualified or bare name starts with this
     /// prefix.
     pub table_prefix: Option<String>,
+    /// Do not plan tables matching these glob / `re:` regex patterns
+    /// (see [`crate::table_filter`]).
+    pub exclude_tables: Vec<String>,
     /// Number of parallel worker threads used to plan and write the
     /// per-table bundles (clamped to the table count; 1 = sequential).
     pub jobs: usize,
@@ -730,6 +734,7 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
             "datasync requires an author: set default_author in migrate.toml".into(),
         ));
     }
+    let exclude = TableFilter::new(&args.exclude_tables)?;
     let before = validate_snapshot(&args.source)?;
     let after = validate_snapshot(&args.target)?;
 
@@ -737,6 +742,7 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
         .tables
         .iter()
         .filter(|entry| prefix_matches(&entry.table, args.table_prefix.as_deref()))
+        .filter(|entry| !exclude.is_excluded_qualified(&entry.table))
         .collect();
     if selected.is_empty() {
         return Err(ToolError::Validation(format!(

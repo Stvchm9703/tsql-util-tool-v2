@@ -49,8 +49,29 @@ pub struct FormattedSql {
 /// configuration errors caught earlier by `Engine::from_config_pair`.
 pub fn format_sql_or_original(raw: &str, engine: &Engine) -> Result<FormattedSql, ToolError> {
     match engine {
-        Engine::SqlServer { .. } => format_tsql(raw),
+        Engine::SqlServer { .. } => format_tsql_big_stack(raw),
     }
+}
+
+/// Stack for the formatter thread. The sqruff parser/fixer recurses per
+/// nesting level of a statement, so large procedures overflow the 1 MB
+/// Windows main-thread stack (or a 2 MB tokio worker). Address space is only
+/// reserved, not committed, so a generous size is cheap.
+const FORMAT_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Run [`format_tsql`] on a dedicated large-stack thread. A thread that
+/// cannot be spawned or that panics yields the raw fallback.
+fn format_tsql_big_stack(raw: &str) -> Result<FormattedSql, ToolError> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("sql-format".into())
+            .stack_size(FORMAT_STACK_BYTES)
+            .spawn_scoped(scope, || format_tsql(raw));
+        match handle.map(|h| h.join()) {
+            Ok(Ok(result)) => result,
+            _ => Ok(raw_fallback(raw)),
+        }
+    })
 }
 
 fn format_tsql(raw: &str) -> Result<FormattedSql, ToolError> {
