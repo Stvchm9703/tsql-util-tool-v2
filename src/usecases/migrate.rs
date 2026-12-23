@@ -22,7 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::table_filter::TableFilter;
 use crate::data::legacy_csv::convert_legacy_csv;
 use crate::data::manifest::TableSnapshot;
-use crate::data::plan::{TablePolicy, plan_data_change};
+use crate::data::plan::{TablePolicy, plan_data_change_with_progress};
+use crate::data::stream_plan::write_bundle_streaming;
 use crate::data::snapshot::validate_snapshot;
 use crate::db::DbSession;
 use crate::description::{Engine, TableDescription};
@@ -693,6 +694,11 @@ fn print_history_row(row: &HistoryRow) {
 // datasync
 // ---------------------------------------------------------------------------
 
+/// Combined input rows beyond which a table is planned through the
+/// bounded-memory streaming planner instead of in-memory staging (also
+/// forced for chunked snapshots, whatever their size).
+pub const IN_MEMORY_PLAN_MAX_ROWS: u64 = 2_000_000;
+
 /// Arguments of [`run_datasync`], as parsed from the `datasync` command.
 #[derive(Debug, Clone)]
 pub struct DatasyncArgs {
@@ -720,8 +726,8 @@ pub struct DatasyncArgs {
 ///
 /// INTENTIONAL DIFFERENCE from the Python tool (collected for the docs
 /// task T4-P5A): the Python `datasync` emitted a single upsert-only
-/// `MERGE` script; this implementation plans with `plan_data_change`
-/// and writes an auditable format-2 bundle via `write_bundle` — staged
+/// `MERGE` script; this implementation plans the keyed change and writes
+/// an auditable format-2 bundle — staged
 /// UPDATE, INSERT and soft-delete UPDATE executed by the runner with
 /// bound parameters. No `MERGE` statement appears anywhere. Missing
 /// `[[data_tables]]` keys config or a missing target description fails
@@ -757,6 +763,11 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
     // versions never depend on thread timing, and a missing keys
     // config fails before any file is written.
     let base = unix_secs_now();
+    let ui = crate::progress::session(
+        "Data sync",
+        &format!("{} -> {}", args.source.display(), args.target.display()),
+    );
+    let stage = ui.progress().stage("Planning data changes", "rows");
     let jobs: Vec<DatasyncJob> = selected
         .iter()
         .enumerate()
@@ -773,11 +784,30 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
                         entry.table
                     ))
                 })?;
+            let before_entry = before.tables.iter().find(|t| t.table == entry.table);
+            // Rows to read: both snapshots of the table.
+            let rows = entry.row_count + before_entry.map_or(0, |b| b.row_count);
+            // Memory strategy: complete Parquet inputs too large to stage
+            // (or already chunked) go through the streaming planner.
+            let complete_parquet = |e: &TableSnapshot| {
+                matches!(
+                    (e.mode, e.format),
+                    (crate::data::SnapshotMode::Complete, crate::data::SnapshotFormat::Parquet)
+                )
+            };
+            let streamable = complete_parquet(entry)
+                && before_entry.map_or(true, complete_parquet);
+            let stream = streamable
+                && (rows > IN_MEMORY_PLAN_MAX_ROWS
+                    || entry.is_chunked()
+                    || before_entry.is_some_and(|b| b.is_chunked()));
             Ok(DatasyncJob {
                 entry,
                 policy,
-                before_entry: before.tables.iter().find(|t| t.table == entry.table),
+                before_entry,
                 version: utc_version_from_unix(base + index as u64),
+                bar: stage.task(&entry.table, Some(rows)),
+                stream,
             })
         })
         .collect::<Result<Vec<_>, ToolError>>()?;
@@ -840,8 +870,12 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
             let _ = fs::remove_file(&outcome.sql_path);
             let _ = fs::remove_dir_all(outcome.sql_path.with_extension("data"));
         }
+        stage.fail();
         return Err(error);
     }
+    stage.set_detail(&format!("{} bundle(s) written", written.len()));
+    stage.finish();
+    ui.finish();
 
     // Table-ordered summary, identical to a sequential run.
     for outcome in &written {
@@ -863,6 +897,10 @@ struct DatasyncJob<'a> {
     policy: &'a TablePolicy,
     before_entry: Option<&'a TableSnapshot>,
     version: String,
+    bar: crate::progress::Task,
+    /// Plan through the bounded-memory streaming writer (large or chunked
+    /// complete-Parquet inputs) instead of in-memory staging.
+    stream: bool,
 }
 
 /// The on-disk result of one finished table. Only this small summary
@@ -883,11 +921,7 @@ fn plan_and_write_job(
     engine: &Engine,
     job: &DatasyncJob,
 ) -> Result<DatasyncOutcome, ToolError> {
-    let plan = plan_data_change(
-        job.before_entry.map(|entry| (args.source.as_path(), entry)),
-        (args.target.as_path(), job.entry),
-        job.policy,
-    )?;
+    job.bar.start();
     let meta = MigrationMeta {
         version: job.version.clone(),
         author: author.to_string(),
@@ -897,12 +931,61 @@ fn plan_and_write_job(
         // inserted keys: a reviewed logical rollback.
         rollback: RollbackKind::Logical,
     };
-    let bundle = write_bundle(&plan, &args.output, &meta)?;
+    let (bundle, inserts, updates, soft_deletes) = if job.stream {
+        let streamed = write_bundle_streaming(
+            job.before_entry.map(|entry| (args.source.as_path(), entry)),
+            (args.target.as_path(), job.entry),
+            job.policy,
+            &args.output,
+            &meta,
+            &|n| job.bar.inc(n),
+        );
+        match streamed {
+            Ok((bundle, counts)) => (
+                bundle,
+                counts.inserts as usize,
+                counts.updates as usize,
+                counts.soft_deletes as usize,
+            ),
+            Err(e) => {
+                job.bar.fail(&e.to_string());
+                return Err(e);
+            }
+        }
+    } else {
+        let planned = plan_data_change_with_progress(
+            job.before_entry.map(|entry| (args.source.as_path(), entry)),
+            (args.target.as_path(), job.entry),
+            job.policy,
+            &|n| job.bar.inc(n),
+        );
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(e) => {
+                job.bar.fail(&e.to_string());
+                return Err(e);
+            }
+        };
+        let counts = (
+            plan.insert_count(),
+            plan.update_count(),
+            plan.soft_deleted_count(),
+        );
+        let bundle = match write_bundle(&plan, &args.output, &meta) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                job.bar.fail(&e.to_string());
+                return Err(e);
+            }
+        };
+        (bundle, counts.0, counts.1, counts.2)
+    };
+    job.bar.finish();
     Ok(DatasyncOutcome {
         sql_path: bundle.sql_path,
-        inserts: plan.insert_count(),
-        updates: plan.update_count(),
-        soft_deletes: plan.soft_deleted_count(),
+        inserts,
+        updates,
+        soft_deletes,
     })
 }
 

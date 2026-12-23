@@ -59,6 +59,62 @@ driver or native client installation is required**. Requirements:
 - `migrate up` / `rollback` stay on one connection by design: a migration is
   one transaction under one application lock.
 
+## Chunked table data (`--chunk-rows`, `--plan-only`)
+
+A table with billions of rows cannot be one file. `backup` therefore plans
+first and writes **ordered chunk files**:
+
+1. **Plan** — the catalog is read and every selected table is sized from
+   `sys.dm_db_partition_stats` (instant, no table scan). With
+   `--chunk-rows N` (default 10,000,000; `0` = one file per table) each table
+   gets `ceil(rows / N)` expected chunk files. The estimate only sizes the
+   progress bars and the plan; chunks are cut by the **actual** row count, so
+   a stale estimate can never produce a wrong file.
+   `backup --plan-only` prints that plan (rows and files per table) and exits
+   without writing anything.
+2. **Write** — rows stream into `data/<schema>.<table>.part00001.parquet`,
+   `...part00002.parquet`, ... (a chunk closes after exactly `N` rows, never
+   an empty trailing file). A table that fits in one chunk keeps the classic
+   `data/<schema>.<table>.parquet` and the classic manifest shape.
+3. **Manifest** — a chunked table lists its files, each with its own row count
+   and SHA-256; `path` is the first chunk, `row_count` the total and `sha256`
+   the SHA-256 over the chunk digests, so one value still pins the table:
+
+   ```toml
+   [[tables]]
+   name = "dbo.Orders"
+   mode = "complete"
+   format = "parquet"
+   path = "data/dbo.Orders.part00001.parquet"
+   row_count = 25000000
+   sha256 = "<digest of the chunk digests>"
+   [[tables.files]]
+   path = "data/dbo.Orders.part00001.parquet"
+   row_count = 10000000
+   sha256 = "..."
+   ```
+
+Manifests without `files` (older backups) read exactly as before.
+Reading is chunk-aware everywhere: `restore` verifies each chunk's digest
+before the table's transaction starts and streams the chunks as one row
+sequence; `datasync` and snapshot validation check every chunk and the total;
+`backup --archive` verifies every chunk after unpacking.
+
+Restore commits a chunked table **per chunk file** (see `restore`), and
+`datasync` plans tables too large to stage through a bounded-memory
+sort-merge whose bundle sidecars are chunked part files (see `datasync`).
+
+## Progress dashboard
+
+`backup`, `restore` and `datasync` draw a live dashboard on **stderr**,
+rendered with [`rich_rust`](https://github.com/Dicklesworthstone/rich_rust):
+one line per finished stage, an overall bar for the table phase (tables done,
+rows done/total, rows per second, elapsed, ETA), one bar per table currently
+in flight with its `chunk i/n`, recent failures, and — when the run ends — a
+result table per table (rows, files, time, status). It only appears when
+stderr is a real terminal; piped / cron runs and the TUI stay silent as
+before. `TSQL_PROGRESS=0` turns it off.
+
 ## 7z archives
 
 - `backup --archive` runs the normal backup, packs `<OUT_DIR>` into
@@ -137,7 +193,7 @@ Back up a live SQL Server database into a description tree **plus complete,
 validated Parquet snapshots**.
 
 ```
-tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-data] [--emit-sql] [-j|--jobs <N>] [--archive]
+tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-data] [--emit-sql] [-j|--jobs <N>] [--archive] [--chunk-rows <N>] [--plan-only]
 ```
 
 | Flag | Meaning |
@@ -149,6 +205,8 @@ tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-
 | `--emit-sql` | also export formatted `.sql` sidecars under `<output>/sql/` |
 | `-j, --jobs <N>` | tables pulled concurrently, one database connection each (see [Parallel workers](#parallel-workers-jobs)) |
 | `--archive` | after a successful backup, pack the directory into a verified `<OUT_DIR>.7z` and remove the directory (see [7z archives](#7z-archives)) |
+| `--chunk-rows <N>` | max rows per data file; larger tables become ordered chunk files, `0` = one file (see [Chunked table data](#chunked-table-data---chunk-rows---plan-only)) |
+| `--plan-only` | print the chunk plan (rows / files per table) and exit; writes nothing |
 
 The backup **aborts on the first failing object** (any failure exits
 non-zero via the error path). Parquet is written to a temp location and the
@@ -184,14 +242,20 @@ table's snapshot is loaded:
 - only into tables **created by this restore run** — a table that already
   existed (or failed to create) is skipped with a reason, so restored rows
   never mix with existing data; nothing is ever deleted;
-- only **complete** snapshots (partial ones are skipped), after checking the
-  Parquet file's sha256 and row count against the manifest;
+- only **complete** snapshots (partial ones are skipped), after checking
+  every chunk file's sha256 and row count against the manifest — a chunked
+  table's files stream as one row sequence;
 - FK/CHECK constraints are disabled (`NOCHECK CONSTRAINT ALL`) during the
   load and re-validated afterwards (`WITH CHECK CHECK CONSTRAINT ALL`), so
   table order and self-referencing keys do not matter; a re-validation
   failure is reported for that table;
-- one transaction per table (a failed table rolls back to empty),
-  `IDENTITY_INSERT` only around tables with identity columns, bound
+- single-chunk tables load in **one transaction** (a failure rolls back to
+  empty); a table stored as several chunk files commits **one transaction
+  per chunk**, so a mid-table failure rolls only the failing chunk back
+  and reports the committed prefix (the table is known to be partially
+  loaded; its constraints are left unchecked until the operator resolves
+  it — a partially loaded table is never silently marked trusted);
+- `IDENTITY_INSERT` only around tables with identity columns, bound
   parameters only, at most `min(1000, 2000 / columns)` rows per `INSERT`.
 
 After the object summary it prints `loaded N tables (R rows), S skipped, F
@@ -360,15 +424,32 @@ List the append-only migration history and failed-run diagnostics:
 - Old complete CSV snapshots must go through `convert-csv --confirm-complete`
   before they count as complete.
 
+**Memory strategy per table.** Planning picks its path from the input size:
+combined input rows above 2,000,000 — or any chunked snapshot — are planned
+through a **bounded-memory external sort-merge**: both snapshots are sorted
+by key into temporary run files (buffers of ~131k rows), merged with a
+bounded fan-in, and joined key by key, so planning memory stays constant no
+matter the table size (a 50B-row table plans like a 50k-row one). The
+classified rows stream straight into the bundle's sidecar part files.
+Smaller inputs stage in memory exactly as before. Both paths write the same
+bundle format and the same fail-closed rules (duplicate keys, NULL keys,
+removals without a soft-delete policy); the streaming path requires both
+inputs to be complete Parquet snapshots — partial CSV extracts, which stay
+small by construction, keep the in-memory planner.
+
 ## Migration bundle transfer (datasync output)
 
 A data migration bundle is **two parts that always travel together**:
 
 1. `<name>.sql` — the migration script, containing **no row values**. A
    `.sql` alone is not executable in SSMS.
-2. `<name>.data/` — the sidecar directory: per-table Parquet files (e.g.
-   `after.parquet`, and `before.parquet` when a prior complete snapshot
-   exists) plus `manifest.toml` with a **SHA-256 digest per file**.
+2. `<name>.data/` — the sidecar directory: the three staging streams as
+   Parquet files (`upserts.parquet`, `removed_keys.parquet`,
+   `before.parquet`), plus `manifest.toml` with a **SHA-256 digest per
+   file**. A stream written by the streaming planner may span several
+   ordered part files (`upserts.part00001.parquet`, ...), each tagged in
+   the manifest with its role (`upserts` / `removed_keys` / `before`);
+   manifests without role tags (format 1) keep being read positionally.
 
 The runner verifies the digests before applying, then stages the values with
 bound parameters inside one migration transaction. There is **no MERGE

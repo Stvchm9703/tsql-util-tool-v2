@@ -443,6 +443,7 @@ pub fn import_patch(
         row_count,
         sha256,
         provenance: None,
+        files: Vec::new(),
     };
     let manifest_path = dest.join("manifest.toml");
     let mut manifest = match std::fs::read_to_string(&manifest_path) {

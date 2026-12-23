@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::ToolError;
-use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 use super::model::{
     DESCRIPTION_SCHEMA_VERSION, DependenciesDoc, DescriptionSet, FunctionDoc, IndexDoc,
@@ -207,18 +206,16 @@ pub fn write_description(root: &Path, set: &DescriptionSet) -> Result<(), ToolEr
 
     // Phase 2: all names validated — write everything. One bar over the
     // full plan: the object count is known, so this is a counted bar.
-    let span = tracing::info_span!("write_description");
-    span.pb_set_message(&root.display().to_string());
-    span.pb_set_style(&crate::progress::counted_style());
-    let _span_guard = span.enter();
-    span.pb_set_length(plan.len() as u64);
+    let step = crate::progress::current().step("Writing descriptions", "files");
+    step.set_total(plan.len() as u64);
     for (path, content) in &plan {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(ToolError::Io)?;
         }
         std::fs::write(path, content).map_err(ToolError::Io)?;
-        span.pb_inc(1);
+        step.inc(1);
     }
+    step.finish();
     Ok(())
 }
 

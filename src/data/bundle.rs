@@ -36,8 +36,52 @@ use crate::migration::file::{
 };
 use crate::migration::{MigrationBundle, MigrationMeta};
 
+
 /// On-disk format version of the `.data/manifest.toml` bundle manifest.
-const BUNDLE_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 adds the [`BundleRole`] tag per file and allows a sidecar
+/// stream to span several ordered part files; version-1 manifests (no
+/// roles) keep working through positional fallback.
+const BUNDLE_FORMAT_VERSION: u32 = 2;
+
+/// The bundle format versions this build can read.
+pub const SUPPORTED_BUNDLE_FORMAT_VERSIONS: [u32; 2] = [1, 2];
+
+/// Which staging stream a sidecar file belongs to.
+///
+/// A stream may be split into several ordered part files
+/// (`upserts.part00001.parquet`, ...); all parts of one role are read in
+/// manifest order, as one row stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleRole {
+    /// `#stage_upserts`: after images of inserts and updates.
+    Upserts,
+    /// `#stage_removed_keys`: keys to soft-delete.
+    RemovedKeys,
+    /// `#stage_before`: before images of updated and removed keys.
+    Before,
+}
+
+impl BundleRole {
+    /// Classic single-file name of the role (also the part-file stem).
+    pub fn base_name(self) -> &'static str {
+        match self {
+            BundleRole::Upserts => "upserts",
+            BundleRole::RemovedKeys => "removed_keys",
+            BundleRole::Before => "before",
+        }
+    }
+
+    /// Positional index of the role in a version-1 (untagged) manifest.
+    fn v1_index(self) -> usize {
+        match self {
+            BundleRole::Upserts => 0,
+            BundleRole::RemovedKeys => 1,
+            BundleRole::Before => 2,
+        }
+    }
+}
 
 /// One sidecar file entry of the bundle manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +93,10 @@ pub struct BundleFile {
     pub sha256: String,
     /// Row count written to the file.
     pub row_count: u64,
+    /// Which staging stream this file belongs to; `None` only in
+    /// version-1 manifests, where the position implies the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<BundleRole>,
 }
 
 /// Contents of a bundle's `.data/manifest.toml`.
@@ -68,6 +116,44 @@ pub struct BundleManifest {
     pub before_snapshot_sha256: Option<String>,
     /// Ordered sidecar file entries.
     pub files: Vec<BundleFile>,
+}
+
+impl BundleManifest {
+    /// Refuse bundle format versions this build does not know, before any
+    /// file is touched.
+    pub fn validate_version(&self) -> Result<(), ToolError> {
+        if SUPPORTED_BUNDLE_FORMAT_VERSIONS.contains(&self.bundle_format_version) {
+            Ok(())
+        } else {
+            Err(ToolError::Validation(format!(
+                "unsupported bundle format version {} (this build reads {:?})",
+                self.bundle_format_version, SUPPORTED_BUNDLE_FORMAT_VERSIONS
+            )))
+        }
+    }
+
+    /// Every file of one staging stream, in read order: the entries tagged
+    /// with `role`, falling back to the positional entry of a version-1
+    /// (untagged) manifest.
+    pub fn files_for_role(&self, role: BundleRole) -> Vec<&BundleFile> {
+        let tagged: Vec<&BundleFile> = self
+            .files
+            .iter()
+            .filter(|f| f.role == Some(role))
+            .collect();
+        if !tagged.is_empty() {
+            return tagged;
+        }
+        self.files.get(role.v1_index()).into_iter().collect()
+    }
+
+    /// Total row count of one staging stream (all its part files).
+    pub fn role_row_count(&self, role: BundleRole) -> u64 {
+        self.files_for_role(role)
+            .iter()
+            .map(|f| f.row_count)
+            .sum()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -361,37 +447,49 @@ fn join_predicate(keys: &[String], left: &str, right: &str) -> String {
         .join(" AND ")
 }
 
-fn render_up_sql(
-    plan: &DataPlan,
-    upserts: &Sidecar,
-    removed: &Sidecar,
-    before: &Sidecar,
-    keys: &Option<Vec<String>>,
-) -> Result<String, ToolError> {
-    validate_identifier("table", &plan.table)?;
-    for (column, _) in upserts.columns.iter().chain(before.columns.iter()) {
+/// Everything the SQL renderers need: table, join keys and the three
+/// staging schemas. Row data is never part of the SQL.
+pub(crate) struct BundleSpec<'a> {
+    /// Fully qualified `schema.name`.
+    pub table: &'a str,
+    /// Join key columns; `None` falls back to the whole upsert image
+    /// (degenerate empty plan).
+    pub keys: Option<&'a [String]>,
+    /// `#stage_upserts` schema.
+    pub upserts: &'a [(String, DataType)],
+    /// `#stage_removed_keys` schema.
+    pub removed: &'a [(String, DataType)],
+    /// `#stage_before` schema.
+    pub before: &'a [(String, DataType)],
+    /// Soft-delete stamps; `Some` iff soft deletes were planned.
+    pub soft_stamps: Option<&'a [(String, Stamp)]>,
+}
+
+pub(crate) fn render_up_sql(spec: &BundleSpec) -> Result<String, ToolError> {
+    validate_identifier("table", spec.table)?;
+    for (column, _) in spec.upserts.iter().chain(spec.before.iter()) {
         validate_identifier("column", column)?;
     }
 
     let mut sql = String::new();
     sql.push_str("-- Staging tables are loaded by the tsql-util runner with bound\n");
     sql.push_str("-- parameters from the .data sidecars; this file contains no row values.\n\n");
-    sql.push_str(&stage_table("#stage_upserts", &upserts.columns));
+    sql.push_str(&stage_table("#stage_upserts", spec.upserts));
     sql.push('\n');
-    sql.push_str(&stage_table("#stage_removed_keys", &removed.columns));
+    sql.push_str(&stage_table("#stage_removed_keys", spec.removed));
     sql.push('\n');
-    sql.push_str(&stage_table("#stage_before", &before.columns));
+    sql.push_str(&stage_table("#stage_before", spec.before));
     sql.push_str("\n\n");
 
     // Keys: fall back to the whole upsert image for a degenerate empty plan.
-    let join_keys: Vec<String> = keys
-        .clone()
-        .unwrap_or_else(|| upserts.columns.iter().map(|(c, _)| c.clone()).collect());
+    let join_keys: Vec<String> = spec.keys.map(|k| k.to_vec()).unwrap_or_else(|| {
+        spec.upserts.iter().map(|(c, _)| c.clone()).collect()
+    });
     let predicate = join_predicate(&join_keys, "s", "t");
 
     // UPDATE of existing keys from the staged after images.
-    let set_clause: String = upserts
-        .columns
+    let set_clause: String = spec
+        .upserts
         .iter()
         .map(|(c, _)| format!("{c} = s.{c}"))
         .collect::<Vec<_>>()
@@ -399,14 +497,14 @@ fn render_up_sql(
     if !set_clause.is_empty() {
         sql.push_str(&format!(
             "UPDATE t SET {set_clause} FROM {table} AS t JOIN #stage_upserts AS s ON {predicate};\n\n",
-            table = plan.table
+            table = spec.table
         ));
     }
 
     // INSERT of keys not yet present.
-    if !upserts.columns.is_empty() {
-        let cols: String = upserts
-            .columns
+    if !spec.upserts.is_empty() {
+        let cols: String = spec
+            .upserts
             .iter()
             .map(|(c, _)| c.clone())
             .collect::<Vec<_>>()
@@ -414,18 +512,14 @@ fn render_up_sql(
         sql.push_str(&format!(
             "INSERT INTO {table} ({cols}) SELECT {cols} FROM #stage_upserts AS s\n\
              WHERE NOT EXISTS (SELECT 1 FROM {table} AS t WHERE {predicate});\n\n",
-            table = plan.table
+            table = spec.table
         ));
     }
 
     // Soft-delete UPDATE of removed keys; stamp literals come from the
     // configured audit policy, never from row data, and no hard DELETE is
     // ever emitted.
-    if let Some(PlannedOp::SoftDelete { stamps, .. }) = plan
-        .ops
-        .iter()
-        .find(|op| matches!(op, PlannedOp::SoftDelete { .. }))
-    {
+    if let Some(stamps) = spec.soft_stamps {
         let sets: Vec<String> = stamps
             .iter()
             .map(|(column, stamp)| {
@@ -436,37 +530,33 @@ fn render_up_sql(
         sql.push_str(&format!(
             "UPDATE t SET {} FROM {table} AS t JOIN #stage_removed_keys AS s ON {predicate};\n",
             sets.join(", "),
-            table = plan.table
+            table = spec.table
         ));
     }
     Ok(sql.trim_end().to_string())
 }
 
-fn render_down_sql(
-    plan: &DataPlan,
-    before: &Sidecar,
-    keys: &Option<Vec<String>>,
-) -> Result<String, ToolError> {
-    validate_identifier("table", &plan.table)?;
-    let join_keys: Vec<String> = keys
-        .clone()
-        .unwrap_or_else(|| before.columns.iter().map(|(c, _)| c.clone()).collect());
+pub(crate) fn render_down_sql(spec: &BundleSpec) -> Result<String, ToolError> {
+    validate_identifier("table", spec.table)?;
+    let join_keys: Vec<String> = spec.keys.map(|k| k.to_vec()).unwrap_or_else(|| {
+        spec.before.iter().map(|(c, _)| c.clone()).collect()
+    });
     let mut sql = String::from(
         "-- Logical rollback: the runner stages before.parquet, restores prior\n\
          -- values, and soft-deletes keys this migration inserted. Inserted keys are\n\
          -- never physically deleted.\n",
     );
-    if !before.columns.is_empty() {
+    if !spec.before.is_empty() {
         let predicate = join_predicate(&join_keys, "s", "t");
-        let sets: String = before
-            .columns
+        let sets: String = spec
+            .before
             .iter()
             .map(|(c, _)| format!("{c} = s.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
         sql.push_str(&format!(
             "UPDATE t SET {sets} FROM {table} AS t JOIN #stage_before AS s ON {predicate};\n",
-            table = plan.table
+            table = spec.table
         ));
     }
     Ok(sql.trim_end().to_string())
@@ -477,7 +567,7 @@ fn render_down_sql(
 // ---------------------------------------------------------------------------
 
 /// `dbo.Gizmo` -> `dbo_gizmo` (the reference slugify contract).
-fn slugify(name: &str) -> String {
+pub(crate) fn slugify(name: &str) -> String {
     let lowered = name.to_ascii_lowercase();
     let mut slug = String::new();
     let mut underscore = false;
@@ -515,6 +605,125 @@ fn validate_version(version: &str) -> Result<(), ToolError> {
     }
 }
 
+/// Up-front checks of a new bundle: version format, writable root, and no
+/// existing migration with the same version. Shared by the in-memory and
+/// the streaming writers so both refuse identically.
+pub(crate) fn precheck_new_bundle(root: &Path, version: &str) -> Result<(), ToolError> {
+    validate_version(version)?;
+    fs::create_dir_all(root)?;
+    // Duplicate versions are rejected up front.
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some((existing, _)) = parse_migration_filename(name) {
+                if existing == version {
+                    return Err(ToolError::Validation(format!(
+                        "duplicate migration version {version} already exists in {}",
+                        root.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inputs of [`publish_bundle`]: sidecar files already written inside
+/// `data_tmp`, the rendered SQL sections, and the provenance digests.
+pub(crate) struct PublishInput<'a> {
+    /// Directory the bundle is written into.
+    pub root: &'a Path,
+    /// Migration metadata (version, author, engine, kind, rollback).
+    pub meta: &'a MigrationMeta,
+    /// Fully qualified `schema.name` of the migrated table.
+    pub table: &'a str,
+    /// SHA-256 of the validated after snapshot the plan came from.
+    pub after_sha256: &'a str,
+    /// SHA-256 of the before snapshot, when the plan had one.
+    pub before_sha256: Option<&'a str>,
+    /// Sidecar file entries (with role tags), in manifest order.
+    pub files: Vec<BundleFile>,
+    /// The temp `.data` directory holding the sidecar files; renamed into
+    /// place as `<stem>.data` by the publish.
+    pub data_tmp: &'a Path,
+    /// Rendered up section.
+    pub up_sql: String,
+    /// Rendered down section.
+    pub down_sql: String,
+}
+
+/// Publish one bundle: the manifest inside `data_tmp` (so the `.data`
+/// directory appears atomically), then the SQL file LAST. A bundle that
+/// is visible on disk is always complete.
+pub(crate) fn publish_bundle(input: PublishInput) -> Result<MigrationBundle, ToolError> {
+    let slug = slugify(input.table);
+    let stem = format!("{}_{}", input.meta.version, slug);
+    let sql_name = format!("{stem}.sql");
+    let data_dir = input.root.join(format!("{stem}.data"));
+
+    let manifest = BundleManifest {
+        bundle_format_version: BUNDLE_FORMAT_VERSION,
+        table: input.table.to_string(),
+        after_snapshot_sha256: input.after_sha256.to_string(),
+        before_snapshot_sha256: input.before_sha256.map(str::to_string),
+        files: input.files,
+    };
+    let manifest_bytes = toml::to_string_pretty(&manifest)
+        .map_err(|e| ToolError::Toml(format!("bundle manifest render failed: {e}")))?
+        .into_bytes();
+    let manifest_tmp = input.data_tmp.join("manifest.toml.tmp");
+    fs::write(&manifest_tmp, &manifest_bytes)?;
+    fs::rename(&manifest_tmp, input.data_tmp.join("manifest.toml"))?;
+    fs::rename(input.data_tmp, &data_dir)?;
+
+    // SQL file: header + sections, published LAST.
+    let mut text = String::new();
+    text.push_str("-- requires: tsql-util runner and .data bundle\n");
+    text.push_str("-- migration-format: 2\n");
+    text.push_str(&format!("-- version: {}\n", input.meta.version));
+    text.push_str(&format!("-- author: {}\n", input.meta.author));
+    text.push_str("-- engine: sqlserver\n-- dialect: tsql\n");
+    text.push_str(&format!("-- kind: {}\n", input.meta.kind.as_str()));
+    text.push_str(&format!("-- rollback: {}\n", input.meta.rollback.as_str()));
+    text.push_str(&format!("-- data-bundle: {stem}.data/manifest.toml\n"));
+    text.push_str("\n-- migrate:up\n");
+    text.push_str(&input.up_sql);
+    text.push_str("\n\n-- migrate:down\n");
+    text.push_str(&input.down_sql);
+    text.push('\n');
+
+    // Defensive: the generated bundle must never contain SQLCMD-only
+    // syntax.
+    reject_sqlcmd(&text)?;
+
+    let sidecar_digests: Vec<String> = manifest
+        .files
+        .iter()
+        .map(|f| f.sha256.clone())
+        .collect();
+    let checksum = bundle_checksum(&text, &manifest_bytes, &sidecar_digests);
+
+    let sql_tmp = input.root.join(format!("{sql_name}.tmp"));
+    fs::write(&sql_tmp, &text)?;
+    let sql_path = input.root.join(&sql_name);
+    fs::rename(&sql_tmp, &sql_path)?;
+
+    let sidecars: Vec<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|f| data_dir.join(&f.path))
+        .collect();
+    validate_relative(&format!("{stem}.data/manifest.toml"))?;
+
+    Ok(MigrationBundle {
+        sql_path,
+        up_sql: input.up_sql,
+        down_sql: (!input.down_sql.is_empty()).then_some(input.down_sql),
+        checksum,
+        sidecars,
+    })
+}
+
 /// Write one migration bundle: the `.data/` sidecars first (each through a
 /// temp name), then the SQL file LAST.
 ///
@@ -522,29 +731,17 @@ fn validate_version(version: &str) -> Result<(), ToolError> {
 /// timestamp; the root already holds a migration with the same version
 /// (duplicate versions are rejected); identifiers are unsafe; or the
 /// rendered SQL would contain SQLCMD-only syntax.
+///
+/// The plan is held in memory, so the sidecars are small by construction;
+/// for tables too large to stage in memory use
+/// [`crate::data::stream_plan::write_bundle_streaming`], which emits the
+/// same bundle format from a bounded-memory sort-merge.
 pub fn write_bundle(
     plan: &DataPlan,
     root: &Path,
     meta: &MigrationMeta,
 ) -> Result<MigrationBundle, ToolError> {
-    validate_version(&meta.version)?;
-    fs::create_dir_all(root)?;
-
-    // Duplicate versions are rejected up front.
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            if let Some((version, _)) = parse_migration_filename(name) {
-                if version == meta.version {
-                    return Err(ToolError::Validation(format!(
-                        "duplicate migration version {} already exists in {}",
-                        meta.version,
-                        root.display()
-                    )));
-                }
-            }
-        }
-    }
+    precheck_new_bundle(root, &meta.version)?;
 
     // Sidecar row assembly.
     let mut upserts = Sidecar::new();
@@ -612,23 +809,37 @@ pub fn write_bundle(
     before.finalize_types();
 
     let keys = plan_key_columns(plan)?;
-    let up_sql = render_up_sql(plan, &upserts, &removed, &before, &keys)?;
-    let down_sql = render_down_sql(plan, &before, &keys)?;
+    let soft_stamps: Option<Vec<(String, Stamp)>> = plan.ops.iter().find_map(|op| match op {
+        PlannedOp::SoftDelete { stamps, .. } => Some(stamps.clone()),
+        _ => None,
+    });
+    let spec = BundleSpec {
+        table: &plan.table,
+        keys: keys.as_deref(),
+        upserts: &upserts.columns,
+        removed: &removed.columns,
+        before: &before.columns,
+        soft_stamps: soft_stamps.as_deref(),
+    };
+    let up_sql = render_up_sql(&spec)?;
+    let down_sql = render_down_sql(&spec)?;
 
     let slug = slugify(&plan.table);
     let stem = format!("{}_{}", meta.version, slug);
-    let sql_name = format!("{stem}.sql");
-    let data_dir = root.join(format!("{stem}.data"));
     let data_tmp = root.join(format!("{stem}.data.tmp"));
     let _ = fs::remove_dir_all(&data_tmp);
     fs::create_dir_all(&data_tmp)?;
 
     // Publish the sidecars inside the temp data directory.
     let mut files = Vec::new();
-    for (name, sidecar) in [
-        ("upserts.parquet", &upserts),
-        ("removed_keys.parquet", &removed),
-        ("before.parquet", &before),
+    for (name, role, sidecar) in [
+        ("upserts.parquet", BundleRole::Upserts, &upserts),
+        (
+            "removed_keys.parquet",
+            BundleRole::RemovedKeys,
+            &removed,
+        ),
+        ("before.parquet", BundleRole::Before, &before),
     ] {
         let path = data_tmp.join(name);
         let (sha256, row_count) = write_sidecar_parquet(&path, sidecar)?;
@@ -636,65 +847,20 @@ pub fn write_bundle(
             path: name.to_string(),
             sha256,
             row_count,
+            role: Some(role),
         });
     }
 
-    let manifest = BundleManifest {
-        bundle_format_version: BUNDLE_FORMAT_VERSION,
-        table: plan.table.clone(),
-        after_snapshot_sha256: plan.after.sha256.clone(),
-        before_snapshot_sha256: plan.before.as_ref().map(|b| b.sha256.clone()),
+    publish_bundle(PublishInput {
+        root,
+        meta,
+        table: &plan.table,
+        after_sha256: &plan.after.sha256,
+        before_sha256: plan.before.as_ref().map(|b| b.sha256.as_str()),
         files,
-    };
-    let manifest_bytes = toml::to_string_pretty(&manifest)
-        .map_err(|e| ToolError::Toml(format!("bundle manifest render failed: {e}")))?
-        .into_bytes();
-    let manifest_tmp = data_tmp.join("manifest.toml.tmp");
-    fs::write(&manifest_tmp, &manifest_bytes)?;
-    fs::rename(&manifest_tmp, data_tmp.join("manifest.toml"))?;
-    fs::rename(&data_tmp, &data_dir)?;
-
-    // SQL file: header + sections, published LAST.
-    let mut text = String::new();
-    text.push_str("-- requires: tsql-util runner and .data bundle\n");
-    text.push_str("-- migration-format: 2\n");
-    text.push_str(&format!("-- version: {}\n", meta.version));
-    text.push_str(&format!("-- author: {}\n", meta.author));
-    text.push_str("-- engine: sqlserver\n-- dialect: tsql\n");
-    text.push_str(&format!("-- kind: {}\n", meta.kind.as_str()));
-    text.push_str(&format!("-- rollback: {}\n", meta.rollback.as_str()));
-    text.push_str(&format!("-- data-bundle: {stem}.data/manifest.toml\n"));
-    text.push_str("\n-- migrate:up\n");
-    text.push_str(&up_sql);
-    text.push_str("\n\n-- migrate:down\n");
-    text.push_str(&down_sql);
-    text.push('\n');
-
-    // Defensive: the generated bundle must never contain SQLCMD-only
-    // syntax.
-    reject_sqlcmd(&text)?;
-
-    let sidecar_digests: Vec<String> = manifest.files.iter().map(|f| f.sha256.clone()).collect();
-    let checksum = bundle_checksum(&text, &manifest_bytes, &sidecar_digests);
-
-    let sql_tmp = root.join(format!("{sql_name}.tmp"));
-    fs::write(&sql_tmp, &text)?;
-    let sql_path = root.join(&sql_name);
-    fs::rename(&sql_tmp, &sql_path)?;
-
-    let sidecars: Vec<PathBuf> = manifest
-        .files
-        .iter()
-        .map(|f| data_dir.join(&f.path))
-        .collect();
-    validate_relative(&format!("{stem}.data/manifest.toml"))?;
-
-    Ok(MigrationBundle {
-        sql_path,
+        data_tmp: &data_tmp,
         up_sql,
-        down_sql: (!down_sql.is_empty()).then_some(down_sql),
-        checksum,
-        sidecars,
+        down_sql,
     })
 }
 
@@ -736,4 +902,84 @@ fn upsert_row(
                 })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, rows: u64, role: Option<BundleRole>) -> BundleFile {
+        BundleFile {
+            path: path.to_string(),
+            sha256: format!("{:064x}", rows),
+            row_count: rows,
+            role,
+        }
+    }
+
+    /// A version-2 manifest: every stream may span several ordered parts,
+    /// each tagged with its role.
+    #[test]
+    fn role_tagged_parts_are_read_in_order() {
+        let manifest = BundleManifest {
+            bundle_format_version: 2,
+            table: "dbo.t".into(),
+            after_snapshot_sha256: "a".repeat(64),
+            before_snapshot_sha256: None,
+            files: vec![
+                file("upserts.part00001.parquet", 10, Some(BundleRole::Upserts)),
+                file("upserts.part00002.parquet", 2, Some(BundleRole::Upserts)),
+                file("before.parquet", 7, Some(BundleRole::Before)),
+                file("removed_keys.parquet", 1, Some(BundleRole::RemovedKeys)),
+            ],
+        };
+        manifest.validate_version().unwrap();
+        let upserts: Vec<&str> = manifest
+            .files_for_role(BundleRole::Upserts)
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            upserts,
+            vec!["upserts.part00001.parquet", "upserts.part00002.parquet"]
+        );
+        assert_eq!(manifest.role_row_count(BundleRole::Upserts), 12);
+        assert_eq!(manifest.role_row_count(BundleRole::Before), 7);
+        assert_eq!(manifest.role_row_count(BundleRole::RemovedKeys), 1);
+    }
+
+    /// A version-1 manifest (no roles): the documented positional order
+    /// still resolves every stream.
+    #[test]
+    fn untagged_manifest_falls_back_to_positional_roles() {
+        let manifest = BundleManifest {
+            bundle_format_version: 1,
+            table: "dbo.t".into(),
+            after_snapshot_sha256: "a".repeat(64),
+            before_snapshot_sha256: None,
+            files: vec![
+                file("upserts.parquet", 3, None),
+                file("removed_keys.parquet", 1, None),
+                file("before.parquet", 2, None),
+            ],
+        };
+        manifest.validate_version().unwrap();
+        assert_eq!(manifest.role_row_count(BundleRole::Upserts), 3);
+        assert_eq!(manifest.role_row_count(BundleRole::RemovedKeys), 1);
+        assert_eq!(manifest.role_row_count(BundleRole::Before), 2);
+    }
+
+    /// An unknown future format version fails closed before any file is
+    /// touched.
+    #[test]
+    fn unknown_format_version_is_refused() {
+        let manifest = BundleManifest {
+            bundle_format_version: 3,
+            table: "dbo.t".into(),
+            after_snapshot_sha256: "a".repeat(64),
+            before_snapshot_sha256: None,
+            files: vec![],
+        };
+        assert!(manifest.validate_version().is_err());
+    }
 }

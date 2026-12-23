@@ -345,17 +345,82 @@ async fn unknown_catalog_type_is_error() {
 #[cfg(feature = "live-tests")]
 mod live {
     use super::*;
+    use tsql_util_tool_v2::backup::{BackupOptions, backup_database, plan_backup};
     use tsql_util_tool_v2::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
 
-    #[tokio::test]
-    async fn live_extract_smoke() {
+    fn live_config() -> SqlServerConfig {
         let Ok(url) = std::env::var("TSQL_TEST_DATABASE_URL") else {
             panic!("live-tests require TSQL_TEST_DATABASE_URL (disposable SQL Server 2017)");
         };
-        let cfg = SqlServerConfig::from_connection_string(&url).unwrap();
+        SqlServerConfig::from_connection_string(&url).unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_extract_smoke() {
+        let cfg = live_config();
         let mut session: SqlServerSession = connect_sqlserver(&cfg).await.unwrap();
         let set = extract_descriptions(&mut session).await.unwrap();
         // Meta must be a SQL Server 2017 (level 140) description.
         assert!(set.engine().is_ok());
+    }
+
+    /// The `backup --plan-only` estimate path against a real server: the
+    /// plan covers exactly the tables the options select, and the
+    /// `sys.dm_db_partition_stats` estimate of every table matches the
+    /// row count the actual dump validates. Run against a DISPOSABLE
+    /// database.
+    #[tokio::test]
+    async fn live_plan_backup_matches_the_dumped_manifest() {
+        let cfg = live_config();
+        // One session for the plan (catalog + estimates), `jobs` sessions
+        // for the dump, exactly as the CLI opens them.
+        let opts = BackupOptions {
+            skip_data: false,
+            table_prefix: String::new(),
+            exclude_tables: Vec::new(),
+            emit_sql: false,
+            db_name: cfg.database.clone(),
+            jobs: 2,
+            chunk_rows: tsql_util_tool_v2::data::DEFAULT_CHUNK_ROWS,
+        };
+        let dest = std::env::temp_dir().join(format!(
+            "tsql-live-plan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dest);
+
+        let mut plan_session: SqlServerSession = connect_sqlserver(&cfg).await.unwrap();
+        let plan = plan_backup(&mut [plan_session], &opts).await.unwrap();
+        assert!(!plan.tables.is_empty(), "the live database has tables");
+        assert!(plan.fully_estimated(), "every table got a row estimate");
+
+        let (mut sessions, _) = {
+            let mut sessions = Vec::new();
+            for _ in 0..opts.jobs {
+                sessions.push(connect_sqlserver(&cfg).await.unwrap());
+            }
+            (sessions, ())
+        };
+        let manifest = backup_database(&mut sessions, &dest, &opts).await.unwrap();
+        std::fs::remove_dir_all(&dest).ok();
+
+        // Same tables, and each estimate equals the validated row count.
+        let planned: Vec<&str> = plan.tables.iter().map(|t| t.table.as_str()).collect();
+        let dumped: Vec<&str> = manifest.tables.iter().map(|t| t.table.as_str()).collect();
+        assert_eq!(planned, dumped);
+        for entry in &manifest.tables {
+            let estimated = plan
+                .tables
+                .iter()
+                .find(|t| t.table == entry.table)
+                .expect("plan covers every dumped table")
+                .rows
+                .expect("estimate present");
+            assert_eq!(
+                estimated, entry.row_count,
+                "estimate of {} must match the dump",
+                entry.table
+            );
+        }
     }
 }

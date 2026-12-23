@@ -22,7 +22,7 @@ use crossterm::terminal::{self as term, EnterAlternateScreen, LeaveAlternateScre
 use crossterm::{cursor, execute};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::data::bundle::BundleManifest;
+use crate::data::bundle::{BundleManifest, BundleRole};
 use crate::data::{SnapshotManifest, SnapshotMode};
 use crate::db::SqlServerConfig;
 use crate::description::{DESCRIPTION_SCHEMA_VERSION, read_description};
@@ -743,11 +743,13 @@ fn header_value(text: &str, key: &str) -> Option<String> {
 }
 
 /// Row counts derived from the bundle manifest (presentation only; the
-/// runner stages and counts the rows authoritatively). The manifest
-/// lists the sidecars in the documented order (upserts, removed_keys,
-/// before): every Update keeps one before image, every SoftDelete keeps
-/// a before image AND a removed-keys row, so updates = before − removed
-/// and inserts = upserts − updates.
+/// runner stages and counts the rows authoritatively). Counts come from
+/// the manifest's role tags, summing every part file of a stream
+/// (version-1 manifests without roles fall back to the documented
+/// positional order: upserts, removed_keys, before): every Update keeps
+/// one before image, every SoftDelete keeps a before image AND a
+/// removed-keys row, so updates = before − removed and inserts =
+/// upserts − updates.
 fn bundle_counts(bundle: &MigrationBundle, direction: PreviewDirection) -> Option<(u64, u64, u64)> {
     if bundle.sidecars.is_empty() {
         return Some((0, 0, 0));
@@ -755,9 +757,9 @@ fn bundle_counts(bundle: &MigrationBundle, direction: PreviewDirection) -> Optio
     let manifest_path = bundle.sidecars.first()?.parent()?.join("manifest.toml");
     let manifest: BundleManifest =
         toml::from_str(&std::fs::read_to_string(manifest_path).ok()?).ok()?;
-    let upserts = manifest.files.first()?.row_count;
-    let removed = manifest.files.get(1)?.row_count;
-    let before = manifest.files.get(2)?.row_count;
+    let upserts = manifest.role_row_count(BundleRole::Upserts);
+    let removed = manifest.role_row_count(BundleRole::RemovedKeys);
+    let before = manifest.role_row_count(BundleRole::Before);
     let updates = before.saturating_sub(removed);
     Some(match direction {
         PreviewDirection::Up => (upserts.saturating_sub(updates), updates, removed),

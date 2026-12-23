@@ -103,6 +103,7 @@ fn make_partial_snapshot(root: &Path, csv: &str, row_count: u64) -> TableSnapsho
         row_count,
         sha256: sha_hex(csv),
         provenance: None,
+        files: Vec::new(),
     }
 }
 

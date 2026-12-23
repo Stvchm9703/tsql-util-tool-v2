@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data::manifest::{SnapshotFormat, SnapshotMode, TableSnapshot};
 use crate::data::snapshot::{TypedRow, TypedValue, open_table_rows};
+
 use crate::description::{Column, TableDescription};
 use crate::error::ToolError;
 
@@ -192,7 +193,7 @@ impl DataPlan {
 
 /// Offline-emulatable key comparison rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Collation {
+pub(crate) enum Collation {
     CaseInsensitive,
     CaseSensitive,
 }
@@ -203,7 +204,7 @@ enum Collation {
 /// anything else (accent/kana/type sensitivity variants, binary collations)
 /// cannot be checked offline, so the caller gets an error asking for live
 /// validation instead of a silently wrong plan.
-fn emulated_collation(name: &str) -> Result<Collation, ToolError> {
+pub(crate) fn emulated_collation(name: &str) -> Result<Collation, ToolError> {
     let upper = name.to_ascii_uppercase();
     if upper.contains("_CI") {
         Ok(Collation::CaseInsensitive)
@@ -217,7 +218,7 @@ fn emulated_collation(name: &str) -> Result<Collation, ToolError> {
 }
 
 /// Canonical comparison token of one key cell under the collation.
-fn key_token(value: &TypedValue, collation: Collation) -> Result<String, ToolError> {
+pub(crate) fn key_token(value: &TypedValue, collation: Collation) -> Result<String, ToolError> {
     match value {
         TypedValue::Null => Err(ToolError::Validation(
             "key column value is NULL; keys must be non-null".into(),
@@ -256,7 +257,7 @@ struct Staged {
 }
 
 /// Read `<root>/tables/<schema>.<name>.toml`.
-fn read_table_description(root: &Path, label: &str) -> Result<TableDescription, ToolError> {
+pub(crate) fn read_table_description(root: &Path, label: &str) -> Result<TableDescription, ToolError> {
     let path = root.join("tables").join(format!("{label}.toml"));
     let text = std::fs::read_to_string(&path)
         .map_err(|_| ToolError::Validation(format!("table {label}: missing description file")))?;
@@ -273,7 +274,7 @@ fn read_table_description(root: &Path, label: &str) -> Result<TableDescription, 
 
 /// A column is mutable only when it is not generated, not an identity and
 /// not a rowversion (`timestamp`) column; those are never updated.
-fn is_mutable(column: &Column) -> bool {
+pub(crate) fn is_mutable(column: &Column) -> bool {
     let dt = column.data_type.to_ascii_lowercase();
     column.identity.is_none()
         && column.computed.is_none()
@@ -287,6 +288,7 @@ fn stage(
     entry: &TableSnapshot,
     policy: &TablePolicy,
     collation: Collation,
+    on_rows: &dyn Fn(u64),
 ) -> Result<Staged, ToolError> {
     let mut rows = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
@@ -326,7 +328,13 @@ fn stage(
         }
         index.insert(token.clone(), rows.len());
         rows.push(StagedRow { key, token, row });
+        // Progress in coarse steps: one callback per 4096 rows, the tail
+        // reported at the end.
+        if (row_no + 1) % 4096 == 0 {
+            on_rows(4096);
+        }
     }
+    on_rows(rows.len() as u64 % 4096);
     Ok(Staged { rows, index })
 }
 
@@ -343,6 +351,18 @@ pub fn plan_data_change(
     before: Option<(&Path, &TableSnapshot)>,
     after: (&Path, &TableSnapshot),
     policy: &TablePolicy,
+) -> Result<DataPlan, ToolError> {
+    plan_data_change_with_progress(before, after, policy, &|_| {})
+}
+
+/// [`plan_data_change`] reporting the number of snapshot rows read so far
+/// (before and after snapshot together) through `on_rows`, called with
+/// increments from the reading thread.
+pub fn plan_data_change_with_progress(
+    before: Option<(&Path, &TableSnapshot)>,
+    after: (&Path, &TableSnapshot),
+    policy: &TablePolicy,
+    on_rows: &dyn Fn(u64),
 ) -> Result<DataPlan, ToolError> {
     let (after_root, after_entry) = after;
     if policy.table != after_entry.table {
@@ -379,9 +399,9 @@ pub fn plan_data_change(
         }
     }
 
-    let after_staged = stage(after_root, after_entry, policy, collation)?;
+    let after_staged = stage(after_root, after_entry, policy, collation, on_rows)?;
     let before_staged = match before {
-        Some((root, entry)) => Some(stage(root, entry, policy, collation)?),
+        Some((root, entry)) => Some(stage(root, entry, policy, collation, on_rows)?),
         None => None,
     };
 

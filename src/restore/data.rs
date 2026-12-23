@@ -13,9 +13,14 @@
 //!   load, `WITH CHECK CHECK CONSTRAINT ALL` after every load, so
 //!   constraints end re-validated and trusted (covering self-referencing
 //!   and cyclic FKs). A re-validation failure is reported for its table.
-//! - Each table loads in one transaction on its own worker session, so a
-//!   failed table rolls back to empty. `IDENTITY_INSERT` is bracketed
-//!   ON ... OFF around identity tables, also on failure.
+//! - Single-chunk tables load in ONE transaction on their own worker
+//!   session, so a failure rolls back to empty. A table stored as several
+//!   chunk files commits ONE TRANSACTION PER CHUNK (one transaction for
+//!   50B rows is not viable): a mid-table failure rolls the failing chunk
+//!   back and reports how many earlier chunks (rows) were already
+//!   committed, so the table is known to be partially loaded.
+//!   `IDENTITY_INSERT` is bracketed ON ... OFF around identity tables,
+//!   also on failure.
 //! - Bounded memory: rows stream in Parquet record batches and are
 //!   inserted as chunks with bound parameters only —
 //!   `max(1, min(1000, 2000 / columns))` rows per statement (SQL Server's
@@ -38,7 +43,6 @@ use crate::data::snapshot::{TypedValue, open_table_rows, sha256_file};
 use crate::db::{DbSession, DbValue};
 use crate::description::{TableDescription, read_description};
 use crate::error::ToolError;
-use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 /// Bound-parameter budget per INSERT statement (SQL Server caps at 2100).
 const PARAM_BUDGET: usize = 2000;
@@ -169,13 +173,31 @@ pub(crate) async fn load_table_data<S: DbSession>(
         });
     }
 
+    // Read plan: which files each table streams, shown by the dashboard
+    // as real row totals and chunk counters.
+    let progress = crate::progress::current();
+    let stage = progress.stage("Loading table data", "rows");
+    let bars: Vec<crate::progress::Task> = items
+        .iter()
+        .map(|i| {
+            let bar = stage.task(&i.qn, Some(i.entry.row_count));
+            bar.set_chunk(0, i.entry.data_files().len() as u32);
+            bar
+        })
+        .collect();
+    for (qn, reason) in &skipped {
+        stage.task(qn, Some(0)).skip(reason);
+    }
+
     // Work queue: concurrent futures over disjoint `&mut S`, one worker per
     // session, pulling tables from a shared index.
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let mut workers = FuturesUnordered::new();
     for session in sessions.iter_mut() {
-        workers.push(load_worker(session, desc_dir, &items, &next, &stop, strict));
+        workers.push(load_worker(
+            session, desc_dir, &items, &bars, &next, &stop, strict,
+        ));
     }
     let mut results: HashMap<String, Result<u64, String>> = HashMap::new();
     while let Some(batch) = workers.next().await {
@@ -221,6 +243,17 @@ pub(crate) async fn load_table_data<S: DbSession>(
         }
     }
 
+    stage.set_detail(&format!(
+        "{} loaded, {} skipped, {} failed",
+        loaded.len(),
+        skipped.len(),
+        failed.len()
+    ));
+    if failed.is_empty() {
+        stage.finish();
+    } else {
+        stage.fail();
+    }
     if strict && !failed.is_empty() {
         let (qn, reason) = &failed[0];
         return Err(ToolError::Db(format!(
@@ -241,6 +274,7 @@ async fn load_worker<'a, S: DbSession>(
     session: &'a mut S,
     desc_dir: &'a Path,
     items: &'a [LoadItem],
+    bars: &'a [crate::progress::Task],
     next: &'a AtomicUsize,
     stop: &'a AtomicBool,
     strict: bool,
@@ -254,7 +288,13 @@ async fn load_worker<'a, S: DbSession>(
         let Some(item) = items.get(index) else {
             break;
         };
-        let result = load_one(session, desc_dir, item).await;
+        let bar = &bars[index];
+        bar.start();
+        let result = load_one(session, desc_dir, item, bar).await;
+        match &result {
+            Ok(_) => bar.finish(),
+            Err(e) => bar.fail(&e.to_string()),
+        }
         if result.is_err() && strict {
             stop.store(true, Ordering::Relaxed);
         }
@@ -266,59 +306,31 @@ async fn load_worker<'a, S: DbSession>(
     out
 }
 
-/// Load one table on its worker session: verify the snapshot file, then one
-/// transaction holding the whole load, so a failure rolls back to empty.
-#[tracing::instrument(level = "info", skip_all, fields(table = %item.qn))]
+/// Load one table on its worker session: verify every data file's digest
+/// first (fail closed before touching the database), then `NOCHECK
+/// CONSTRAINT ALL` and the insert phase. A single-chunk table runs in one
+/// transaction (all-or-nothing); a chunked table commits per chunk file.
 async fn load_one<S: DbSession>(
     session: &mut S,
     desc_dir: &Path,
     item: &LoadItem,
+    bar: &crate::progress::Task,
 ) -> Result<u64, ToolError> {
-    // Progress: the manifest records the snapshot's row count, so this is
-    // a counted bar; chunks increment it as they are inserted.
-    let span = tracing::Span::current();
-    span.pb_set_message(&item.qn);
-    span.pb_set_style(&crate::progress::counted_style());
-    span.pb_set_length(item.entry.row_count);
-    // Fail closed before touching the database: the file must exist under
-    // the snapshot root and match the manifest's digest.
-    let path = safe_join(desc_dir, &item.entry.path)?;
-    let digest = sha256_file(&path)
-        .map_err(|e| ToolError::Validation(format!("data file unreadable: {e}")))?;
-    if digest != item.entry.sha256 {
-        return Err(ToolError::Validation(
-            "SHA-256 mismatch against the manifest".into(),
-        ));
+    // Fail closed before touching the database: every data file (one per
+    // chunk) must exist under the snapshot root and match its digest.
+    let files = item.entry.data_files();
+    for file in &files {
+        let path = safe_join(desc_dir, &file.path)?;
+        let digest = sha256_file(&path)
+            .map_err(|e| ToolError::Validation(format!("data file unreadable: {e}")))?;
+        if digest != file.sha256 {
+            return Err(ToolError::Validation(
+                "SHA-256 mismatch against the manifest".into(),
+            ));
+        }
     }
 
     let table_sql = format!("[{}].[{}]", item.schema, item.name);
-    session.begin().await?;
-    match run_load(session, desc_dir, item, &table_sql).await {
-        Ok(total) => match session.commit().await {
-            Ok(()) => Ok(total),
-            Err(e) => {
-                let _ = session.rollback().await;
-                Err(e)
-            }
-        },
-        Err(e) => {
-            // Roll back to empty: the inserts and the NOCHECK undo together,
-            // leaving the table empty and its constraints trusted.
-            let _ = session.rollback().await;
-            Err(e)
-        }
-    }
-}
-
-/// NOCHECK CONSTRAINT ALL, optional IDENTITY_INSERT ON, the chunked bound
-/// inserts, and IDENTITY_INSERT OFF (which also runs when the inserts
-/// failed, before the error surfaces).
-async fn run_load<S: DbSession>(
-    session: &mut S,
-    desc_dir: &Path,
-    item: &LoadItem,
-    table_sql: &str,
-) -> Result<u64, ToolError> {
     session
         .execute(
             &format!("ALTER TABLE {table_sql} NOCHECK CONSTRAINT ALL"),
@@ -330,21 +342,116 @@ async fn run_load<S: DbSession>(
             .execute(&format!("SET IDENTITY_INSERT {table_sql} ON"), &[])
             .await?;
     }
-    let inserted = stream_insert(session, desc_dir, item, table_sql).await;
+    let mut committed: u64 = 0;
+    let loaded: Result<u64, ToolError> = if files.len() > 1 {
+        load_committed_per_chunk(session, desc_dir, item, &table_sql, &files, bar, &mut committed)
+            .await
+    } else {
+        load_single_transaction(session, desc_dir, item, &table_sql, bar)
+            .await
+    };
     if !item.identity {
-        return inserted;
+        return loaded;
     }
     // OFF also on failure; a failed load error wins over a failed OFF.
-    match (
-        inserted,
-        session
-            .execute(&format!("SET IDENTITY_INSERT {table_sql} OFF"), &[])
-            .await,
-    ) {
+    match (loaded, session.execute(&format!("SET IDENTITY_INSERT {table_sql} OFF"), &[]).await) {
         (Ok(total), Ok(_)) => Ok(total),
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
     }
+}
+
+/// Single-chunk load: one transaction holding the whole table, so a failure
+/// rolls back to empty.
+async fn load_single_transaction<S: DbSession>(
+    session: &mut S,
+    desc_dir: &Path,
+    item: &LoadItem,
+    table_sql: &str,
+    bar: &crate::progress::Task,
+) -> Result<u64, ToolError> {
+    session.begin().await?;
+    match stream_insert(session, desc_dir, item, &item.entry, table_sql, bar).await {
+        Ok(total) => match session.commit().await {
+            Ok(()) => Ok(total),
+            Err(e) => {
+                let _ = session.rollback().await;
+                Err(e)
+            }
+        },
+        Err(e) => {
+            let _ = session.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Chunked load: one transaction per chunk file, committing each chunk as
+/// it completes. A failing chunk rolls back to that chunk's start and
+/// returns an error naming the committed prefix (earlier chunks stay
+/// committed; the table is partially loaded and the message says so).
+async fn load_committed_per_chunk<S: DbSession>(
+    session: &mut S,
+    desc_dir: &Path,
+    item: &LoadItem,
+    table_sql: &str,
+    files: &[crate::data::manifest::DataFile],
+    bar: &crate::progress::Task,
+    committed: &mut u64,
+) -> Result<u64, ToolError> {
+    let chunks = files.len() as u32;
+    for (index, file) in files.iter().enumerate() {
+        bar.set_chunk(index as u32 + 1, chunks);
+        // One-chunk view of this file: same validation, but the streamed
+        // row count is checked against the chunk's own row count.
+        let entry = file_entry(item, file);
+        session.begin().await?;
+        let outcome = stream_insert(session, desc_dir, item, &entry, table_sql, bar).await;
+        let inserted = match outcome {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = session.rollback().await;
+                return Err(partial_failure(index, chunks, *committed, e));
+            }
+        };
+        match session.commit().await {
+            Ok(()) => *committed += inserted,
+            Err(e) => {
+                let _ = session.rollback().await;
+                return Err(partial_failure(index, chunks, *committed, e));
+            }
+        }
+    }
+    Ok(*committed)
+}
+
+/// Single-file manifest view of one chunk: same fields, `path`/`row_count`
+/// describing only this file.
+fn file_entry(item: &LoadItem, file: &crate::data::manifest::DataFile) -> TableSnapshot {
+    TableSnapshot {
+        table: item.qn.clone(),
+        mode: SnapshotMode::Complete,
+        format: SnapshotFormat::Parquet,
+        path: file.path.clone(),
+        row_count: file.row_count,
+        sha256: file.sha256.clone(),
+        provenance: None,
+        files: Vec::new(),
+    }
+}
+
+/// Error for a chunk that failed after earlier chunks had already been
+/// committed. Never row values: counts and the underlying reason only.
+fn partial_failure(
+    index: usize,
+    chunks: u32,
+    committed_rows: u64,
+    cause: ToolError,
+) -> ToolError {
+    let chunk_no = index + 1;
+    ToolError::Db(format!(
+        "chunk {chunk_no}/{chunks} failed and was rolled back; {committed_rows} row(s) in earlier          committed chunk(s) are already loaded (the table is partially loaded): {cause}"
+    ))
 }
 
 /// Stream the snapshot rows and insert them in bound-parameter chunks.
@@ -353,7 +460,9 @@ async fn stream_insert<S: DbSession>(
     session: &mut S,
     desc_dir: &Path,
     item: &LoadItem,
+    entry: &TableSnapshot,
     table_sql: &str,
+    bar: &crate::progress::Task,
 ) -> Result<u64, ToolError> {
     let ncols = item.insert_columns.len();
     let rows_per_stmt = rows_per_statement(ncols);
@@ -372,7 +481,7 @@ async fn stream_insert<S: DbSession>(
         .map(|(i, c)| (c.as_str(), i))
         .collect();
 
-    let mut rows = open_table_rows(desc_dir, &item.entry)?;
+    let mut rows = open_table_rows(desc_dir, entry)?;
     let mut total: u64 = 0;
     let mut chunk: Vec<Vec<DbValue>> = Vec::with_capacity(rows_per_stmt);
     for row in rows.by_ref() {
@@ -395,19 +504,19 @@ async fn stream_insert<S: DbSession>(
         total += 1;
         if chunk.len() >= rows_per_stmt {
             flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
-            tracing::Span::current().pb_inc(chunk.len() as u64);
+            bar.inc(chunk.len() as u64);
             chunk.clear();
         }
     }
-    if total != item.entry.row_count {
+    if total != entry.row_count {
         return Err(ToolError::Validation(format!(
             "streamed {total} rows, the manifest declares {}",
-            item.entry.row_count
+            entry.row_count
         )));
     }
     if !chunk.is_empty() {
         flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
-        tracing::Span::current().pb_inc(chunk.len() as u64);
+        bar.inc(chunk.len() as u64);
     }
     Ok(total)
 }

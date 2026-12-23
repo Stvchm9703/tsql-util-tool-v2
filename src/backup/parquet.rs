@@ -25,11 +25,13 @@
 //! UTF-8 (all-NULL), documented here.
 //!
 //! Rows are streamed in bounded batches ([`BATCH_ROWS`]); a whole table is
-//! never loaded into memory.
+//! never loaded into memory. A table larger than the configured chunk size
+//! is written as a series of chunk files (see [`write_table_parquet`]), so
+//! neither memory nor any single file grows with the table.
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -38,7 +40,6 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures::{Stream, StreamExt};
 use parquet::arrow::ArrowWriter;
-use tracing_indicatif::span_ext::IndicatifSpanExt;
 use sha2::{Digest, Sha256};
 
 use crate::db::{DbRow, DbValue};
@@ -188,118 +189,213 @@ fn cells_to_array(kind: ColKind, rows: &[Vec<Option<Cell>>], i: usize) -> ArrayR
     }
 }
 
-/// Stream every row of one table into a Parquet file at `tmp_path`.
+/// One finished chunk file, still under its temp name.
+#[derive(Debug)]
+pub(crate) struct WrittenChunk {
+    /// Temp path the chunk was written to; the caller renames it.
+    pub tmp_path: PathBuf,
+    /// Validated row count of the chunk.
+    pub rows: u64,
+    /// SHA-256 hex digest of the chunk file.
+    pub sha256: String,
+}
+
+/// Temp path of chunk `index` (1-based) under the table's `base` path
+/// (`<dest>/data/<schema>.<table>`).
+pub(crate) fn chunk_tmp_path(base: &Path, index: usize) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".part{index:05}.parquet.tmp"));
+    PathBuf::from(os)
+}
+
+/// Stream every row of one table into one or more Parquet chunk files.
 ///
 /// Rows are consumed from `stream` in bounded batches and written as one
-/// RecordBatch per [`BATCH_ROWS`] rows. The returned pair is the validated
-/// row count and the SHA-256 hex digest of the written file; the caller
-/// renames the temp file only after this succeeds, so a half-written file
-/// is never published under its final name.
-#[tracing::instrument(level = "info", skip_all, fields(table = table_label))]
+/// RecordBatch per [`BATCH_ROWS`] rows. When `chunk_rows` is non-zero a
+/// chunk is closed after exactly that many rows and the next file is
+/// started, so a table of any size becomes a series of bounded files; `0`
+/// writes a single file. An empty table yields one empty chunk. Each
+/// returned chunk carries its validated row count and SHA-256; the caller
+/// renames the temp files only after this succeeds, so a half-written file
+/// is never published under its final name. Temp files of a failed run are
+/// removed here.
+///
+/// `on_chunk(index)` is called (1-based) when a chunk file is opened and
+/// `on_rows(n)` after every flushed batch, for progress reporting.
 pub(crate) async fn write_table_parquet<'a>(
     table_label: &str,
     columns: &[String],
-    tmp_path: &Path,
+    base: &Path,
+    chunk_rows: u64,
     stream: &mut Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>>,
-) -> Result<(u64, String), ToolError> {
-    // Progress: one bar per table, counting streamed rows. The total row
-    // count is not known up front, so this stays a spinner until done.
-    let span = tracing::Span::current();
-    span.pb_set_message(table_label);
-    span.pb_set_style(&crate::progress::rows_style());
-    let mut file_opt: Option<File> = Some(File::create(tmp_path)?);
-    let mut kinds: Vec<Option<ColKind>> = vec![None; columns.len()];
-    let mut schema: Option<SchemaRef> = None;
-    let mut writer: Option<ArrowWriter<File>> = None;
-    let mut pending: Vec<Vec<Option<Cell>>> = Vec::new();
-    let mut rows_total: u64 = 0;
-
-    // Create the writer (and fix the schema) from the kinds seen so far.
-    macro_rules! ensure_writer {
-        () => {
-            if writer.is_none() {
-                let fields = columns
-                    .iter()
-                    .zip(&kinds)
-                    .map(|(name, k)| {
-                        Field::new(name.clone(), kind_dtype(k.unwrap_or(ColKind::Text)), true)
-                    })
-                    .collect::<Vec<_>>();
-                let s: SchemaRef = Arc::new(Schema::new(fields));
-                let f = file_opt
-                    .take()
-                    .ok_or_else(|| ToolError::Other("parquet writer already created".into()))?;
-                writer = Some(
-                    ArrowWriter::try_new(f, s.clone(), None)
-                        .map_err(|e| ToolError::Other(format!("parquet writer: {e}")))?,
-                );
-                schema = Some(s);
-            }
-        };
+    on_chunk: &(dyn Fn(usize) + Sync),
+    on_rows: &(dyn Fn(u64) + Sync),
+) -> Result<Vec<WrittenChunk>, ToolError> {
+    let mut chunks: Vec<WrittenChunk> = Vec::new();
+    let result = write_chunks(
+        table_label,
+        columns,
+        base,
+        chunk_rows,
+        stream,
+        on_chunk,
+        on_rows,
+        &mut chunks,
+    )
+    .await;
+    if result.is_err() {
+        for c in &chunks {
+            let _ = std::fs::remove_file(&c.tmp_path);
+        }
+        // The chunk in flight when the error hit.
+        let _ = std::fs::remove_file(chunk_tmp_path(base, chunks.len() + 1));
     }
+    result.map(|()| chunks)
+}
 
-    while let Some(item) = stream.next().await {
-        let row = item?;
-        if row.values.len() != columns.len() {
-            return Err(ToolError::Validation(format!(
-                "table {table_label}: row has {} values for {} columns",
-                row.values.len(),
-                columns.len()
-            )));
+#[allow(clippy::too_many_arguments)]
+async fn write_chunks<'a>(
+    table_label: &str,
+    columns: &[String],
+    base: &Path,
+    chunk_rows: u64,
+    stream: &mut Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>>,
+    on_chunk: &(dyn Fn(usize) + Sync),
+    on_rows: &(dyn Fn(u64) + Sync),
+    chunks: &mut Vec<WrittenChunk>,
+) -> Result<(), ToolError> {
+    // Column storage kinds persist across chunks, so every chunk of one
+    // table agrees on its Parquet types once a non-null value fixed them.
+    let mut kinds: Vec<Option<ColKind>> = vec![None; columns.len()];
+    let mut exhausted = false;
+
+    while !exhausted {
+        let index = chunks.len() + 1;
+        let tmp_path = chunk_tmp_path(base, index);
+        if index == 1 {
+            on_chunk(1);
         }
-        let mut cells: Vec<Option<Cell>> = Vec::with_capacity(columns.len());
-        for (i, value) in row.values.iter().enumerate() {
-            let label = format!("{table_label}.{}", columns[i]);
-            let cell = value_cell(&label, value)?;
-            if let Some(c) = &cell {
-                let k = cell_kind(c);
-                match kinds[i] {
-                    Some(fixed) if fixed != k => {
-                        return Err(ToolError::Unsupported(format!(
-                            "column {label}: value kind cannot be stored losslessly in the \
-                             column's Parquet type"
-                        )));
-                    }
-                    None => kinds[i] = Some(k),
-                    _ => {}
+        let mut file_opt: Option<File> = Some(File::create(&tmp_path)?);
+        let mut schema: Option<SchemaRef> = None;
+        let mut writer: Option<ArrowWriter<File>> = None;
+        let mut pending: Vec<Vec<Option<Cell>>> = Vec::new();
+        let mut rows_in_chunk: u64 = 0;
+
+        // Create the writer (and fix the schema) from the kinds seen so far.
+        macro_rules! ensure_writer {
+            () => {
+                if writer.is_none() {
+                    let fields = columns
+                        .iter()
+                        .zip(&kinds)
+                        .map(|(name, k)| {
+                            Field::new(name.clone(), kind_dtype(k.unwrap_or(ColKind::Text)), true)
+                        })
+                        .collect::<Vec<_>>();
+                    let s: SchemaRef = Arc::new(Schema::new(fields));
+                    let f = file_opt.take().ok_or_else(|| {
+                        ToolError::Other("parquet writer already created".into())
+                    })?;
+                    writer = Some(
+                        ArrowWriter::try_new(f, s.clone(), None)
+                            .map_err(|e| ToolError::Other(format!("parquet writer: {e}")))?,
+                    );
+                    schema = Some(s);
                 }
-            }
-            cells.push(cell);
+            };
         }
-        pending.push(cells);
-        rows_total += 1;
-        if pending.len() >= BATCH_ROWS {
-            ensure_writer!();
+
+        loop {
+            // Never buffer past the chunk boundary: the chunk closes after
+            // exactly `chunk_rows` rows.
+            if chunk_rows != 0 && rows_in_chunk >= chunk_rows {
+                break;
+            }
+            let Some(item) = stream.next().await else {
+                exhausted = true;
+                break;
+            };
+            let row = item?;
+            if row.values.len() != columns.len() {
+                return Err(ToolError::Validation(format!(
+                    "table {table_label}: row has {} values for {} columns",
+                    row.values.len(),
+                    columns.len()
+                )));
+            }
+            let mut cells: Vec<Option<Cell>> = Vec::with_capacity(columns.len());
+            for (i, value) in row.values.iter().enumerate() {
+                let label = format!("{table_label}.{}", columns[i]);
+                let cell = value_cell(&label, value)?;
+                if let Some(c) = &cell {
+                    let k = cell_kind(c);
+                    match kinds[i] {
+                        Some(fixed) if fixed != k => {
+                            return Err(ToolError::Unsupported(format!(
+                                "column {label}: value kind cannot be stored losslessly in the \
+                                 column's Parquet type"
+                            )));
+                        }
+                        None => kinds[i] = Some(k),
+                        _ => {}
+                    }
+                }
+                cells.push(cell);
+            }
+            pending.push(cells);
+            rows_in_chunk += 1;
+            if rows_in_chunk == 1 && index > 1 {
+                // Announce a later chunk only once it holds a row, so a
+                // trailing empty file never shows up in progress.
+                on_chunk(index);
+            }
+            if pending.len() >= BATCH_ROWS {
+                ensure_writer!();
+                write_batch(
+                    writer.as_mut().expect("writer"),
+                    schema.as_ref().expect("schema"),
+                    &kinds,
+                    &pending,
+                )?;
+                on_rows(pending.len() as u64);
+                pending.clear();
+            }
+        }
+
+        ensure_writer!();
+        if !pending.is_empty() {
             write_batch(
                 writer.as_mut().expect("writer"),
                 schema.as_ref().expect("schema"),
                 &kinds,
                 &pending,
             )?;
-            span.pb_inc(pending.len() as u64);
-            pending.clear();
+            on_rows(pending.len() as u64);
         }
-    }
+        writer
+            .take()
+            .expect("writer")
+            .close()
+            .map_err(|e| ToolError::Other(format!("parquet close: {e}")))?;
 
-    ensure_writer!();
-    if !pending.is_empty() {
-        write_batch(
-            writer.as_mut().expect("writer"),
-            schema.as_ref().expect("schema"),
-            &kinds,
-            &pending,
-        )?;
-    }
-    writer
-        .take()
-        .expect("writer")
-        .close()
-        .map_err(|e| ToolError::Other(format!("parquet close: {e}")))?;
+        // A chunk that closed exactly on the boundary of an exhausted
+        // stream leaves one empty trailing file; drop it instead of
+        // publishing it, unless it is the table's only file.
+        if rows_in_chunk == 0 && !chunks.is_empty() {
+            let _ = std::fs::remove_file(&tmp_path);
+            break;
+        }
 
-    // Validation: digest the published candidate file before the caller
-    // renames it into place.
-    let sha = sha256_file(tmp_path)?;
-    Ok((rows_total, sha))
+        // Validation: digest the candidate file before the caller renames
+        // it into place.
+        let sha256 = sha256_file(&tmp_path)?;
+        chunks.push(WrittenChunk {
+            tmp_path,
+            rows: rows_in_chunk,
+            sha256,
+        });
+    }
+    Ok(())
 }
 
 /// Flush one bounded batch as a RecordBatch.

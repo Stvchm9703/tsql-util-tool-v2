@@ -183,6 +183,19 @@ enum Command {
         /// verified <output>.7z archive and remove the directory.
         #[arg(long)]
         archive: bool,
+
+        /// Maximum rows per data file. A larger table is written as
+        /// ordered chunk files (`data/<schema>.<table>.part00001.parquet`,
+        /// ...), each validated on its own, so a table of billions of rows
+        /// never becomes one giant file. 0 = one file per table.
+        #[arg(long, default_value_t = crate::data::DEFAULT_CHUNK_ROWS)]
+        chunk_rows: u64,
+
+        /// Only plan: read the catalog, estimate every selected table and
+        /// print how it would be chunked (rows, files per table); nothing
+        /// is written.
+        #[arg(long)]
+        plan_only: bool,
     },
 
     /// Recreate the objects of a description directory in the live
@@ -399,7 +412,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
     // Progress bars for CLI long tasks. The TUI owns its own screen and
     // must not get terminal-control noise on stderr.
     if !matches!(command, Command::Tui { .. }) {
-        crate::progress::init();
+        crate::progress::enable();
     }
     match command {
         Command::Parse {
@@ -460,6 +473,8 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             emit_sql,
             jobs,
             archive,
+            chunk_rows,
+            plan_only,
         } => {
             let args = live::BackupArgs {
                 output,
@@ -470,7 +485,11 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 emit_sql,
                 jobs,
                 archive,
+                chunk_rows,
             };
+            if plan_only {
+                return tokio_runtime()?.block_on(live::run_backup_plan(args));
+            }
             tokio_runtime()?.block_on(live::run_backup(args))?;
             Ok(())
         }

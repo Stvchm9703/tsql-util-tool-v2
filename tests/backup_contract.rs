@@ -151,6 +151,7 @@ fn opts() -> BackupOptions {
         emit_sql: false,
         db_name: "contract".to_string(),
         jobs: 1,
+        chunk_rows: 0,
     }
 }
 
@@ -450,4 +451,187 @@ async fn parallel_backup_failure_leaves_no_manifest_or_tmp() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
         .collect();
     assert!(leftovers.is_empty(), "tmp files left behind: {leftovers:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Chunked table data (several files per table).
+// ---------------------------------------------------------------------------
+
+fn item_rows(n: i64) -> Vec<FakeItem> {
+    (1..=n)
+        .map(|i| FakeItem::Row(row(&[("id", int(i)), ("name", text(&format!("n{i}")))])))
+        .collect()
+}
+
+fn items_fake(n: i64) -> BackupFake {
+    BackupFake::new(
+        vec![("computed_definition", items_column_rows())],
+        vec![("[dbo].[items]", item_rows(n))],
+    )
+}
+
+/// Read every `(id, name)` pair of a published table snapshot in order.
+fn read_items(root: &std::path::Path, entry: &tsql_util_tool_v2::data::TableSnapshot) -> Vec<i64> {
+    use tsql_util_tool_v2::data::{TypedValue, open_table_rows};
+    open_table_rows(root, entry)
+        .unwrap()
+        .map(|r| match r.unwrap().get("id") {
+            Some(TypedValue::Int(n)) => *n,
+            other => panic!("unexpected id cell {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn large_table_is_split_into_validated_chunk_files() {
+    let dest = scratch("chunked");
+    let mut options = opts();
+    options.chunk_rows = 2;
+    let manifest = backup_database(&mut [items_fake(5)], &dest, &options)
+        .await
+        .unwrap();
+
+    let entry = &manifest.tables[0];
+    assert!(entry.is_chunked());
+    assert_eq!(entry.row_count, 5);
+    let files = entry.data_files();
+    assert_eq!(
+        files.iter().map(|f| f.row_count).collect::<Vec<_>>(),
+        vec![2, 2, 1]
+    );
+    assert_eq!(files[0].path, "data/dbo.items.part00001.parquet");
+    assert_eq!(files[2].path, "data/dbo.items.part00003.parquet");
+    assert_eq!(entry.path, files[0].path);
+    for f in &files {
+        assert!(dest.join(&f.path).is_file(), "{} must exist", f.path);
+    }
+    assert!(
+        !dest.join("data/dbo.items.parquet").exists(),
+        "no single-file copy next to the chunks"
+    );
+    assert_eq!(
+        entry.sha256,
+        tsql_util_tool_v2::data::combined_digest(&files)
+    );
+
+    // `validate_snapshot` (datasync input) reads a bare table description;
+    // give the snapshot one, then the published manifest round-trips and
+    // every chunk validates.
+    let set = tsql_util_tool_v2::description::read_description(&dest).unwrap();
+    std::fs::write(
+        dest.join("tables/dbo.items.toml"),
+        toml::to_string(&set.tables[0]).unwrap(),
+    )
+    .unwrap();
+    let validated = tsql_util_tool_v2::data::validate_snapshot(&dest).unwrap();
+    assert_eq!(validated.tables[0], *entry);
+    // Reading streams straight across the chunk boundaries, in order.
+    assert_eq!(read_items(&dest, entry), vec![1, 2, 3, 4, 5]);
+    // No temp file survives.
+    assert!(std::fs::read_dir(dest.join("data"))
+        .unwrap()
+        .all(|e| e.unwrap().path().extension().is_none_or(|x| x != "tmp")));
+}
+
+#[tokio::test]
+async fn exact_multiple_of_chunk_size_has_no_empty_trailing_chunk() {
+    let dest = scratch("chunked_exact");
+    let mut options = opts();
+    options.chunk_rows = 2;
+    let manifest = backup_database(&mut [items_fake(4)], &dest, &options)
+        .await
+        .unwrap();
+    let files = manifest.tables[0].data_files();
+    assert_eq!(files.iter().map(|f| f.row_count).collect::<Vec<_>>(), vec![2, 2]);
+    assert!(!dest.join("data/dbo.items.part00003.parquet").exists());
+}
+
+#[tokio::test]
+async fn table_within_chunk_size_keeps_single_file_layout() {
+    let dest = scratch("chunked_single");
+    let mut options = opts();
+    options.chunk_rows = 100;
+    let manifest = backup_database(&mut [items_fake(5)], &dest, &options)
+        .await
+        .unwrap();
+    let entry = &manifest.tables[0];
+    assert!(!entry.is_chunked());
+    assert!(entry.files.is_empty(), "single file: no `files` list");
+    assert_eq!(entry.path, "data/dbo.items.parquet");
+    assert!(dest.join("data/dbo.items.parquet").is_file());
+    let raw = std::fs::read_to_string(dest.join("manifest.toml")).unwrap();
+    assert!(!raw.contains("files"), "classic manifest shape: {raw}");
+    assert_eq!(read_items(&dest, entry), vec![1, 2, 3, 4, 5]);
+}
+
+#[tokio::test]
+async fn corrupted_chunk_fails_snapshot_validation() {
+    let dest = scratch("chunked_corrupt");
+    let mut options = opts();
+    options.chunk_rows = 2;
+    let manifest = backup_database(&mut [items_fake(5)], &dest, &options)
+        .await
+        .unwrap();
+    let victim = dest.join(&manifest.tables[0].data_files()[1].path);
+    let mut bytes = std::fs::read(&victim).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&victim, bytes).unwrap();
+    let err = tsql_util_tool_v2::data::validate_snapshot(&dest).unwrap_err();
+    assert!(err.to_string().contains("SHA-256"), "{err}");
+}
+
+#[tokio::test]
+async fn chunk_failure_leaves_no_files_and_no_manifest() {
+    let dest = scratch("chunked_fail");
+    let mut options = opts();
+    options.chunk_rows = 2;
+    let mut items = item_rows(3);
+    items.push(FakeItem::Fail("connection lost in chunk two"));
+    let fake = BackupFake::new(
+        vec![("computed_definition", items_column_rows())],
+        vec![("[dbo].[items]", items)],
+    );
+    assert!(backup_database(&mut [fake], &dest, &options).await.is_err());
+    assert!(!dest.join("manifest.toml").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dest.join("data"))
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "no chunk or temp files: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn plan_backup_sizes_tables_without_writing() {
+    let fake = BackupFake::new(
+        vec![
+            ("dm_db_partition_stats", vec![row(&[
+                ("schema_name", text("dbo")),
+                ("table_name", text("items")),
+                ("est_rows", int(25)),
+            ])]),
+            ("computed_definition", items_column_rows()),
+        ],
+        vec![],
+    );
+    let mut options = opts();
+    options.chunk_rows = 10;
+    let plan = tsql_util_tool_v2::backup::plan_backup(&mut [fake], &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.chunk_rows, 10);
+    assert_eq!(plan.tables.len(), 1);
+    assert_eq!(plan.tables[0].table, "dbo.items");
+    assert_eq!(plan.tables[0].rows, Some(25));
+    assert_eq!(plan.tables[0].chunks, Some(3));
+    assert_eq!(plan.total_chunks(), 3);
+}
+
+#[tokio::test]
+async fn plan_backup_without_estimates_is_still_a_plan() {
+    let fake = BackupFake::new(vec![("computed_definition", items_column_rows())], vec![]);
+    let plan = tsql_util_tool_v2::backup::plan_backup(&mut [fake], &opts())
+        .await
+        .unwrap();
+    assert_eq!(plan.tables[0].rows, None);
+    assert!(!plan.fully_estimated());
 }

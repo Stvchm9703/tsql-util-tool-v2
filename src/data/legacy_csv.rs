@@ -319,6 +319,7 @@ pub fn convert_legacy_csv(
             source_file: source_name,
             source_sha256,
         }),
+        files: Vec::new(),
     };
     manifest.tables.push(entry.clone());
     write_manifest_atomic(dest, &manifest)?;

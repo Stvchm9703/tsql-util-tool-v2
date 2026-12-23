@@ -34,7 +34,7 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use sha2::{Digest, Sha256};
 
-use crate::data::bundle::BundleManifest;
+use crate::data::bundle::{BundleManifest, BundleRole};
 use crate::data::plan::TablePolicy;
 use crate::db::{DbSession, DbValue};
 use crate::description::Engine;
@@ -386,9 +386,9 @@ async fn preflight(
 
     // 5. Live table and columns exist; detect identity columns so INSERT
     //    can be wrapped in IDENTITY_INSERT when it needs to be.
-    let upsert_columns = sidecar_columns(&data_dir, &manifest, "upserts.parquet")?;
-    let before_columns = sidecar_columns(&data_dir, &manifest, "before.parquet")?;
-    let removed_columns = sidecar_columns(&data_dir, &manifest, "removed_keys.parquet")?;
+    let upsert_columns = sidecar_columns(&data_dir, &manifest, BundleRole::Upserts)?;
+    let before_columns = sidecar_columns(&data_dir, &manifest, BundleRole::Before)?;
+    let removed_columns = sidecar_columns(&data_dir, &manifest, BundleRole::RemovedKeys)?;
     let live = session
         .query(
             "SELECT name, is_identity FROM sys.columns WHERE object_id = OBJECT_ID(@P1)",
@@ -429,12 +429,12 @@ async fn preflight(
     // 6. Before-image equality: every affected key must still look exactly
     //    like the bundle's before snapshot (drift fails preflight, and
     //    nothing is written).
-    let before_path = sidecar_path(&data_dir, &manifest, "before.parquet")?;
+    let before_paths = sidecar_paths(&data_dir, &manifest, BundleRole::Before)?;
     verify_before_images(
         session,
         &table,
         &policy.key_columns,
-        &before_path,
+        &before_paths,
         &before_columns,
     )
     .await?;
@@ -447,14 +447,15 @@ async fn preflight(
     })
 }
 
-/// Stream the before-image sidecar in bounded batches and require each
-/// affected key to still live-match its before image. Never reports row
-/// values, only table and column names.
+/// Stream the before-image sidecars (every part file of the stream, in
+/// manifest order) in bounded batches and require each affected key to
+/// still live-match its before image. Never reports row values, only table
+/// and column names.
 async fn verify_before_images(
     session: &mut impl DbSession,
     table: &str,
     keys: &[String],
-    before_path: &Path,
+    before_paths: &[PathBuf],
     before_columns: &[String],
 ) -> Result<(), ToolError> {
     if keys.is_empty() || before_columns.is_empty() {
@@ -477,37 +478,40 @@ async fn verify_before_images(
         .join(" AND ");
     let select_list = before_columns.join(", ");
 
-    let mut reader = open_reader(before_path, READ_BATCH_ROWS)?;
-    for batch in reader.by_ref() {
-        let batch: RecordBatch = batch
-            .map_err(|e| ToolError::Validation(format!("before-image sidecar read failed: {e}")))?;
-        for row in 0..batch.num_rows() {
-            let mut params = Vec::with_capacity(keys.len());
-            for &index in &key_indexes {
-                params.push(cell_value(batch.column(index), row)?);
-            }
-            let live = session
-                .query(
-                    &format!("SELECT {select_list} FROM {table} WHERE {predicate}"),
-                    &params,
-                )
-                .await?;
-            let Some(live_row) = live.first() else {
-                return Err(ToolError::Validation(format!(
-                    "table {table}: a snapshot before-image key is no longer present live"
-                )));
-            };
-            for (index, column) in before_columns.iter().enumerate() {
-                let staged = cell_value(batch.column(index), row)?;
-                let Some(actual) = live_row.values.get(index) else {
+    for before_path in before_paths {
+        let mut reader = open_reader(before_path, READ_BATCH_ROWS)?;
+        for batch in reader.by_ref() {
+            let batch: RecordBatch = batch.map_err(|e| {
+                ToolError::Validation(format!("before-image sidecar read failed: {e}"))
+            })?;
+            for row in 0..batch.num_rows() {
+                let mut params = Vec::with_capacity(keys.len());
+                for &index in &key_indexes {
+                    params.push(cell_value(batch.column(index), row)?);
+                }
+                let live = session
+                    .query(
+                        &format!("SELECT {select_list} FROM {table} WHERE {predicate}"),
+                        &params,
+                    )
+                    .await?;
+                let Some(live_row) = live.first() else {
                     return Err(ToolError::Validation(format!(
-                        "table {table}: live row does not carry column {column}"
+                        "table {table}: a snapshot before-image key is no longer present live"
                     )));
                 };
-                if !values_equal(actual, &staged) {
-                    return Err(ToolError::Validation(format!(
-                        "table {table}: column {column} no longer equals the snapshot before-image"
-                    )));
+                for (index, column) in before_columns.iter().enumerate() {
+                    let staged = cell_value(batch.column(index), row)?;
+                    let Some(actual) = live_row.values.get(index) else {
+                        return Err(ToolError::Validation(format!(
+                            "table {table}: live row does not carry column {column}"
+                        )));
+                    };
+                    if !values_equal(actual, &staged) {
+                        return Err(ToolError::Validation(format!(
+                            "table {table}: column {column} no longer equals the snapshot before-image"
+                        )));
+                    }
                 }
             }
         }
@@ -520,8 +524,10 @@ pub(crate) fn read_manifest(data_dir: &Path) -> Result<BundleManifest, ToolError
     let bytes = fs::read(data_dir.join("manifest.toml"))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| ToolError::Validation(format!("bundle manifest is not UTF-8: {e}")))?;
-    toml::from_str(text)
-        .map_err(|e| ToolError::Validation(format!("bundle manifest parse failed: {e}")))
+    let manifest: BundleManifest =
+        toml::from_str(text).map_err(|e| ToolError::Validation(format!("bundle manifest parse failed: {e}")))?;
+    manifest.validate_version()?;
+    Ok(manifest)
 }
 
 /// Re-verify every sidecar digest and the full bundle checksum from disk,
@@ -633,18 +639,24 @@ async fn stage_bundle(
     }
 
     if stage_upserts {
-        let columns = sidecar_columns(&pre.data_dir, &pre.manifest, "upserts.parquet")?;
-        if !columns.is_empty() {
-            let path = sidecar_path(&pre.data_dir, &pre.manifest, "upserts.parquet")?;
-            stage_rows(session, "#stage_upserts", &columns, &path).await?;
-        }
+        stage_role(
+            session,
+            &pre.data_dir,
+            &pre.manifest,
+            BundleRole::Upserts,
+            "#stage_upserts",
+        )
+        .await?;
     }
     if stage_removed {
-        let columns = sidecar_columns(&pre.data_dir, &pre.manifest, "removed_keys.parquet")?;
-        if !columns.is_empty() {
-            let path = sidecar_path(&pre.data_dir, &pre.manifest, "removed_keys.parquet")?;
-            stage_rows(session, "#stage_removed_keys", &columns, &path).await?;
-        }
+        stage_role(
+            session,
+            &pre.data_dir,
+            &pre.manifest,
+            BundleRole::RemovedKeys,
+            "#stage_removed_keys",
+        )
+        .await?;
     }
     Ok(staged)
 }
@@ -688,6 +700,26 @@ pub(crate) async fn stage_rows(
             );
             session.execute(&sql, &params).await?;
         }
+    }
+    Ok(())
+}
+
+/// Stage every part file of one role, in manifest order, into its session
+/// temp table. The parts share one schema, so the columns are read from
+/// the first part; every part streams in bounded batches.
+async fn stage_role(
+    session: &mut impl DbSession,
+    data_dir: &Path,
+    manifest: &BundleManifest,
+    role: BundleRole,
+    stage_table: &str,
+) -> Result<(), ToolError> {
+    let columns = sidecar_columns(data_dir, manifest, role)?;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    for path in sidecar_paths(data_dir, manifest, role)? {
+        stage_rows(session, stage_table, &columns, &path).await?;
     }
     Ok(())
 }
@@ -762,13 +794,21 @@ pub(crate) fn open_reader(
         .map_err(|e| ToolError::Validation(format!("sidecar parquet reader failed: {e}")))
 }
 
-/// Column names of one sidecar file (schema only, no rows read).
+/// Column names of one staging stream (schema only, no rows read): the
+/// first part file's schema, since every part of a stream shares it.
 pub(crate) fn sidecar_columns(
     data_dir: &Path,
     manifest: &BundleManifest,
-    name: &str,
+    role: BundleRole,
 ) -> Result<Vec<String>, ToolError> {
-    let path = sidecar_path(data_dir, manifest, name)?;
+    let name = role.base_name();
+    let files = manifest.files_for_role(role);
+    let Some(first) = files.first() else {
+        return Err(ToolError::Validation(format!(
+            "bundle manifest is missing {name}"
+        )));
+    };
+    let path = data_dir.join(&first.path);
     let file = File::open(&path)
         .map_err(|_| ToolError::Validation(format!("bundle sidecar {name} is missing")))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -781,19 +821,21 @@ pub(crate) fn sidecar_columns(
         .collect())
 }
 
-/// Path of one named sidecar file, validated manifest-relative.
-pub(crate) fn sidecar_path(
+/// Paths of every part file of one staging stream, validated
+/// manifest-relative and in read order.
+pub(crate) fn sidecar_paths(
     data_dir: &Path,
     manifest: &BundleManifest,
-    name: &str,
-) -> Result<PathBuf, ToolError> {
-    let entry = manifest
-        .files
+    role: BundleRole,
+) -> Result<Vec<PathBuf>, ToolError> {
+    manifest
+        .files_for_role(role)
         .iter()
-        .find(|file| file.path == name)
-        .ok_or_else(|| ToolError::Validation(format!("bundle manifest is missing {name}")))?;
-    validate_relative(&entry.path)?;
-    Ok(data_dir.join(&entry.path))
+        .map(|entry| {
+            validate_relative(&entry.path)?;
+            Ok(data_dir.join(&entry.path))
+        })
+        .collect()
 }
 
 /// One Parquet cell as a bound parameter value.
@@ -1437,5 +1479,246 @@ fn schema_down_history_event(
         inserted: 0,
         updated: 0,
         soft_deleted: 0,
+    }
+}
+
+#[cfg(test)]
+mod stream_bundle_tests {
+    //! The runner must stage a STREAMED bundle (chunked sidecar part files
+    //! tagged by role) exactly like a classic single-file bundle: every
+    //! part of a stream in manifest order, bound parameters only.
+
+    use super::*;
+    use crate::data::manifest::{SnapshotFormat, SnapshotMode, TableSnapshot};
+    use crate::data::plan::{SoftDeletePolicy, TablePolicy};
+    use crate::db::DbRow;
+    use crate::data::{AuditClock, StreamLimits, write_bundle_streaming_with_limits};
+    use crate::description::Engine;
+    use crate::migration::{MigrationKind, MigrationMeta, RollbackKind};
+    use std::pin::Pin;
+
+    /// Minimal recording session: every executed statement lands in
+    /// `calls` as `(sql, params)`.
+    struct StageFake {
+        calls: Vec<(String, Vec<DbValue>)>,
+    }
+
+    impl StageFake {
+        fn new() -> Self {
+            Self { calls: Vec::new() }
+        }
+    }
+
+    impl DbSession for StageFake {
+        async fn begin(&mut self) -> Result<(), ToolError> {
+            Ok(())
+        }
+        async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, ToolError> {
+            self.calls.push((sql.to_string(), params.to_vec()));
+            Ok(0)
+        }
+        async fn query(&mut self, _sql: &str, _params: &[DbValue]) -> Result<Vec<DbRow>, ToolError> {
+            Ok(Vec::new())
+        }
+        async fn commit(&mut self) -> Result<(), ToolError> {
+            Ok(())
+        }
+        async fn rollback(&mut self) -> Result<(), ToolError> {
+            Ok(())
+        }
+        fn stream_rows<'a>(
+            &'a mut self,
+            _sql: &'a str,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<DbRow, ToolError>> + Send + 'a>> {
+            Box::pin(futures::stream::empty())
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-stream-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One complete Parquet snapshot of `dbo.t` (Id int key, Name
+    /// nvarchar) with description and manifest.
+    fn write_snapshot(root: &Path, rows: &[(i64, &str)]) -> TableSnapshot {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+
+        fs::create_dir_all(root.join("tables")).unwrap();
+        fs::write(
+            root.join("tables/dbo.t.toml"),
+            "schema = \"dbo\"\nname = \"t\"\n\
+             \n[[columns]]\nname = \"Id\"\ndata_type = \"int\"\nnullable = false\n\
+             \n[[columns]]\nname = \"Name\"\ndata_type = \"nvarchar(50)\"\nnullable = true\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        let rel = "data/dbo.t.parquet";
+        let path = root.join(rel);
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("Id", arrow::datatypes::DataType::Int64, false),
+            Field::new("Name", arrow::datatypes::DataType::Utf8, true),
+        ]));
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let names: Vec<Option<&str>> = rows.iter().map(|(_, n)| Some(*n)).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(Int64Array::from(ids)),
+                std::sync::Arc::new(StringArray::from(names)),
+            ],
+        )
+        .unwrap();
+        let file = File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let digest: String = Sha256::digest(&fs::read(&path).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let entry = TableSnapshot {
+            table: "dbo.t".into(),
+            mode: SnapshotMode::Complete,
+            format: SnapshotFormat::Parquet,
+            path: rel.into(),
+            row_count: rows.len() as u64,
+            sha256: digest,
+            provenance: None,
+            files: Vec::new(),
+        };
+        use crate::data::SnapshotManifest;
+        let manifest = SnapshotManifest {
+            snapshot_format_version: 1,
+            engine: "sqlserver".into(),
+            dialect: "tsql".into(),
+            tables: vec![entry.clone()],
+        };
+        fs::write(
+            root.join("manifest.toml"),
+            toml::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        entry
+    }
+
+    fn policy() -> TablePolicy {
+        TablePolicy {
+            table: "dbo.t".into(),
+            key_columns: vec!["Id".into()],
+            collation: "SQL_Latin1_General_CP1_CI_AS".into(),
+            soft_delete: Some(SoftDeletePolicy {
+                status_column: "RecordStatus".into(),
+                deleted_value: "D".into(),
+                created_by: "CreatedBy".into(),
+                created_on: "CreatedOn".into(),
+                modified_by: "ModifiedBy".into(),
+                modified_on: "ModifiedOn".into(),
+                actor: "runner".into(),
+                audit_clock: AuditClock::ServerUtc,
+            }),
+        }
+    }
+
+    /// One row per sorted run, per merge group and per sidecar part: the
+    /// smallest inputs still exercise every bounded path.
+    fn limits() -> StreamLimits {
+        StreamLimits {
+            sort_buffer_rows: 1,
+            merge_fan_in: 2,
+            sidecar_part_rows: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_bundle_parts_stage_in_manifest_order() {
+        let before_dir = scratch("before");
+        let after_dir = scratch("after");
+        let out = scratch("out");
+        let before_entry = write_snapshot(&before_dir, &[(1, "old1"), (2, "keep"), (5, "gone")]);
+        let after_entry = write_snapshot(&after_dir, &[(1, "new1"), (2, "keep"), (3, "ins3")]);
+        let meta = MigrationMeta {
+            version: "20261218_030303".into(),
+            author: "runner".into(),
+            engine: Engine::SqlServer {
+                compatibility_level: 140,
+            },
+            kind: MigrationKind::Data,
+            rollback: RollbackKind::Logical,
+        };
+        let (bundle, counts) = write_bundle_streaming_with_limits(
+            Some((&before_dir, &before_entry)),
+            (&after_dir, &after_entry),
+            &policy(),
+            &out,
+            &meta,
+            &|_| {},
+            limits(),
+        )
+        .expect("streamed bundle");
+        assert_eq!((counts.inserts, counts.updates, counts.soft_deletes), (1, 1, 1));
+
+        let data_dir = bundle.sql_path.with_extension("data");
+        let manifest = read_manifest(&data_dir).unwrap();
+        // One part per row at these limits; every part tagged with a role.
+        assert_eq!(manifest.files_for_role(BundleRole::Upserts).len(), 2);
+        assert_eq!(manifest.files_for_role(BundleRole::Before).len(), 2);
+        assert_eq!(manifest.files_for_role(BundleRole::RemovedKeys).len(), 1);
+
+        // The runner stages every part of every stream, in manifest order.
+        let pre = Preflight {
+            table: "dbo.t".into(),
+            manifest: manifest.clone(),
+            data_dir: data_dir.clone(),
+            identity_needed: false,
+        };
+        let mut session = StageFake::new();
+        stage_bundle(&mut session, &bundle, &pre)
+            .await
+            .expect("staging a streamed bundle");
+
+        let staged_values = |table: &str| -> Vec<Vec<DbValue>> {
+            session
+                .calls
+                .iter()
+                .filter(|(sql, _)| sql.contains(&format!("INSERT INTO {table}")))
+                .map(|(_, params)| params.clone())
+                .collect()
+        };
+        // Upserts: key 1's overlaid image then key 3's insert, one part
+        // file each, read across the part boundary in manifest order.
+        assert_eq!(
+            staged_values("#stage_upserts"),
+            vec![
+                vec![DbValue::I64(1), DbValue::Text("new1".into())],
+                vec![DbValue::I64(3), DbValue::Text("ins3".into())],
+            ]
+        );
+        // The up direction stages upserts and removed keys only; the
+        // before images are staged by the (reviewed) down path.
+        assert!(staged_values("#stage_before").is_empty());
+        // Removed keys: the soft-deleted key only.
+        assert_eq!(
+            staged_values("#stage_removed_keys"),
+            vec![vec![DbValue::I64(5)]]
+        );
+        // The staging DDL ran (three staging tables), bound parameters only.
+        assert!(session
+            .calls
+            .iter()
+            .any(|(sql, _)| sql.starts_with("CREATE TABLE #stage_upserts")));
+        for (sql, params) in &session.calls {
+            if sql.starts_with("INSERT INTO #stage") {
+                assert!(!params.is_empty(), "no literal-value inserts");
+            }
+        }
     }
 }

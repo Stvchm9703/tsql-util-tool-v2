@@ -491,3 +491,201 @@ async fn restore_exclude_table_creates_but_does_not_load() {
     };
     assert!(restore_descriptions(&mut sessions, &root, &bad).await.is_err());
 }
+
+/// Two-chunk snapshot of `dbo.users`: chunk files of 1500 and 1000 rows are
+/// streamed as one 2500-row table, so INSERT chunks span the file boundary.
+#[tokio::test]
+async fn restore_loads_a_table_stored_as_several_chunk_files() {
+    use sha2::{Digest, Sha256};
+    use tsql_util_tool_v2::data::manifest::combined_digest;
+    use tsql_util_tool_v2::data::{DataFile, SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+
+    let root = temp_root("dataload_chunked");
+    write_description(&root, &identity_users_set()).expect("write description tree");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let mut files = Vec::new();
+    for (i, rows) in [1500i64, 1000].into_iter().enumerate() {
+        let rel = format!("data/dbo.users.part{:05}.parquet", i + 1);
+        let sha = write_snapshot_parquet(&root.join(&rel), rows);
+        files.push(DataFile {
+            path: rel,
+            row_count: rows as u64,
+            sha256: sha,
+        });
+    }
+    let entry = TableSnapshot {
+        table: "dbo.users".into(),
+        mode: SnapshotMode::Complete,
+        format: SnapshotFormat::Parquet,
+        path: files[0].path.clone(),
+        row_count: 2500,
+        sha256: combined_digest(&files),
+        provenance: None,
+        files: files.clone(),
+    };
+    let manifest = SnapshotManifest {
+        snapshot_format_version: 1,
+        engine: "sqlserver".into(),
+        dialect: "tsql".into(),
+        tables: vec![entry],
+    };
+    std::fs::write(root.join("manifest.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+    let _ = Sha256::new();
+
+    let mut sessions = [FakeSession::new()];
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("restore of a chunked snapshot");
+    let data = report.data.as_ref().expect("data phase must run");
+    assert_eq!(data.loaded, vec![("dbo.users".to_string(), 2500)]);
+    assert_eq!(data.failed, Vec::new());
+
+    // One transaction per chunk: statements stay inside their chunk, so
+    // chunk 1 (1500 rows) splits 1000 + 500 and chunk 2 (1000 rows) is one
+    // statement. Each chunk is committed on its own.
+    let rows_per_stmt: Vec<usize> = sessions[0]
+        .calls
+        .iter()
+        .filter(|(q, _)| q.contains("INSERT INTO [dbo].[users]"))
+        .map(|(_, p)| p.len() / 2)
+        .collect();
+    assert_eq!(rows_per_stmt, vec![1000, 500, 1000]);
+    let begins = sessions[0]
+        .calls
+        .iter()
+        .filter(|(q, _)| q == "BEGIN TRANSACTION")
+        .count();
+    let commits = sessions[0]
+        .calls
+        .iter()
+        .filter(|(q, _)| q == "COMMIT TRANSACTION")
+        .count();
+    assert_eq!((begins, commits), (2, 2), "one transaction per chunk file");
+
+    // A tampered chunk is refused before the table's transaction starts.
+    let victim = root.join(&files[1].path);
+    let mut bytes = std::fs::read(&victim).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&victim, bytes).unwrap();
+    let mut sessions = [FakeSession::new()];
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("non-strict restore reports the failure");
+    let data = report.data.as_ref().unwrap();
+    assert_eq!(data.failed.len(), 1, "{data:?}");
+    assert!(data.failed[0].1.contains("SHA-256"));
+    assert!(
+        !sessions[0].calls.iter().any(|(q, _)| q == "BEGIN TRANSACTION"),
+        "no transaction for a corrupt snapshot"
+    );
+}
+
+/// A chunk that fails mid-load commits the EARLIER chunks and rolls only
+/// its own transaction back: the failure names the committed prefix, the
+/// identity bracket still closes, and no half chunk is left in the table.
+#[tokio::test]
+async fn restore_chunked_failure_commits_prefix_and_reports_it() {
+    use sha2::{Digest, Sha256};
+    use tsql_util_tool_v2::data::manifest::combined_digest;
+    use tsql_util_tool_v2::data::{DataFile, SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+
+    let root = temp_root("dataload_chunked_fail");
+    write_description(&root, &identity_users_set()).expect("write description tree");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let mut files = Vec::new();
+    for (i, rows) in [1500i64, 1000].into_iter().enumerate() {
+        let rel = format!("data/dbo.users.part{:05}.parquet", i + 1);
+        let sha = write_snapshot_parquet(&root.join(&rel), rows);
+        files.push(DataFile { path: rel, row_count: rows as u64, sha256: sha });
+    }
+    let entry = TableSnapshot {
+        table: "dbo.users".into(),
+        mode: SnapshotMode::Complete,
+        format: SnapshotFormat::Parquet,
+        path: files[0].path.clone(),
+        row_count: 2500,
+        sha256: combined_digest(&files),
+        provenance: None,
+        files: files.clone(),
+    };
+    let manifest = SnapshotManifest {
+        snapshot_format_version: 1,
+        engine: "sqlserver".into(),
+        dialect: "tsql".into(),
+        tables: vec![entry],
+    };
+    std::fs::write(root.join("manifest.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+    let _ = Sha256::new();
+
+    // First run without failure: learn where chunk 2's first INSERT sits.
+    let mut probe = [FakeSession::new()];
+    restore_descriptions(&mut probe, &root, &opts(false))
+        .await
+        .expect("probe run succeeds");
+    let probe = &probe[0];
+    let nth_insert = |n: usize| {
+        probe
+            .calls
+            .iter()
+            .filter(|(q, _)| q.contains("INSERT INTO [dbo].[users]"))
+            .nth(n)
+            .expect("enough inserts")
+    };
+    // Chunk 1 splits 1000 + 500 rows (2000 then 1000 bound params); chunk
+    // 2's single statement is the 3rd INSERT (index 2, 1000 rows).
+    assert_eq!(nth_insert(1).1.len(), 1000, "probe layout: 1000/500 then 1000");
+    assert_eq!(nth_insert(2).1.len(), 2000);
+    // The 1000-row statements share identical SQL text, so locate the 3rd
+    // INSERT by enumeration, not by text match.
+    let fail_at = probe
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (q, _))| q.contains("INSERT INTO [dbo].[users]"))
+        .nth(2)
+        .map(|(i, _)| i)
+        .expect("call index of chunk 2's only insert");
+
+    let mut sessions = [FakeSession::new()];
+    sessions[0].fail_at = Some(fail_at);
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("non-strict restore reports the failure");
+    let data = report.data.as_ref().expect("data phase must run");
+    assert_eq!(data.failed.len(), 1, "{data:?}");
+    let message = &data.failed[0].1;
+    assert!(message.contains("partially loaded"), "{message}");
+    assert!(message.contains("1500 row(s)"), "{message}");
+    assert!(message.contains("chunk 2/2"), "{message}");
+
+    // Chunk 1's two INSERT statements committed; the failing chunk's
+    // transaction was rolled back (its insert never became pending).
+    // Exactly one COMMIT (chunk 1) and one ROLLBACK (the failed chunk 2).
+    let commits = sessions[0]
+        .calls
+        .iter()
+        .filter(|(q, _)| q == "COMMIT TRANSACTION")
+        .count();
+    let rollbacks = sessions[0]
+        .calls
+        .iter()
+        .filter(|(q, _)| q == "ROLLBACK TRANSACTION")
+        .count();
+    assert_eq!((commits, rollbacks), (1, 1));
+    let calls: Vec<&String> = sessions[0].calls.iter().map(|(q, _)| q).collect();
+    let last_insert = calls
+        .iter()
+        .rposition(|q| q.contains("INSERT INTO [dbo].[users]"))
+        .expect("the failing insert was attempted");
+    assert!(calls[last_insert..].iter().any(|q| q.contains("ROLLBACK")));
+    // The identity bracket still closes after the failure.
+    assert!(calls[last_insert..].iter().any(|q| q.contains("IDENTITY_INSERT") && q.contains("OFF")));
+    // Constraints are NOT re-validated as trusted for the failed table.
+    assert!(
+        !calls
+            .iter()
+            .any(|q| q.contains("WITH CHECK CHECK CONSTRAINT ALL")),
+        "a partially loaded table must not be marked trusted"
+    );
+}

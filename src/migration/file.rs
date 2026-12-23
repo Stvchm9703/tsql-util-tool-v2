@@ -275,6 +275,7 @@ fn read_format_two(
             ToolError::Validation(format!("bundle manifest is not valid UTF-8: {e}"))
         })?)
         .map_err(|e| ToolError::Validation(format!("bundle manifest parse failed: {e}")))?;
+    manifest.validate_version()?;
 
     let base = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let mut sidecars = Vec::with_capacity(manifest.files.len());

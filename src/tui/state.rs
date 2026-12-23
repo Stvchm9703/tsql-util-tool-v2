@@ -1631,6 +1631,7 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         // The TUI form has no archive toggle; TUI backups stay
         // unarchived (the CLI's `--archive` packs them).
         archive: false,
+        chunk_rows: crate::data::DEFAULT_CHUNK_ROWS,
     };
     Ok((
         Screen::BackupProgress { summary: None },

@@ -8,16 +8,21 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use std::collections::HashMap;
+
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 
+use crate::data::chunk_plan::{
+    ChunkPlan, DEFAULT_CHUNK_ROWS, chunk_rel_path, single_rel_path,
+};
+use crate::data::manifest::{DataFile, combined_digest};
 use crate::data::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
-use crate::db::DbSession;
+use crate::db::{DbSession, DbValue};
 use crate::description::{DescriptionSet, Engine, write_description};
 use crate::error::ToolError;
 use crate::sql::format::format_sql_or_original;
 use crate::table_filter::TableFilter;
-use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 pub use extract::extract_descriptions;
 
@@ -42,12 +47,124 @@ pub struct BackupOptions {
     /// (one connection per worker). `1` dumps tables sequentially on the
     /// catalog session; the catalog itself always uses `sessions[0]`.
     pub jobs: usize,
+    /// Maximum rows per data file; a larger table is split into ordered
+    /// chunk files (`data/<schema>.<table>.part00001.parquet`, ...). `0`
+    /// writes one file per table regardless of size. See
+    /// [`DEFAULT_CHUNK_ROWS`].
+    pub chunk_rows: u64,
+}
+
+impl BackupOptions {
+    /// Default rows per chunk file for callers that do not choose one.
+    pub const DEFAULT_CHUNK_ROWS: u64 = DEFAULT_CHUNK_ROWS;
+}
+
+/// One table selected for data dump.
+struct TableTask {
+    label: String,
+    /// `data/<schema>.<table>`: the chunk/file name stem under the root.
+    base: String,
+    columns: Vec<String>,
+    sql: String,
+}
+
+/// Tables of `set` selected by the prefix and exclude options.
+fn select_tables(
+    set: &DescriptionSet,
+    opts: &BackupOptions,
+    exclude: &TableFilter,
+) -> Vec<TableTask> {
+    set.tables
+        .iter()
+        .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
+        .filter(|t| !exclude.is_excluded(&t.schema, &t.name))
+        .map(|t| {
+            let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+            TableTask {
+                label: format!("{}.{}", t.schema, t.name),
+                base: format!(
+                    "data/{}.{}",
+                    crate::description::safe_file_component(&t.schema),
+                    crate::description::safe_file_component(&t.name)
+                ),
+                sql: select_sql(&t.schema, &t.name, &columns),
+                columns,
+            }
+        })
+        .collect()
+}
+
+/// Row counts per `schema.name` from the partition metadata: instant (no
+/// table scan), exact enough to size a chunk plan. Best effort: any
+/// failure or unexpected answer yields an empty map and the plan simply
+/// shows unknown sizes.
+async fn estimate_row_counts<S: DbSession>(session: &mut S) -> HashMap<String, u64> {
+    const SQL: &str = "SELECT s.name AS schema_name, t.name AS table_name, \
+        SUM(p.row_count) AS est_rows \
+        FROM sys.dm_db_partition_stats p \
+        JOIN sys.tables t ON t.object_id = p.object_id \
+        JOIN sys.schemas s ON s.schema_id = t.schema_id \
+        WHERE p.index_id IN (0, 1) GROUP BY s.name, t.name";
+    let Ok(rows) = session.query(SQL, &[]).await else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for row in rows {
+        let (Some(DbValue::Text(schema)), Some(DbValue::Text(table))) =
+            (row.get("schema_name"), row.get("table_name"))
+        else {
+            continue;
+        };
+        let rows = match row.get("est_rows") {
+            Some(DbValue::I64(n)) => u64::try_from(*n).unwrap_or(0),
+            Some(DbValue::Decimal(s)) => s.parse().unwrap_or(0),
+            _ => continue,
+        };
+        out.insert(format!("{schema}.{table}"), rows);
+    }
+    out
+}
+
+/// Plan the chunking of a backup without writing anything: read the
+/// catalog on the first session, pick the tables the options select, and
+/// size each one (row estimate -> number of chunk files).
+pub async fn plan_backup<S: DbSession>(
+    sessions: &mut [S],
+    opts: &BackupOptions,
+) -> Result<ChunkPlan, ToolError> {
+    let Some(catalog) = sessions.first_mut() else {
+        return Err(ToolError::Validation(
+            "backup requires at least one database session".into(),
+        ));
+    };
+    let exclude = TableFilter::new(&opts.exclude_tables)?;
+    let set = extract_descriptions(&mut *catalog).await?;
+    let tasks = select_tables(&set, opts, &exclude);
+    Ok(build_plan(catalog, &tasks, opts.chunk_rows).await)
+}
+
+async fn build_plan<S: DbSession>(
+    session: &mut S,
+    tasks: &[TableTask],
+    chunk_rows: u64,
+) -> ChunkPlan {
+    let estimates = estimate_row_counts(session).await;
+    ChunkPlan::new(
+        chunk_rows,
+        tasks
+            .iter()
+            .map(|t| (t.label.clone(), estimates.get(&t.label).copied())),
+    )
 }
 
 /// Back up the live database behind `sessions[0]` (the catalog session)
 /// into `dest`; `sessions.len()` equals [`BackupOptions::jobs`].
 ///
-/// The canonical TOML description tree is written first. Unless
+/// The canonical TOML description tree is written first. Before any table
+/// is streamed a chunk plan is made ([`plan_backup`]): estimated rows per
+/// table give the progress totals, and with [`BackupOptions::chunk_rows`]
+/// set a table larger than that is split into ordered chunk files, each
+/// validated on its own and listed under the table's manifest entry. Unless
 /// [`BackupOptions::skip_data`] is set, every selected table is then
 /// streamed to `<dest>/data/<schema>.<table>.parquet` through a temp
 /// file, validated (row count + SHA-256), renamed into place, and
@@ -78,13 +195,16 @@ pub async fn backup_database<S: DbSession>(
     };
     let exclude = TableFilter::new(&opts.exclude_tables)?;
     fs::create_dir_all(dest)?;
-    let catalog_span = tracing::info_span!("extract_catalog");
-    catalog_span.pb_set_style(&crate::progress::rows_style());
-    catalog_span.pb_set_message("reading catalog");
-    let set = {
-        let _guard = catalog_span.enter();
-        extract_descriptions(&mut *catalog).await?
+    let progress = crate::progress::current();
+    let catalog_step = progress.step("Reading catalog", "");
+    let set = match extract_descriptions(&mut *catalog).await {
+        Ok(set) => set,
+        Err(e) => {
+            catalog_step.fail(&e.to_string());
+            return Err(e);
+        }
     };
+    catalog_step.finish();
     // The description tree is the canonical record; raw SQL bodies are kept
     // byte-for-byte by the writer.
     write_description(dest, &set)?;
@@ -112,33 +232,11 @@ pub async fn backup_database<S: DbSession>(
     // Work queue in description order: each worker records its result into
     // the slot of the table it pulled, so the manifest ends up identical
     // to a sequential run regardless of completion order.
-    struct TableTask {
-        label: String,
-        rel: String,
-        columns: Vec<String>,
-        sql: String,
-    }
-    let tasks: Vec<TableTask> = set
-        .tables
-        .iter()
-        .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
-        .filter(|t| !exclude.is_excluded(&t.schema, &t.name))
-        .map(|t| {
-            let label = format!("{}.{}", t.schema, t.name);
-            let rel = format!(
-                "data/{}.{}.parquet",
-                crate::description::safe_file_component(&t.schema),
-                crate::description::safe_file_component(&t.name)
-            );
-            let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
-            TableTask {
-                sql: select_sql(&t.schema, &t.name, &columns),
-                label,
-                rel,
-                columns,
-            }
-        })
-        .collect();
+    let tasks = select_tables(&set, opts, &exclude);
+
+    // Plan first: size every table (rows -> chunk files) so the dashboard
+    // has real totals and each table knows its expected chunk count.
+    let plan = build_plan(&mut *catalog, &tasks, opts.chunk_rows).await;
 
     #[derive(Debug)]
     struct WorkState {
@@ -160,17 +258,19 @@ pub async fn backup_database<S: DbSession>(
     // NOTE (unchanged guarantee): parallel connections give no single
     // point-in-time snapshot; neither did the sequential backup (no
     // snapshot transaction is taken).
-    let data_span = tracing::info_span!("backup_data");
-    data_span.pb_set_message("tables");
-    data_span.pb_set_style(&crate::progress::counted_style());
-    let entered_span = data_span.clone();
-    let _data_guard = entered_span.enter();
-    data_span.pb_set_length(tasks.len() as u64);
+    let stage = progress.stage("Dumping table data", "rows");
+    let bars: Vec<crate::progress::Task> = plan
+        .tables
+        .iter()
+        .map(|t| stage.task(&t.table, t.rows))
+        .collect();
     let mut workers = FuturesUnordered::new();
     for session in sessions.iter_mut().take(opts.jobs.max(1)) {
         let shared = Arc::clone(&shared);
         let tasks = &tasks;
-        let data_bar = data_span.clone();
+        let bars = &bars;
+        let plan = &plan;
+        let chunk_rows = opts.chunk_rows;
         workers.push(async move {
             loop {
                 // Fail-fast: stop dispatching the moment a table failed.
@@ -184,8 +284,10 @@ pub async fn backup_database<S: DbSession>(
                     index
                 };
                 let task = &tasks[index];
-                let tmp_path = dest.join(format!("{}.tmp", task.rel));
-                let final_path = dest.join(&task.rel);
+                let bar = &bars[index];
+                let expected_chunks = plan.tables[index].chunks.unwrap_or(1).max(1);
+                bar.start();
+                let base_path = dest.join(&task.base);
                 // Bounded streaming is per table: at most one BATCH_ROWS
                 // buffer per in-flight table, so peak memory stays
                 // proportional to the number of workers.
@@ -193,30 +295,32 @@ pub async fn backup_database<S: DbSession>(
                 let dumped = parquet::write_table_parquet(
                     &task.label,
                     &task.columns,
-                    &tmp_path,
+                    &base_path,
+                    chunk_rows,
                     &mut stream,
+                    &|i| {
+                        // The estimate can be stale: never show chunk 7/5.
+                        let of = expected_chunks.max(i as u64);
+                        bar.set_chunk(i as u32, of as u32);
+                    },
+                    &|n| bar.inc(n),
                 )
                 .await;
                 let outcome: Result<TableSnapshot, ToolError> = match dumped {
-                    Ok((row_count, sha256)) => match fs::rename(&tmp_path, &final_path) {
-                        Ok(()) => Ok(TableSnapshot {
-                            table: task.label.clone(),
-                            mode: SnapshotMode::Complete,
-                            format: SnapshotFormat::Parquet,
-                            path: task.rel.clone(),
-                            row_count,
-                            sha256,
-                            provenance: None,
-                        }),
-                        Err(e) => Err(ToolError::from(e)),
-                    },
-                    Err(e) => {
-                        // Never leave a half-written temp file behind.
-                        let _ = fs::remove_file(&tmp_path);
-                        Err(e)
-                    }
+                    Ok(chunks) => publish_chunks(dest, task, chunks),
+                    Err(e) => Err(e),
                 };
-                data_bar.pb_inc(1);
+                match &outcome {
+                    Ok(entry) => {
+                        bar.set_total(entry.row_count);
+                        bar.set_chunk(
+                            entry.data_files().len() as u32,
+                            entry.data_files().len() as u32,
+                        );
+                        bar.finish();
+                    }
+                    Err(e) => bar.fail(&e.to_string()),
+                }
                 let mut g = shared.lock().expect("backup work queue");
                 match outcome {
                     Ok(entry) => g.results[index] = Some(entry),
@@ -233,6 +337,7 @@ pub async fn backup_database<S: DbSession>(
         });
     }
     while workers.next().await.is_some() {}
+    drop(workers);
 
     let state = Arc::try_unwrap(shared)
         .expect("all backup workers finished")
@@ -242,9 +347,23 @@ pub async fn backup_database<S: DbSession>(
     if let Some(err) = state.first_err {
         // Fail-fast: write no manifest and remove every temp file of this
         // run; without a manifest no partial backup is published.
+        stage.fail();
         remove_tmp_files(dest);
         return Err(err);
     }
+    stage.set_detail(&format!(
+        "{} tables, {} rows",
+        state.results.len(),
+        crate::progress::fmt_int(
+            state
+                .results
+                .iter()
+                .flatten()
+                .map(|e| e.row_count)
+                .sum::<u64>()
+        )
+    ));
+    stage.finish();
 
     // Description order again: slot `i` belongs to task `i`.
     manifest.tables = state
@@ -255,6 +374,57 @@ pub async fn backup_database<S: DbSession>(
 
     write_manifest(dest, &manifest)?;
     Ok(manifest)
+}
+
+/// Rename a table's finished chunk temp files into place and describe them
+/// as one manifest entry. One chunk keeps the classic single-file layout
+/// (`<base>.parquet`, no `files` list); several chunks are published as
+/// `<base>.partNNNNN.parquet` and listed in order, with the table digest
+/// folded from the chunk digests.
+fn publish_chunks(
+    dest: &Path,
+    task: &TableTask,
+    chunks: Vec<parquet::WrittenChunk>,
+) -> Result<TableSnapshot, ToolError> {
+    let chunked = chunks.len() > 1;
+    let mut files: Vec<DataFile> = Vec::with_capacity(chunks.len());
+    for (i, chunk) in chunks.iter().enumerate() {
+        let rel = if chunked {
+            chunk_rel_path(&task.base, i + 1)
+        } else {
+            single_rel_path(&task.base)
+        };
+        fs::rename(&chunk.tmp_path, dest.join(&rel))?;
+        files.push(DataFile {
+            path: rel,
+            row_count: chunk.rows,
+            sha256: chunk.sha256.clone(),
+        });
+    }
+    let row_count = files.iter().map(|f| f.row_count).sum();
+    if !chunked {
+        let only = files.remove(0);
+        return Ok(TableSnapshot {
+            table: task.label.clone(),
+            mode: SnapshotMode::Complete,
+            format: SnapshotFormat::Parquet,
+            path: only.path,
+            row_count,
+            sha256: only.sha256,
+            provenance: None,
+            files: Vec::new(),
+        });
+    }
+    Ok(TableSnapshot {
+        table: task.label.clone(),
+        mode: SnapshotMode::Complete,
+        format: SnapshotFormat::Parquet,
+        path: files[0].path.clone(),
+        row_count,
+        sha256: combined_digest(&files),
+        provenance: None,
+        files,
+    })
 }
 
 /// Remove every temp file of a failed run: `data/*.tmp` plus a stale
@@ -320,15 +490,13 @@ fn emit_sql_sidecars(dest: &Path, set: &DescriptionSet, engine: &Engine) -> Resu
                 .map(|f| (f.schema.as_str(), f.name.as_str(), f.body.as_str())),
         )
         .collect();
-    let span = tracing::info_span!("emit_sql");
-    span.pb_set_message("sql sidecars");
-    span.pb_set_style(&crate::progress::counted_style());
-    let _span_guard = span.enter();
-    span.pb_set_length(objects.len() as u64);
+    let progress = crate::progress::current();
+    let step = progress.step("Writing SQL sidecars", "objects");
+    step.set_total(objects.len() as u64);
     for (schema, name, body) in objects {
         let formatted = format_sql_or_original(body, engine)?;
         if let Some(warning) = &formatted.warning {
-            eprintln!("warning: {schema}.{name}: {warning}");
+            progress.warn(&format!("{schema}.{name}: {warning}"));
         }
         fs::write(
             sql_dir.join(format!(
@@ -338,8 +506,9 @@ fn emit_sql_sidecars(dest: &Path, set: &DescriptionSet, engine: &Engine) -> Resu
             )),
             &formatted.sql,
         )?;
-        span.pb_inc(1);
+        step.inc(1);
     }
+    step.finish();
     Ok(())
 }
 

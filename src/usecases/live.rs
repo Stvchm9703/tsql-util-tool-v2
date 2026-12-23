@@ -82,6 +82,33 @@ pub struct BackupArgs {
     /// After a successful backup, pack the output directory into a
     /// verified `<output>.7z` archive and remove the directory.
     pub archive: bool,
+    /// Maximum rows per data file; larger tables are split into ordered
+    /// chunk files, `0` keeps one file per table (see
+    /// [`BackupOptions::chunk_rows`]).
+    pub chunk_rows: u64,
+}
+
+/// Show how `backup` would chunk the data, without writing anything: read
+/// the catalog, size every selected table and print the chunk plan.
+pub async fn run_backup_plan(opts: BackupArgs) -> Result<(), ToolError> {
+    TableFilter::new(&opts.exclude_tables)?;
+    let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), 1).await?;
+    let backup_opts = backup_options(&opts, database.clone());
+    let plan = crate::backup::plan_backup(&mut sessions, &backup_opts).await?;
+    crate::progress::print_chunk_plan(&format!("Backup plan · {database}"), &plan);
+    Ok(())
+}
+
+fn backup_options(opts: &BackupArgs, db_name: String) -> BackupOptions {
+    BackupOptions {
+        skip_data: opts.skip_data,
+        table_prefix: opts.table_prefix.clone().unwrap_or_default(),
+        exclude_tables: opts.exclude_tables.clone(),
+        emit_sql: opts.emit_sql,
+        db_name,
+        jobs: opts.jobs,
+        chunk_rows: opts.chunk_rows,
+    }
 }
 
 /// Back up the live database behind `DATABASE_CONNECTION` (or
@@ -121,15 +148,15 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
     // `jobs` sessions are opened before any work; if any of them fails
     // to open the command aborts with no partial backup on disk.
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), opts.jobs).await?;
-    let backup_opts = BackupOptions {
-        skip_data: opts.skip_data,
-        table_prefix: opts.table_prefix.clone().unwrap_or_default(),
-        exclude_tables: opts.exclude_tables.clone(),
-        emit_sql: opts.emit_sql,
-        db_name: database,
-        jobs: opts.jobs,
-    };
+    let backup_opts = backup_options(&opts, database.clone());
+    let ui = crate::progress::session(
+        "Backup",
+        &format!("{database} -> {}", opts.output.display()),
+    );
     let manifest = backup_database(&mut sessions, &opts.output, &backup_opts).await?;
+    // Stop the dashboard (and print its result table) before the plain
+    // summary lines below.
+    ui.finish();
     print_backup_summary(&opts.output, &manifest)?;
     if let Some(path) = &archive_path {
         archive_backup_dir(&opts.output, &manifest, path)?;
@@ -186,8 +213,13 @@ async fn restore_from_dir(
     jobs: usize,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport, ToolError> {
-    let (mut sessions, _) = sessions_from_env(None, jobs).await?;
+    let (mut sessions, database) = sessions_from_env(None, jobs).await?;
+    let ui = crate::progress::session(
+        "Restore",
+        &format!("{} -> {database}", dir.display()),
+    );
     let report = restore_descriptions(&mut sessions, dir, opts).await?;
+    ui.finish();
     print_restore_report(&report);
     Ok(report)
 }
@@ -309,12 +341,15 @@ fn verify_unpacked_backup(
         )));
     }
     for table in &manifest.tables {
-        let digest = sha256_file(&unpacked.join(&table.path))?;
-        if !digest.eq_ignore_ascii_case(&table.sha256) {
-            return Err(ToolError::Validation(format!(
-                "archive verify failed: {} sha256 mismatch (expected {}, computed {})",
-                table.table, table.sha256, digest
-            )));
+        // Every chunk file of a table is checked on its own.
+        for file in table.data_files() {
+            let digest = sha256_file(&unpacked.join(&file.path))?;
+            if !digest.eq_ignore_ascii_case(&file.sha256) {
+                return Err(ToolError::Validation(format!(
+                    "archive verify failed: {} ({}) sha256 mismatch (expected {}, computed {})",
+                    table.table, file.path, file.sha256, digest
+                )));
+            }
         }
     }
     Ok(())
@@ -550,10 +585,10 @@ fn dotenv_value_lenient(contents: &str, key: &str) -> Option<String> {
 /// object succeeded.
 fn print_backup_summary(output: &Path, manifest: &SnapshotManifest) -> Result<(), ToolError> {
     let set = read_description(output)?;
-    let row_counts: HashMap<&str, u64> = manifest
+    let row_counts: HashMap<&str, (u64, usize)> = manifest
         .tables
         .iter()
-        .map(|t| (t.table.as_str(), t.row_count))
+        .map(|t| (t.table.as_str(), (t.row_count, t.data_files().len())))
         .collect();
 
     println!(
@@ -564,7 +599,10 @@ fn print_backup_summary(output: &Path, manifest: &SnapshotManifest) -> Result<()
     for t in &set.tables {
         let name = format!("{}.{}", t.schema, t.name);
         match row_counts.get(name.as_str()) {
-            Some(rows) => println!("  table {name} ({rows} rows)"),
+            Some((rows, files)) if *files > 1 => {
+                println!("  table {name} ({rows} rows, {files} files)")
+            }
+            Some((rows, _)) => println!("  table {name} ({rows} rows)"),
             None => println!("  table {name}"),
         }
     }
@@ -709,6 +747,7 @@ mod archive_verify_tests {
                 row_count: 1,
                 sha256: digest,
                 provenance: None,
+                files: Vec::new(),
             }],
         };
         let manifest_text = toml::to_string(&manifest).unwrap();

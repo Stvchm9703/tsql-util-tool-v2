@@ -39,9 +39,13 @@ version-check SOURCE TARGET
 
 live (needs `DATABASE_CONNECTION`):
 ```
-backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--exclude-table PATTERN] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive]
+backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--exclude-table PATTERN] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive] [--chunk-rows N] [--plan-only]
   description tree + complete, validated Parquet snapshots; --emit-sql also exports object SQL (raw fallback with warning per object)
   --jobs: tables pulled in parallel, one connection each; --archive: pack into a verified OUTPUT.7z, then remove the directory
+  --chunk-rows: plan first, then split a large table into ordered Parquet chunk files of at most N rows (default 10,000,000; 0 = one file); --plan-only prints the plan and writes nothing
+  restore of a chunked table commits one transaction per chunk file; a failure reports the committed prefix
+  datasync plans inputs over 2M rows (or chunked snapshots) through a bounded-memory external sort-merge; its bundle sidecars are chunked part files tagged by role
+  backup / restore / datasync draw a live rich_rust dashboard on stderr (per-table bars, chunk counters, ETA, result table) when stderr is a terminal
 restore DESC_DIR|BACKUP.7z [--strict] [--skip-data] [--exclude-table PATTERN] [-j|--jobs N]
   recreate objects in dependency order, then load table data from the backup's Parquet snapshots (only into tables created by this run; constraints re-checked after load); --strict aborts at first error
 ```

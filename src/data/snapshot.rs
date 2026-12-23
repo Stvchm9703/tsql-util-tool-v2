@@ -44,7 +44,7 @@ use csv::ReaderBuilder;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use sha2::{Digest, Sha256};
 
-use crate::data::manifest::{SnapshotManifest, TableSnapshot};
+use crate::data::manifest::{SnapshotManifest, TableSnapshot, combined_digest};
 use crate::description::TableDescription;
 use crate::error::ToolError;
 
@@ -120,6 +120,12 @@ enum StreamKind {
     Parquet {
         reader: ParquetRecordBatchReader,
         rows: std::vec::IntoIter<TypedRow>,
+        /// Chunk files still to read, in order; the current `reader` is
+        /// chained to the next one when it runs dry, so a chunked table
+        /// reads as one continuous row stream.
+        next_files: std::collections::VecDeque<PathBuf>,
+        /// Table label for error messages.
+        label: String,
     },
     Csv {
         kinds: Vec<CsvKind>,
@@ -235,7 +241,12 @@ impl Iterator for RowStream {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match &mut self.kind {
-                StreamKind::Parquet { reader, rows } => {
+                StreamKind::Parquet {
+                    reader,
+                    rows,
+                    next_files,
+                    label,
+                } => {
                     if let Some(row) = rows.next() {
                         return Some(Ok(row));
                     }
@@ -251,7 +262,15 @@ impl Iterator for RowStream {
                         Some(Err(e)) => {
                             return Some(Err(ToolError::Validation(format!("parquet read: {e}"))));
                         }
-                        None => return None,
+                        None => {
+                            // Current file exhausted: continue with the
+                            // next chunk file, or end the stream.
+                            let next = next_files.pop_front()?;
+                            match open_parquet(&next, label) {
+                                Ok(r) => *reader = r,
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
                     }
                 }
                 StreamKind::Csv {
@@ -349,50 +368,54 @@ fn read_table_description(root: &Path, label: &str) -> Result<TableDescription, 
     Ok(desc)
 }
 
-/// Validate a complete Parquet entry: readable Parquet, matching columns and
-/// row count.
+/// Validate a complete Parquet entry: every chunk file readable Parquet
+/// with matching columns and its own recorded row count, and the chunk
+/// counts adding up to the entry's total.
 fn validate_parquet(
     root: &Path,
     t: &TableSnapshot,
     desc: &TableDescription,
 ) -> Result<(), ToolError> {
-    let path = resolve_under(root, &t.path)?;
-    let file = File::open(&path)
-        .map_err(|_| ToolError::Validation(format!("table {}: data file missing", t.table)))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
-        ToolError::Validation(format!("table {}: parquet open failed: {e}", t.table))
-    })?;
-    let mut reader = builder.with_batch_size(BATCH_ROWS).build().map_err(|e| {
-        ToolError::Validation(format!("table {}: parquet reader failed: {e}", t.table))
-    })?;
-    let mut count: u64 = 0;
-    let mut checked_columns = false;
-    for batch in reader.by_ref() {
-        let batch = batch.map_err(|e| {
-            ToolError::Validation(format!("table {}: parquet read failed: {e}", t.table))
-        })?;
-        if !checked_columns {
-            let names: Vec<String> = batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().as_str().to_string())
-                .collect();
-            let want: Vec<String> = desc.columns.iter().map(|c| c.name.clone()).collect();
-            if names != want {
-                return Err(ToolError::Validation(format!(
-                    "table {}: parquet columns do not match the table description",
-                    t.table
-                )));
+    let want: Vec<String> = desc.columns.iter().map(|c| c.name.clone()).collect();
+    let mut total: u64 = 0;
+    for file_entry in t.data_files() {
+        let path = resolve_under(root, &file_entry.path)?;
+        let mut reader = open_parquet(&path, &t.table)?;
+        let mut count: u64 = 0;
+        let mut checked_columns = false;
+        for batch in reader.by_ref() {
+            let batch = batch.map_err(|e| {
+                ToolError::Validation(format!("table {}: parquet read failed: {e}", t.table))
+            })?;
+            if !checked_columns {
+                let names: Vec<String> = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str().to_string())
+                    .collect();
+                if names != want {
+                    return Err(ToolError::Validation(format!(
+                        "table {}: parquet columns do not match the table description",
+                        t.table
+                    )));
+                }
+                checked_columns = true;
             }
-            checked_columns = true;
+            count += batch.num_rows() as u64;
         }
-        count += batch.num_rows() as u64;
+        if count != file_entry.row_count {
+            return Err(ToolError::Validation(format!(
+                "table {}: {} holds {} rows, the manifest declares {}",
+                t.table, file_entry.path, count, file_entry.row_count
+            )));
+        }
+        total += count;
     }
-    if count != t.row_count {
+    if total != t.row_count {
         return Err(ToolError::Validation(format!(
             "table {}: row count {} does not match the manifest's {}",
-            t.table, count, t.row_count
+            t.table, total, t.row_count
         )));
     }
     Ok(())
@@ -483,17 +506,26 @@ pub fn validate_snapshot(root: &Path) -> Result<SnapshotManifest, ToolError> {
                 entry.table, entry.mode, entry.format
             )));
         }
-        let path = resolve_under(root, &entry.path)?;
-        if !path.is_file() {
-            return Err(ToolError::Validation(format!(
-                "table {}: data file missing",
-                entry.table
-            )));
+        let files = entry.data_files();
+        for file_entry in &files {
+            let path = resolve_under(root, &file_entry.path)?;
+            if !path.is_file() {
+                return Err(ToolError::Validation(format!(
+                    "table {}: data file missing",
+                    entry.table
+                )));
+            }
+            let digest = sha256_file(&path)?;
+            if digest != file_entry.sha256 {
+                return Err(ToolError::Validation(format!(
+                    "table {}: SHA-256 mismatch",
+                    entry.table
+                )));
+            }
         }
-        let digest = sha256_file(&path)?;
-        if digest != entry.sha256 {
+        if entry.is_chunked() && combined_digest(&files) != entry.sha256 {
             return Err(ToolError::Validation(format!(
-                "table {}: SHA-256 mismatch",
+                "table {}: chunk list digest does not match the manifest",
                 entry.table
             )));
         }
@@ -533,6 +565,17 @@ fn csv_kind(data_type: &str) -> CsvKind {
     }
 }
 
+/// Open one Parquet data file as a bounded-batch record reader.
+fn open_parquet(path: &Path, label: &str) -> Result<ParquetRecordBatchReader, ToolError> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| ToolError::Validation(format!("table {label}: parquet open failed: {e}")))?;
+    builder
+        .with_batch_size(BATCH_ROWS)
+        .build()
+        .map_err(|e| ToolError::Validation(format!("table {label}: parquet reader failed: {e}")))
+}
+
 /// Open one published table snapshot for streaming typed reads.
 ///
 /// For a partial CSV the column decoding kinds come from the table
@@ -543,21 +586,32 @@ pub fn open_table_rows(root: &Path, table: &TableSnapshot) -> Result<RowStream, 
     use crate::data::manifest::{SnapshotFormat, SnapshotMode};
     match (table.mode, table.format) {
         (SnapshotMode::Complete, SnapshotFormat::Parquet) => {
-            let file = File::open(&path)?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
-                ToolError::Validation(format!("table {}: parquet open failed: {e}", table.table))
-            })?;
-            let reader = builder.with_batch_size(BATCH_ROWS).build().map_err(|e| {
-                ToolError::Validation(format!("table {}: parquet reader failed: {e}", table.table))
-            })?;
+            // Chunk files are resolved up front (a path escape fails
+            // closed before any row is read); the first opens now so an
+            // unreadable file surfaces here, the rest open lazily.
+            let mut files = table
+                .data_files()
+                .into_iter()
+                .map(|f| resolve_under(root, &f.path))
+                .collect::<Result<std::collections::VecDeque<_>, _>>()?;
+            let first = files.pop_front().unwrap_or(path);
+            let reader = open_parquet(&first, &table.table)?;
             Ok(RowStream {
                 kind: StreamKind::Parquet {
                     reader,
                     rows: Vec::new().into_iter(),
+                    next_files: files,
+                    label: table.table.clone(),
                 },
             })
         }
         (SnapshotMode::Partial, SnapshotFormat::Csv) => {
+            if table.is_chunked() {
+                return Err(ToolError::Validation(format!(
+                    "table {}: chunked partial CSV snapshots are not supported",
+                    table.table
+                )));
+            }
             let desc = read_table_description(root, &table.table)?;
             let mut reader = ReaderBuilder::new()
                 .has_headers(true)

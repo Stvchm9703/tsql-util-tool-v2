@@ -101,8 +101,11 @@ pub async fn restore_descriptions<S: DbSession>(
     };
     let set = read_description(source)?;
     let mut report = RestoreReport::default();
+    let step = crate::progress::current().step("Creating objects", "objects");
 
-    for schema in object_schemas(&set) {
+    let schemas = object_schemas(&set);
+    step.set_total(schemas.len() as u64);
+    for schema in &schemas {
         let ddl = format!(
             "IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = N'{schema}') \
              EXEC ('CREATE SCHEMA [{schema}]');"
@@ -118,10 +121,12 @@ pub async fn restore_descriptions<S: DbSession>(
                     .push((format!("schema {schema}"), e.to_string()));
             }
         }
+        step.inc(1);
     }
 
     let objects = collect_objects(&set);
     let ordered = dependency_order(&objects)?;
+    step.set_total((schemas.len() + ordered.len()) as u64);
 
     for obj in ordered {
         match run_ddl(session, &obj.ddl).await {
@@ -133,7 +138,9 @@ pub async fn restore_descriptions<S: DbSession>(
                 report.failed.push((obj.qn.clone(), e.to_string()));
             }
         }
+        step.inc(1);
     }
+    step.finish();
 
     // Data phase: after the objects, load the complete snapshots of the
     // tables THIS run created, when a snapshot manifest is present. A

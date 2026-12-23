@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use arrow::record_batch::RecordBatch;
 
-use crate::data::bundle::BundleManifest;
+use crate::data::bundle::{BundleManifest, BundleRole};
 use crate::data::plan::{AuditClock, SoftDeletePolicy, TablePolicy};
 use crate::db::{DbSession, DbValue};
 use crate::description::Engine;
@@ -36,7 +36,7 @@ use crate::migration::repository::legacy_up_checksum;
 use crate::migration::runner::{
     AttemptReport, Counts, MigrationFailure, READ_BATCH_ROWS, acquire_applock, bundle_version,
     cell_value, error_category, format_run_id, format_timestamp, open_reader, read_manifest,
-    sidecar_columns, sidecar_path, split_statements, stage_rows, truncate, unix_now, validate_name,
+    sidecar_columns, sidecar_paths, split_statements, stage_rows, truncate, unix_now, validate_name,
     verify_bundle,
 };
 
@@ -192,11 +192,13 @@ async fn run_down(
             .execute(ddl, &[])
             .await
             .map_err(|source| ("stage".to_string(), source))?;
-        let path = sidecar_path(&plan.data_dir, &plan.manifest, "before.parquet")
+        let paths = sidecar_paths(&plan.data_dir, &plan.manifest, BundleRole::Before)
             .map_err(|source| ("stage".to_string(), source))?;
-        stage_rows(session, "#stage_before", &plan.before_columns, &path)
-            .await
-            .map_err(|source| ("stage".to_string(), source))?;
+        for path in paths {
+            stage_rows(session, "#stage_before", &plan.before_columns, &path)
+                .await
+                .map_err(|source| ("stage".to_string(), source))?;
+        }
     }
 
     // ---- restore: the reviewed down-section UPDATE over #stage_before ----
@@ -371,8 +373,8 @@ async fn preflight_down(
     }
 
     // 6. Live table and columns exist.
-    let before_columns = sidecar_columns(&data_dir, &manifest, "before.parquet")?;
-    let upserts_columns = sidecar_columns(&data_dir, &manifest, "upserts.parquet")?;
+    let before_columns = sidecar_columns(&data_dir, &manifest, BundleRole::Before)?;
+    let upserts_columns = sidecar_columns(&data_dir, &manifest, BundleRole::Upserts)?;
     let live = session
         .query(
             "SELECT name, is_identity FROM sys.columns WHERE object_id = OBJECT_ID(@P1)",
@@ -494,13 +496,15 @@ fn before_key_set(
         return Ok(set);
     }
     let indexes = key_indexes(before_columns, keys, "before.parquet")?;
-    let path = sidecar_path(data_dir, manifest, "before.parquet")?;
-    let mut reader = open_reader(&path, READ_BATCH_ROWS)?;
-    for batch in reader.by_ref() {
-        let batch: RecordBatch = batch
-            .map_err(|e| ToolError::Validation(format!("before-image sidecar read failed: {e}")))?;
-        for row in 0..batch.num_rows() {
-            set.insert(key_token(&batch, &indexes, row)?);
+    for path in sidecar_paths(data_dir, manifest, BundleRole::Before)? {
+        let mut reader = open_reader(&path, READ_BATCH_ROWS)?;
+        for batch in reader.by_ref() {
+            let batch: RecordBatch = batch.map_err(|e| {
+                ToolError::Validation(format!("before-image sidecar read failed: {e}"))
+            })?;
+            for row in 0..batch.num_rows() {
+                set.insert(key_token(&batch, &indexes, row)?);
+            }
         }
     }
     Ok(set)
@@ -520,18 +524,20 @@ fn collect_inserted_keys(
         return Ok(out);
     }
     let indexes = key_indexes(upserts_columns, keys, "upserts.parquet")?;
-    let path = sidecar_path(data_dir, manifest, "upserts.parquet")?;
-    let mut reader = open_reader(&path, READ_BATCH_ROWS)?;
-    for batch in reader.by_ref() {
-        let batch: RecordBatch = batch
-            .map_err(|e| ToolError::Validation(format!("upserts sidecar read failed: {e}")))?;
-        for row in 0..batch.num_rows() {
-            if !before_keys.contains(&key_token(&batch, &indexes, row)?) {
-                let values = indexes
-                    .iter()
-                    .map(|&i| cell_value(batch.column(i), row))
-                    .collect::<Result<Vec<DbValue>, ToolError>>()?;
-                out.push(values);
+    for path in sidecar_paths(data_dir, manifest, BundleRole::Upserts)? {
+        let mut reader = open_reader(&path, READ_BATCH_ROWS)?;
+        for batch in reader.by_ref() {
+            let batch: RecordBatch = batch.map_err(|e| {
+                ToolError::Validation(format!("upserts sidecar read failed: {e}"))
+            })?;
+            for row in 0..batch.num_rows() {
+                if !before_keys.contains(&key_token(&batch, &indexes, row)?) {
+                    let values = indexes
+                        .iter()
+                        .map(|&i| cell_value(batch.column(i), row))
+                        .collect::<Result<Vec<DbValue>, ToolError>>()?;
+                    out.push(values);
+                }
             }
         }
     }
