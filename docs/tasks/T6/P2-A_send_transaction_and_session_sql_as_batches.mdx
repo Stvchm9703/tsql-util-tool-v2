@@ -1,0 +1,92 @@
+---
+id: T6-P2A
+taskNumber: 6
+phase: 2
+minor: "A"
+title: "Send transaction and session SQL as batches"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 2.A — Send transaction and session SQL as batches
+
+## Objective
+
+`execute` sends everything through `sp_executesql`, so `BEGIN TRANSACTION` fails with error 266, temp tables and `IDENTITY_INSERT` vanish on return, and the app lock returns no result. Add a plain-batch path and use it for transaction control, session settings, temp-table DDL and scripts. Full test code: plan, Task 2.
+
+Depends on: T6-P1A.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/live_transactions.rs (`#![cfg(feature = "live-tests")]`)
+
+### Modify
+
+- src/db/session.rs
+- src/migration/runner.rs
+- src/migration/rollback.rs
+- src/restore/data.rs
+- src/restore/mod.rs
+- src/usecases/migrate.rs
+
+---
+
+## Required Public APIs
+
+```rust
+// on DbSession; default body so fakes need no change
+async fn execute_batch(&mut self, sql: &str) -> Result<(), ToolError> {
+    self.execute(sql, &[]).await.map(|_| ())
+}
+
+pub async fn acquire_applock(session: &mut impl DbSession) -> Result<(), ToolError>
+```
+
+---
+
+## Required Behaviors
+
+- `SqlServerSession::execute_batch` uses `client.simple_query` and drains `into_results()` so later errors surface.
+- begin: `SET XACT_ABORT ON; BEGIN TRANSACTION`; commit: `COMMIT TRANSACTION`; rollback: `IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION`, clearing `in_transaction` whatever the result.
+- `execute_batch` is used for every `SET IDENTITY_INSERT`, every `CREATE TABLE #stage_*`, restore DDL and every script batch.
+- App lock is read with `query`: `DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = N'{APPLOCK_RESOURCE}', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0; SELECT @r AS result;`
+- After script batches, before the tracker write: `IF @@TRANCOUNT <> 1 THROW 51000, 'a migration script changed the transaction boundary', 1;`
+- Parameterised DML with row counts stays on `execute`.
+
+---
+
+## Implementation Constraints
+
+- Live tests need a **disposable** SQL Server with TCP and a SQL login in `TSQL_TEST_DATABASE_URL`. Never use the server in `.env`. LocalDB does not work with the driver.
+- Without that server the task is not done: file an issue (task-management Op 8).
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test`, then `cargo test --features live-tests --test live_transactions -- --test-threads=1`
+- [ ] Verify edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- transaction_round_trip
+- temp_table_and_identity_insert_survive_the_call
+- second_runner_cannot_take_the_lock
+- migration_applies_refuses_rerun_and_rolls_back
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix: send transaction and session statements as batches"
+```

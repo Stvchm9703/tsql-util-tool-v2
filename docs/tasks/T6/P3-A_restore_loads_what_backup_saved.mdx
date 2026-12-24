@@ -1,0 +1,88 @@
+---
+id: T6-P3A
+taskNumber: 6
+phase: 3
+minor: "A"
+title: "Restore loads what backup saved"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 3.A — Restore loads what backup saved
+
+## Objective
+
+Fix the restore faults: rowversion columns are inserted, NULL binary values are bound as nvarchar, failed loads leave constraints off, and the type and synonym DDL is invalid. Full test code: plan, Task 3.
+
+Depends on: T6-P2A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/db/session.rs (`values_tuple`)
+- src/restore/data.rs
+- src/restore/mod.rs (`collect_objects`)
+- src/migration/runner.rs (`stage_rows`)
+- src/data/plan.rs
+- tests/restore_contract.rs
+- tests/data_plan.rs
+
+---
+
+## Required Public APIs
+
+```rust
+/// `NULL` literal for DbValue::Null, `@Pn` otherwise.
+pub(crate) fn values_tuple(row: &[DbValue], next_param: &mut usize) -> String
+```
+
+---
+
+## Required Behaviors
+
+- `flush_chunk` and `stage_rows` use `values_tuple` and bind only non-null values.
+- Insert columns exclude computed, `timestamp` and `rowversion`; identity columns stay.
+- A data plan never stages a rowversion column.
+- Every table that had `NOCHECK` applied is re-validated, loaded or failed.
+- Types are guarded by `IF TYPE_ID(N'[s].[n]') IS NULL`, synonyms by `IF OBJECT_ID(N'[s].[n]', 'SN') IS NULL`; no `CREATE OR ALTER` for either.
+
+---
+
+## Implementation Constraints
+
+- Restore still never deletes data.
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test` and `cargo clippy --all-targets -- -D warnings`
+- [ ] Verify edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- null_values_are_literals_not_parameters
+- rowversion_column_is_not_inserted
+- failed_table_constraints_are_revalidated
+- type_and_synonym_ddl_is_valid_tsql
+- rowversion_is_never_staged
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix: restore rowversion, NULL binary, types, synonyms and constraints"
+```

@@ -20,6 +20,15 @@ title: Task Board
 - T5-P3A → T5-P2A/B/C, T5-P4B — docs describe the finished --jobs, restore data-load and 7z archive behavior
 - T5-P4A → T5-P1A — both edit Cargo.toml; P4A otherwise only creates new files so it runs alongside P2A/B/C
 - T5-P4B → T5-P4A, T5-P2B — wiring edits live.rs run_restore, which P2B also edits
+- T6-P2A → T6-P1A — both edit src/db/session.rs
+- T6-P2B → T6-P1A — both edit src/backup/mod.rs
+- T6-P3A → T6-P2A — uses execute_batch
+- T6-P3B → T6-P2B — both change backup_database
+- T6-P4A → T6-P3A — both edit src/migration/runner.rs
+- T6-P4B → T6-P3A — proves the decoding and restore fixes
+- T6-P5A → T6-P4A — rechecks read the configured tracker table
+- T6-P5B → T6-P3B, T6-P4B — splits queue jobs and extends tests/live_roundtrip.rs
+- T6-P6A → T6-P5B — shares cli.rs, BackupArgs and the manifest consistency field
 
 ## Issues Raised {#issues-raised}
 

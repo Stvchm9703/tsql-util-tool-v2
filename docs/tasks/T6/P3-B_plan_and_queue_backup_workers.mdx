@@ -1,0 +1,89 @@
+---
+id: T6-P3B
+taskNumber: 6
+phase: 3
+minor: "B"
+title: "Plan and queue backup workers"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 3.B — Plan and queue backup workers
+
+## Objective
+
+Turn the chunk plan into a central job queue, largest first, drained by one thread per database session, so decoding, Parquet encoding and hashing run in parallel. In this task each table is one job. Full test code: plan, Task 8.
+
+Depends on: T6-P2B.
+
+---
+
+## Target Files
+
+### Create
+
+- src/backup/queue.rs
+
+### Modify
+
+- src/backup/mod.rs (the worker loop moves to `queue.rs`)
+- tests/backup_contract.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub(crate) struct Job { pub table: usize, pub part: usize, pub est_rows: u64, pub predicate: Option<String> }
+/// Largest estimate first; ties keep (table, part) order.
+pub(crate) fn order_jobs(jobs: &mut [Job])
+/// Drain the queue with one worker per session.
+pub(crate) async fn run_workers<S: DbSession>(sessions: &mut [S], ctx: &WorkerCtx<'_>)
+```
+
+`backup_database` keeps its signature.
+
+---
+
+## Required Behaviors
+
+- Jobs are built from the `ChunkPlan`; every table is one job with `part = 0` and no predicate.
+- A free worker takes the next job.
+- `manifest.tables` stays in description order.
+- The first error stops dispatch; no manifest and no `*.tmp` remain.
+
+---
+
+## Implementation Constraints
+
+- On a multi-thread runtime with more than one session: `block_in_place` plus `std::thread::scope`, each thread calling `handle.block_on(worker(..))`. Otherwise keep concurrent futures. Code: plan, Task 8, Step 3.
+- No `tokio::spawn` of generic sessions.
+- `cargo build` must still pass for the TUI, which spawns this future.
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test` and `cargo clippy --all-targets -- -D warnings`
+- [ ] Verify edge cases
+- [ ] If a disposable server is available, time `backup -j 1` and `-j 8` and record both in the commit message; otherwise state they were not measured
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- largest_jobs_are_dispatched_first
+- workers_run_on_separate_threads
+- manifest_order_is_description_order
+- the existing interrupted-backup tests still pass
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat: run the backup plan as a job queue on parallel threads"
+```

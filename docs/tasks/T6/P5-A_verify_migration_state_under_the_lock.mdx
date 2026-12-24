@@ -1,0 +1,84 @@
+---
+id: T6-P5A
+taskNumber: 6
+phase: 5
+minor: "A"
+title: "Verify migration state under the lock"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 5.A — Verify migration state under the lock
+
+## Objective
+
+Checks run before the lock, so a migration can apply twice or overwrite other users' changes, and rollback never checks current values. Repeat the checks inside the transaction with row locks. Full test code: plan, Task 5.
+
+Depends on: T6-P4A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/migration/runner.rs
+- src/migration/rollback.rs
+- tests/migration_apply.rs
+- tests/migration_down.rs
+- tests/live_transactions.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub(crate) enum RowLock { None, UntilCommit } // UntilCommit => " WITH (UPDLOCK, HOLDLOCK)"
+pub(crate) async fn verify_rows_match(session: &mut impl DbSession, table: &str, keys: &[String], paths: &[PathBuf], columns: &[String], lock: RowLock) -> Result<(), ToolError> // renamed from verify_before_images
+```
+
+---
+
+## Required Behaviors
+
+- The early preflight stays; `stale_before_snapshot_fails_without_writes` still passes.
+- After `acquire_applock`: repeat the applied-version query under `UntilCommit` (up, schema up, schema down) and, for data bundles, the before-image check.
+- Rollback verifies the `Upserts` sidecar against live rows under `UntilCommit` before staging.
+- A failure here reports phase `preflight`, rolls back, and runs no DML.
+
+---
+
+## Implementation Constraints
+
+- `FakeSession` must ignore the lock hint and support a hook on `sp_getapplock`.
+- Errors name tables and columns, never values.
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test`, then `cargo test --features live-tests --test live_transactions -- --test-threads=1`
+- [ ] Verify edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- version_applied_while_waiting_is_refused
+- row_changed_after_preflight_is_refused
+- rollback_refuses_rows_changed_since_apply
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix: verify migration state inside the lock"
+```

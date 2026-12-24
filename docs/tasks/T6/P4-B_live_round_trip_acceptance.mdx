@@ -1,0 +1,76 @@
+---
+id: T6-P4B
+taskNumber: 6
+phase: 4
+minor: "B"
+title: "Live round trip acceptance"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 4.B — Live round trip acceptance
+
+## Objective
+
+Prove on a real SQL Server that every supported type survives backup and restore. Full SQL: plan, Task 6.
+
+Depends on: T6-P3A.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/live_roundtrip.rs (`#![cfg(feature = "live-tests")]`)
+
+### Modify
+
+- README.md (the "live release gate" line)
+
+---
+
+## Required Public APIs
+
+```rust
+// no new APIs; uses backup_database and restore_descriptions
+```
+
+---
+
+## Required Behaviors
+
+- Two scratch databases. `dbo.every_type` has an identity key and a nullable column of each: bit, tinyint, smallint, int, bigint, decimal(38,10), money, smallmoney, float, real, date, time(7), datetime, datetime2(7), smalldatetime, datetimeoffset(7), char, varchar(max), nvarchar(max), binary, varbinary(max), uniqueidentifier, xml, rowversion.
+- Three rows: all NULL, minimum values, maximum values. Plus one user type and one synonym.
+- Back up, restore into the empty database; `EXCEPT` in both directions returns 0 (rowversion left out, xml cast to nvarchar(max)).
+
+---
+
+## Implementation Constraints
+
+- Needs a **disposable** SQL Server in `TSQL_TEST_DATABASE_URL`. Never use the server in `.env`. Without it, file an issue (task-management Op 8).
+- A failing type is a bug from T6-P1A or T6-P3A: add a unit test there, then fix it.
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Write the live test
+- [ ] Run `cargo test --features live-tests --test live_roundtrip -- --test-threads=1`
+- [ ] Fix any failing type with a unit test first
+- [ ] Update README.md
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- every_type_survives_backup_and_restore
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "test: live backup/restore round trip for every type"
+```

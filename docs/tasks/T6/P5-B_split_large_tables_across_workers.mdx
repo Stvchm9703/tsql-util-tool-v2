@@ -1,0 +1,100 @@
+---
+id: T6-P5B
+taskNumber: 6
+phase: 5
+minor: "B"
+title: "Split large tables across workers"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 5.B — Split large tables across workers
+
+## Objective
+
+With `--split-tables`, cut a table larger than `--chunk-rows` into clustered-key ranges, each a queue job, so one large table no longer occupies a single worker. Full test code and key query: plan, Task 9.
+
+Depends on: T6-P3B, T6-P4B.
+
+---
+
+## Target Files
+
+### Create
+
+- src/backup/split.rs
+
+### Modify
+
+- src/backup/mod.rs
+- src/backup/queue.rs
+- src/cli.rs
+- src/usecases/live.rs (`BackupArgs`)
+- src/tui/state.rs (`split_tables: false`)
+- README.md
+- tests/backup_contract.rs
+- tests/live_roundtrip.rs
+- tests/live_extract.rs (new `BackupOptions` field)
+
+---
+
+## Required Public APIs
+
+```rust
+// BackupOptions gains: pub split_tables: bool
+pub(crate) struct SplitKey { pub column: String, pub type_name: String, pub stats_id: i64 }
+pub(crate) async fn find_split_key<S: DbSession>(session: &mut S, table: &str) -> Option<SplitKey>
+pub(crate) fn boundaries(steps: &[(String, u64)], target_rows: u64) -> Vec<String>
+pub(crate) fn range_predicates(key: &SplitKey, bounds: &[String]) -> Result<Vec<String>, ToolError>
+```
+
+---
+
+## Required Behaviors
+
+- Split only when the flag is set, `jobs > 1`, `chunk_rows > 0`, the estimate exceeds `chunk_rows`, and the clustered index leads with a NOT NULL int, bigint, smallint, tinyint, date, datetime or datetime2 column.
+- Ranges are contiguous and open at both ends, so rows newer than the statistics are captured.
+- A boundary that is not a number or date is refused.
+- Job temp stem `data/<schema>.<table>.rNNNN`; final part numbers follow key order; zero-row chunks are dropped (one kept if all are empty).
+- `chunk_rows` stays a hard limit per file.
+- Manifest `consistency = "per-range"` when any table was split; `--plan-only` prints ranges per table.
+
+---
+
+## Implementation Constraints
+
+- Opt-in only: without the flag the streamed SQL has no `WHERE`.
+- File names, `snapshot_format_version` and `write_table_parquet` are unchanged.
+- The live test needs a **disposable** SQL Server in `TSQL_TEST_DATABASE_URL`; without it, file an issue (task-management Op 8).
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test`, then `cargo test --features live-tests --test live_roundtrip -- --test-threads=1`
+- [ ] Verify edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- boundaries_cut_at_about_the_target
+- ranges_are_contiguous_and_open_at_both_ends
+- a_boundary_that_is_not_a_number_or_date_is_refused
+- split_table_publishes_parts_in_key_order
+- empty_range_publishes_no_part
+- all_ranges_empty_publishes_one_empty_file
+- column_null_in_one_range_restores
+- no_split_without_the_flag
+- split_backup_restores_every_row (live)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat: split large tables into key ranges across workers"
+```

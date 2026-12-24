@@ -1,0 +1,84 @@
+---
+id: T6-P4A
+taskNumber: 6
+phase: 4
+minor: "A"
+title: "Honour configured tracker tables"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 4.A — Honour configured tracker tables
+
+## Objective
+
+Writes to the tracker and history tables are hard-coded to `dbo`, while reads use the configured names, which breaks rerun protection. Use the configured names everywhere and make the applied version unique. Full test code: plan, Task 4.
+
+Depends on: T6-P3A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/migration/tracker.rs
+- src/migration/history.rs
+- src/migration/diagnostics.rs
+- src/migration/runner.rs
+- src/migration/rollback.rs
+- src/usecases/migrate.rs
+- tests/migration_repository.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub async fn record_applied(session: &mut impl DbSession, cfg: &MigrationConfig, bundle: &MigrationBundle) -> Result<(), ToolError>
+pub async fn append_history(session: &mut impl DbSession, cfg: &MigrationConfig, event: &HistoryEvent) -> Result<(), ToolError>
+```
+
+`record_failure` gains `cfg: &MigrationConfig`. `DEFAULT_TRACKING` is deleted.
+
+---
+
+## Required Behaviors
+
+- Every insert uses the configured schema and table names.
+- `ensure_tracking_schema` creates `UX_{table}_version` only when it does not exist and the table has no duplicate versions; duplicates never block migrations.
+
+---
+
+## Implementation Constraints
+
+- Table names come only from the validated config.
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test` and `cargo clippy --all-targets -- -D warnings`
+- [ ] Verify edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- configured_table_names_are_used_for_writes
+- tracker_gets_a_unique_version_index_unless_duplicates_exist
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix: honour configured tracker tables and make version unique"
+```

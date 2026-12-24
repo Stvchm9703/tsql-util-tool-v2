@@ -1,0 +1,87 @@
+---
+id: T6-P1A
+taskNumber: 6
+phase: 1
+minor: "A"
+title: "Read every column value exactly"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 1.A — Read every column value exactly
+
+## Objective
+
+Stop the data loss: `column_value` turns every value it cannot probe into NULL, so backups hold no dates (also no GUID or XML). Decode each driver value by its variant, make anything unreadable an error, and select money exactly. Full test code: plan, Task 1.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/db/session.rs
+- src/backup/mod.rs (`select_sql`, `TableTask`, `select_tables`)
+- Cargo.toml (`chrono = { version = "0.4", default-features = false }`)
+
+---
+
+## Required Public APIs
+
+```rust
+fn decode_cell(kind: tiberius::ColumnType, data: &tiberius::ColumnData<'static>) -> Result<DbValue, ToolError>
+fn row_to_dbrow(row: &Row) -> Result<DbRow, ToolError>
+fn select_sql(schema: &str, name: &str, columns: &[Column]) -> String
+```
+
+---
+
+## Required Behaviors
+
+- datetime → `YYYY-MM-DDTHH:MM:SS.mmm` with `ms = (ticks * 1000 + 150) / 300`; smalldatetime → `YYYY-MM-DDTHH:MM:00`; date → `YYYY-MM-DD`.
+- time(s) and datetime2(s) → exactly `s` fraction digits, no dot when `s = 0`.
+- datetimeoffset(s) → local time (stored UTC plus offset) then `±HH:MM`.
+- Date and time types produce `DbValue::DateTime`.
+- uniqueidentifier → upper case hyphenated `DbValue::Text`; xml → `DbValue::Text`.
+- money, smallmoney → `DbValue::Decimal` with 4 decimals; backup selects them as `CONVERT(decimal(19,4), [c]) AS [c]`.
+- A NULL of any variant is `DbValue::Null`. Nothing else is ever NULL.
+- An unreadable value is an error, never a silent NULL.
+
+---
+
+## Implementation Constraints
+
+- `match` on `ColumnData` with no wildcard arm; delete the type probing.
+- Errors and logs never contain row values.
+- Do not run plain `cargo fmt`; format only your files with `rustfmt --edition 2024`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement logic
+- [ ] Run `cargo test` and `cargo clippy --all-targets -- -D warnings`
+- [ ] Verify edge cases
+- [ ] Tell the user to take the FMS_UAT backup again; older backups lack their date columns
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- decodes_datetime_edges
+- decodes_offset_across_midnight
+- null_of_every_variant_is_null_and_values_are_not (plus date, datetime2(7), time(3), smalldatetime, xml cases)
+- money_columns_are_selected_as_exact_decimals
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix: read date, guid, xml and money values instead of writing NULL"
+```
