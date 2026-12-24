@@ -383,6 +383,7 @@ mod live {
             jobs: 2,
             chunk_rows: tsql_util_tool_v2::data::DEFAULT_CHUNK_ROWS,
             split_tables: false,
+            from_db_snapshot: false,
         };
         let dest = std::env::temp_dir().join(format!("tsql-live-plan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);

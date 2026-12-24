@@ -1,6 +1,7 @@
 //! Live SQL Server backup: catalog extraction into a [`DescriptionSet`] and
 //! complete, validated Parquet snapshots published atomically.
 
+mod db_snapshot;
 mod extract;
 mod parquet;
 mod queue;
@@ -24,6 +25,7 @@ use crate::error::ToolError;
 use crate::sql::format::format_sql_or_original;
 use crate::table_filter::TableFilter;
 
+pub use db_snapshot::{SnapshotGuard, create_snapshot, create_sql, drop_sql, snapshot_name};
 pub use extract::extract_descriptions;
 
 /// Options of [`backup_database`].
@@ -58,6 +60,13 @@ pub struct BackupOptions {
     /// single worker. Opt-in: the ranges are read at different moments,
     /// so a split table is not one point in time.
     pub split_tables: bool,
+    /// The sessions of this run read a SQL Server database snapshot, so
+    /// every table and every range was read at one point in time (the
+    /// snapshot is created and dropped by the caller; see
+    /// [`crate::usecases::live`]). The manifest then records
+    /// `consistency = "snapshot"`, which takes precedence over the
+    /// per-range and per-table values.
+    pub from_db_snapshot: bool,
 }
 
 impl BackupOptions {
@@ -224,13 +233,16 @@ pub async fn plan_split_ranges<S: DbSession>(
 /// exported as a formatted `<dest>/sql/<schema>.<name>.sql` sidecar; the
 /// description TOML always keeps the raw SQL text.
 ///
-/// NOTE: parallel connections do not give one point-in-time snapshot;
-/// neither did the sequential backup (no snapshot transaction is
-/// taken). The guarantee is unchanged, and the manifest records
-/// `consistency = "per-table"` — or `"per-range"` when
-/// [`BackupOptions::split_tables`] cut any table into key ranges, which
-/// are read at different moments (one `--db-snapshot` is the planned
-/// remedy).
+/// NOTE: unless [`BackupOptions::from_db_snapshot`] is set, parallel
+/// connections do not give one point-in-time snapshot; neither did the
+/// sequential backup (no snapshot transaction is taken). The guarantee
+/// is unchanged, and the manifest records `consistency = "per-table"`
+/// — or `"per-range"` when [`BackupOptions::split_tables`] cut any
+/// table into key ranges, which are read at different moments. With
+/// `from_db_snapshot` the sessions read one database snapshot instead
+/// — every table and every range at the same moment — and the manifest
+/// records `consistency = "snapshot"`, which takes precedence over the
+/// per-range and per-table values.
 pub async fn backup_database<S: DbSession>(
     sessions: &mut [S],
     dest: &Path,
@@ -390,7 +402,8 @@ pub async fn backup_database<S: DbSession>(
     // before — the sessions are never `tokio::spawn`ed, because native
     // async-fn-in-trait futures of a generic `S` are not provably
     // `Send`, and everything is polled on the current task there.
-    // NOTE (unchanged guarantee): parallel connections give no single
+    // NOTE (unchanged guarantee): unless the caller opened the sessions
+    // on one database snapshot, parallel connections give no single
     // point-in-time snapshot; neither did the sequential backup (no
     // snapshot transaction is taken).
     let workers = opts.jobs.max(1).min(sessions.len());
@@ -430,7 +443,16 @@ pub async fn backup_database<S: DbSession>(
         .map(|slot| slot.expect("every pulled table completed"))
         .collect();
 
-    write_manifest(dest, &manifest, any_split)?;
+    // A run that read from one database snapshot was one point in time;
+    // that takes precedence over the per-range and per-table values.
+    let consistency = if opts.from_db_snapshot {
+        "snapshot"
+    } else if any_split {
+        "per-range"
+    } else {
+        "per-table"
+    };
+    write_manifest(dest, &manifest, consistency)?;
     Ok(manifest)
 }
 
@@ -553,18 +575,19 @@ pub(crate) fn sync_file(path: &Path) -> Result<(), ToolError> {
 }
 
 /// Write `manifest.toml` atomically: content to a temp file, then rename.
-/// `any_split` records whether any table was dumped in clustered-key
-/// ranges this run: the manifest's `consistency` is then `per-range`
-/// (the ranges were read at different moments), else `per-table` —
-/// neither is one point-in-time snapshot.
+/// `consistency` records how the table data of this run was read:
+/// `per-table` (one job per table), `per-range` (a split table's key
+/// ranges, read at different moments) or `snapshot` (every table and
+/// every range from one database snapshot).
 fn write_manifest(
     dest: &Path,
     manifest: &SnapshotManifest,
-    any_split: bool,
+    consistency: &str,
 ) -> Result<(), ToolError> {
     /// Serialized manifest document; `consistency` records how table data
-    /// was read: per-table (one job per table) or per-range (a split
-    /// table's key ranges, read at different moments).
+    /// was read: per-table (one job per table), per-range (a split
+    /// table's key ranges, read at different moments) or snapshot (one
+    /// database snapshot for every table and range).
     #[derive(Serialize)]
     struct ManifestDoc {
         snapshot_format_version: u32,
@@ -578,7 +601,7 @@ fn write_manifest(
         snapshot_format_version: manifest.snapshot_format_version,
         engine: manifest.engine.clone(),
         dialect: manifest.dialect.clone(),
-        consistency: if any_split { "per-range" } else { "per-table" }.to_string(),
+        consistency: consistency.to_string(),
         tables: manifest.tables.clone(),
     };
     let text = toml::to_string(&doc).map_err(|e| ToolError::Toml(e.to_string()))?;
@@ -649,7 +672,7 @@ fn matches_table_prefix(prefix: &str, schema: &str, name: &str) -> bool {
 }
 
 /// Bracket-quote one identifier; `]` is escaped as `]]`.
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 

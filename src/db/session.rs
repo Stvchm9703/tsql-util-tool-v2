@@ -92,7 +92,10 @@ pub(crate) fn values_tuple(row: &[DbValue], next_param: &mut usize) -> String {
 /// Connection settings for SQL Server 2017.
 ///
 /// The password is private; [`fmt::Debug`] redacts it, so connection secrets
-/// never leak into logs or error output.
+/// never leak into logs or error output. Cloning copies the password along
+/// (to retarget a copied config at another database, for example); the
+/// clone keeps the same redacted `Debug` output.
+#[derive(Clone)]
 pub struct SqlServerConfig {
     /// Server host name or address.
     pub host: String,

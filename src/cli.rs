@@ -199,6 +199,13 @@ enum Command {
         #[arg(long)]
         split_tables: bool,
 
+        /// Back up from a SQL Server database snapshot: requires the
+        /// CREATE DATABASE permission (the snapshot is created and
+        /// dropped by the run); every table and every range is read from
+        /// that one point in time.
+        #[arg(long)]
+        db_snapshot: bool,
+
         /// Only plan: read the catalog, estimate every selected table and
         /// print how it would be chunked (rows, files per table); nothing
         /// is written.
@@ -483,6 +490,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             archive,
             chunk_rows,
             split_tables,
+            db_snapshot,
             plan_only,
         } => {
             let args = live::BackupArgs {
@@ -496,6 +504,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 archive,
                 chunk_rows,
                 split_tables,
+                db_snapshot,
             };
             if plan_only {
                 return tokio_runtime()?.block_on(live::run_backup_plan(args));

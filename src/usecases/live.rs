@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::archive::{self, ArchiveSummary};
-use crate::backup::{BackupOptions, backup_database, sync_file};
+use crate::backup::{BackupOptions, SnapshotGuard, backup_database, create_snapshot, sync_file};
 use crate::data::SnapshotManifest;
 use crate::data::snapshot::sha256_file;
 use crate::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
@@ -92,6 +92,15 @@ pub struct BackupArgs {
     /// read at different moments, so a split table is not one point in
     /// time.
     pub split_tables: bool,
+    /// Back up from a SQL Server database snapshot: the run creates a
+    /// snapshot of the source database (needs the CREATE DATABASE
+    /// permission; a missing permission aborts before any backup file
+    /// is written), opens the worker sessions on it — so every table
+    /// and every range is read at one point in time — and drops it
+    /// afterwards on success and on failure alike (see
+    /// [`SnapshotGuard`]). The manifest records
+    /// `consistency = "snapshot"`.
+    pub db_snapshot: bool,
 }
 
 /// Show how `backup` would chunk the data, without writing anything: read
@@ -129,6 +138,7 @@ fn backup_options(opts: &BackupArgs, db_name: String) -> BackupOptions {
         jobs: opts.jobs,
         chunk_rows: opts.chunk_rows,
         split_tables: opts.split_tables,
+        from_db_snapshot: opts.db_snapshot,
     }
 }
 
@@ -151,6 +161,14 @@ fn backup_options(opts: &BackupArgs, db_name: String) -> BackupOptions {
 /// already exists) and verified by unpacking it into a temp dir; only
 /// then is the directory removed. A packing or verification failure
 /// keeps the backup directory and removes the partial archive.
+///
+/// With `opts.db_snapshot` the run first creates a SQL Server database
+/// snapshot of the source database and opens the worker sessions on the
+/// SNAPSHOT, so every table and every range is read at one point in
+/// time; the snapshot is dropped afterwards on success and on failure
+/// alike (see [`run_backup_from_snapshot`]). A missing CREATE DATABASE
+/// permission aborts before any backup file is written. Without the
+/// flag nothing changes.
 pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError> {
     // `--archive`: refuse before connecting when `<output>.7z` already
     // exists (pack_dir refuses too, but only after the backup ran, so
@@ -166,15 +184,30 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
     }
     // Reject a malformed exclude pattern before touching the database.
     TableFilter::new(&opts.exclude_tables)?;
+    if opts.db_snapshot {
+        return run_backup_from_snapshot(opts, archive_path).await;
+    }
     // `jobs` sessions are opened before any work; if any of them fails
     // to open the command aborts with no partial backup on disk.
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), opts.jobs).await?;
-    let backup_opts = backup_options(&opts, database.clone());
+    run_backup_with_sessions(&mut sessions, &opts, &database, archive_path).await
+}
+
+/// The shared backup run over already-open worker sessions of
+/// `database`: the dashboard, [`backup_database`], the summary lines and
+/// the optional archiving.
+async fn run_backup_with_sessions(
+    sessions: &mut [SqlServerSession],
+    opts: &BackupArgs,
+    database: &str,
+    archive_path: Option<PathBuf>,
+) -> Result<SnapshotManifest, ToolError> {
+    let backup_opts = backup_options(opts, database.to_string());
     let ui = crate::progress::session(
         "Backup",
         &format!("{database} -> {}", opts.output.display()),
     );
-    let manifest = backup_database(&mut sessions, &opts.output, &backup_opts).await?;
+    let manifest = backup_database(sessions, &opts.output, &backup_opts).await?;
     // Stop the dashboard (and print its result table) before the plain
     // summary lines below.
     ui.finish();
@@ -183,6 +216,67 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
         archive_backup_dir(&opts.output, &manifest, path)?;
     }
     Ok(manifest)
+}
+
+/// `--db-snapshot`: one point in time for the whole backup.
+///
+/// One session into the SOURCE database creates the snapshot
+/// (`{db}_bkp_{yyyymmddHHMMSS}`; see [`create_snapshot`]); a failure
+/// there — e.g. a missing CREATE DATABASE permission — aborts BEFORE
+/// any backup file is written. The `jobs` worker sessions then open
+/// against the SNAPSHOT database name (the connection's `Database`
+/// field) and the run itself is the ordinary one; the manifest records
+/// the SOURCE database and `consistency = "snapshot"`. Afterwards the
+/// worker sessions are closed (a database cannot be dropped while a
+/// session is still connected to it) and the snapshot is dropped — on
+/// success AND on every failure path, by [`SnapshotGuard::finish`]; a
+/// drop failure warns on stderr with the exact `DROP DATABASE`
+/// statement and does not undo the backup result.
+async fn run_backup_from_snapshot(
+    opts: BackupArgs,
+    archive_path: Option<PathBuf>,
+) -> Result<SnapshotManifest, ToolError> {
+    let cfg = connection_config_from_env(opts.db_name.as_deref())?;
+    let database = cfg.database.clone();
+    // Create the snapshot before anything is written: the data-file
+    // query and the CREATE DATABASE statement run on a session into the
+    // source database, and any failure here returns with no backup file
+    // on disk.
+    let mut setup = connect_sqlserver(&cfg).await?;
+    let snapshot = create_snapshot(&mut setup, &database).await?;
+    drop(setup);
+    // From here the snapshot exists; the guard makes sure it is dropped
+    // again whatever happens below — the backup's outcome is captured
+    // and only returned after the drop.
+    let guard = SnapshotGuard::new(cfg.clone(), snapshot.clone());
+    let outcome = snapshot_backup_run(&cfg, &database, &snapshot, &opts, archive_path).await;
+    guard.finish().await;
+    outcome
+}
+
+/// Open the worker sessions on the snapshot database and run the shared
+/// backup body. Every failure — including opening a worker session — is
+/// returned, never unwrapped: the caller drops the snapshot afterwards
+/// either way. The manifest still records the SOURCE database; the
+/// snapshot is the mechanism, not the subject.
+async fn snapshot_backup_run(
+    cfg: &SqlServerConfig,
+    database: &str,
+    snapshot: &str,
+    opts: &BackupArgs,
+    archive_path: Option<PathBuf>,
+) -> Result<SnapshotManifest, ToolError> {
+    // The worker connections' `Database` field is the snapshot's name,
+    // so every read of the run sees the one point in time the snapshot
+    // froze; if the snapshot is gone they all fail to open and nothing
+    // is written.
+    let mut snapshot_cfg = cfg.clone();
+    snapshot_cfg.database = snapshot.to_string();
+    let mut sessions = Vec::with_capacity(opts.jobs);
+    for _ in 0..opts.jobs {
+        sessions.push(connect_sqlserver(&snapshot_cfg).await?);
+    }
+    run_backup_with_sessions(&mut sessions, opts, database, archive_path).await
 }
 
 /// Restore the description directory `desc_dir` into the live database

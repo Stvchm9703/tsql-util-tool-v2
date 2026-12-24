@@ -181,6 +181,7 @@ fn opts() -> BackupOptions {
         jobs: 1,
         chunk_rows: 0,
         split_tables: false,
+        from_db_snapshot: false,
     }
 }
 
@@ -953,6 +954,33 @@ async fn split_table_publishes_parts_in_key_order() {
     let parsed: toml::Value = toml::from_str(&raw).unwrap();
     assert_eq!(parsed["consistency"].as_str(), Some("per-range"));
     assert!(no_tmp_files(&dest), "range temp stems must be gone");
+}
+
+#[tokio::test]
+async fn db_snapshot_manifest_records_snapshot_consistency() {
+    // A run whose sessions read a database snapshot saw one point in
+    // time for every table and range: `consistency = "snapshot"` takes
+    // precedence over the per-range value, even though a table was
+    // split into key ranges.
+    let dest = scratch("snapshot_consistency");
+    let fake = split_fake(
+        "items",
+        3,
+        items_column_rows(),
+        vec![("10", 1), ("20", 2)],
+        vec![
+            ("[id] < 20", vec![item_row(1, "a"), item_row(2, "b")]),
+            ("[id] >= 20", vec![item_row(3, "c")]),
+        ],
+    );
+    let mut options = split_opts();
+    options.from_db_snapshot = true;
+    let manifest = backup_database(&mut [fake], &dest, &options).await.unwrap();
+    assert_eq!(manifest.tables[0].table, "dbo.items");
+    assert_eq!(manifest.tables[0].row_count, 3);
+    let raw = std::fs::read_to_string(dest.join("manifest.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&raw).unwrap();
+    assert_eq!(parsed["consistency"].as_str(), Some("snapshot"));
 }
 
 #[tokio::test]

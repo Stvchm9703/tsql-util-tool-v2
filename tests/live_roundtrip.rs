@@ -11,7 +11,8 @@
 
 use std::path::Path;
 
-use tsql_util_tool_v2::backup::{BackupOptions, backup_database};
+use tsql_util_tool_v2::backup::{BackupOptions, SnapshotGuard, backup_database, create_snapshot};
+use tsql_util_tool_v2::data::SnapshotManifest;
 use tsql_util_tool_v2::db::{
     DbSession, DbValue, SqlServerConfig, SqlServerSession, connect_sqlserver,
 };
@@ -432,6 +433,7 @@ async fn round_trip(src_name: &str, dst_name: &str, backup_dir: &Path) -> Result
         jobs: 1,
         chunk_rows: 0,
         split_tables: false,
+        from_db_snapshot: false,
     };
     let _ = std::fs::remove_dir_all(backup_dir);
     let manifest = backup_database(&mut src, backup_dir, &opts).await?;
@@ -565,6 +567,7 @@ async fn split_round_trip(
         jobs: 4,
         chunk_rows: 10_000,
         split_tables: true,
+        from_db_snapshot: false,
     };
     let _ = std::fs::remove_dir_all(backup_dir);
     let manifest = backup_database(&mut src, backup_dir, &opts).await?;
@@ -667,4 +670,233 @@ async fn every_type_survives_backup_and_restore() {
     let _ = std::fs::remove_dir_all(&backup_dir);
 
     outcome.expect("the every-type round trip failed");
+}
+
+// ---------------------------------------------------------------------------
+// Point-in-time backup from a database snapshot (`--db-snapshot`).
+// ---------------------------------------------------------------------------
+
+/// A fresh scratch source database holding `dbo.snap_rows` with one row,
+/// plus a session connected to it (the session `create_snapshot` needs:
+/// `sys.database_files` describes the session's own database).
+async fn snapshot_source(src_name: &str) -> Result<SqlServerSession, ToolError> {
+    let mut master = connect_sqlserver(&config_for("master")).await?;
+    master.execute_batch(&drop_database_sql(src_name)).await?;
+    master
+        .execute_batch(&format!("CREATE DATABASE [{src_name}]"))
+        .await?;
+    let mut src = connect_sqlserver(&config_for(src_name)).await?;
+    src.execute_batch(
+        "CREATE TABLE dbo.snap_rows (\
+         [id] int IDENTITY(1,1) NOT NULL PRIMARY KEY, \
+         [payload] int NOT NULL)",
+    )
+    .await?;
+    src.execute_batch("INSERT INTO dbo.snap_rows ([payload]) VALUES (1)")
+        .await?;
+    Ok(src)
+}
+
+/// The `--db-snapshot` body after the snapshot exists: one more row is
+/// written to the SOURCE, the backup reads the SNAPSHOT (exactly where
+/// `run_backup` opens its worker sessions), and the frozen state is
+/// asserted — the new row must be absent, and the manifest must record
+/// `consistency = "snapshot"`. The result is returned, so the caller
+/// drops the snapshot on failure too.
+async fn snapshot_backup_body(
+    src: &mut SqlServerSession,
+    src_name: &str,
+    snap_name: &str,
+    backup_dir: &Path,
+) -> Result<(), ToolError> {
+    // Rows written to the source AFTER the snapshot was created ...
+    src.execute_batch("INSERT INTO dbo.snap_rows ([payload]) VALUES (2)")
+        .await?;
+    let rows = src
+        .query("SELECT COUNT(*) AS n FROM dbo.snap_rows", &[])
+        .await?;
+    match rows.first().and_then(|r| r.get("n")) {
+        Some(DbValue::I64(2)) => {}
+        _ => return Err(failed("the source table does not hold the two rows")),
+    }
+    // ... must be absent from a backup that reads the snapshot.
+    let mut snap = [connect_sqlserver(&config_for(snap_name)).await?];
+    let opts = BackupOptions {
+        skip_data: false,
+        table_prefix: String::new(),
+        exclude_tables: Vec::new(),
+        emit_sql: false,
+        db_name: src_name.to_string(),
+        jobs: 1,
+        chunk_rows: 0,
+        split_tables: false,
+        from_db_snapshot: true,
+    };
+    let _ = std::fs::remove_dir_all(backup_dir);
+    let manifest = backup_database(&mut snap, backup_dir, &opts).await?;
+    if manifest.tables.len() != 1 {
+        return Err(failed("the snapshot backup did not dump exactly one table"));
+    }
+    if manifest.tables[0].row_count != 1 {
+        return Err(failed(
+            "the snapshot backup saw rows written after the snapshot was created",
+        ));
+    }
+    let raw = std::fs::read_to_string(backup_dir.join("manifest.toml"))?;
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|e| ToolError::Toml(e.to_string()))?;
+    if parsed["consistency"].as_str() != Some("snapshot") {
+        return Err(failed(
+            "the snapshot manifest does not record snapshot consistency",
+        ));
+    }
+    Ok(())
+}
+
+/// The failing `--db-snapshot` body: the destination already holds a
+/// backup, so `backup_database` refuses (the existing-backup guard)
+/// before reading anything. The result is returned, never unwrapped, so
+/// the caller can drop the snapshot afterwards exactly as `run_backup`
+/// does on a failure path.
+async fn failing_snapshot_backup(
+    src_name: &str,
+    snap_name: &str,
+    backup_dir: &Path,
+) -> Result<SnapshotManifest, ToolError> {
+    let _ = std::fs::remove_dir_all(backup_dir);
+    std::fs::create_dir_all(backup_dir.join("data"))?;
+    std::fs::write(backup_dir.join("manifest.toml"), "old manifest bytes\n")?;
+    let mut snap = [connect_sqlserver(&config_for(snap_name)).await?];
+    let opts = BackupOptions {
+        skip_data: false,
+        table_prefix: String::new(),
+        exclude_tables: Vec::new(),
+        emit_sql: false,
+        db_name: src_name.to_string(),
+        jobs: 1,
+        chunk_rows: 0,
+        split_tables: false,
+        from_db_snapshot: true,
+    };
+    backup_database(&mut snap, backup_dir, &opts).await
+}
+
+/// `sys.databases` holds no `%_bkp_%` entry: no snapshot leaked.
+async fn assert_no_snapshot_left() -> Result<(), ToolError> {
+    let mut master = connect_sqlserver(&config_for("master")).await?;
+    let rows = master
+        .query(
+            "SELECT name FROM sys.databases WHERE name LIKE N'%_bkp_%'",
+            &[],
+        )
+        .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = rows
+        .iter()
+        .filter_map(|r| match r.get("name") {
+            Some(DbValue::Text(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    Err(failed(&format!(
+        "snapshot databases were left behind: {names:?}"
+    )))
+}
+
+/// Best-effort drop of every `%_bkp_%` database left on the server (a
+/// leaked snapshot holds the source's pages). Runs after a test's
+/// outcome is fixed, so it can never mask an assertion failure.
+async fn drop_leftover_snapshots() {
+    let Ok(mut master) = connect_sqlserver(&config_for("master")).await else {
+        return;
+    };
+    let Ok(rows) = master
+        .query(
+            "SELECT name FROM sys.databases WHERE name LIKE N'%_bkp_%'",
+            &[],
+        )
+        .await
+    else {
+        return;
+    };
+    for row in rows {
+        if let Some(DbValue::Text(name)) = row.get("name") {
+            let _ = master.execute_batch(&drop_database_sql(name)).await;
+        }
+    }
+}
+
+/// `--db-snapshot`: rows inserted into the source database AFTER the
+/// snapshot was created are invisible to a backup that reads the
+/// snapshot — the run sees the one point in time the snapshot froze —
+/// and the manifest records `consistency = "snapshot"`. The scratch
+/// database and any leftover snapshot are dropped on success AND on
+/// failure.
+#[tokio::test]
+async fn db_snapshot_backup_ignores_later_writes() {
+    let pid = std::process::id();
+    let src_name = format!("tsql_snap_src_{pid}");
+    let backup_dir = std::env::temp_dir().join(format!("tsql-snap-backup-{pid}"));
+
+    // The whole run — snapshot creation, backup, snapshot drop — is one
+    // captured outcome, so an early failure still drops the snapshot.
+    let outcome = async {
+        let mut src = snapshot_source(&src_name).await?;
+        let snap_name = create_snapshot(&mut src, &src_name).await?;
+        let guard = SnapshotGuard::new(config_for(&src_name), snap_name.clone());
+        let result = snapshot_backup_body(&mut src, &src_name, &snap_name, &backup_dir).await;
+        guard.finish().await;
+        result
+    }
+    .await;
+
+    // Best-effort cleanup before the outcome is unwrapped, so a failure
+    // still leaves nothing behind on the disposable server.
+    drop_scratch_databases(&[src_name.as_str()]).await;
+    drop_leftover_snapshots().await;
+    let _ = std::fs::remove_dir_all(&backup_dir);
+
+    outcome.expect("the --db-snapshot backup failed");
+}
+
+/// `--db-snapshot` cleanup on failure: a backup that fails after the
+/// snapshot was created — the destination already holds a backup, the
+/// refusal guard — still drops the snapshot, so afterwards
+/// `sys.databases` holds no `%_bkp_%` entry. The scratch database and
+/// any leftover snapshot are dropped on success AND on failure.
+#[tokio::test]
+async fn db_snapshot_is_dropped_after_failure() {
+    let pid = std::process::id();
+    let src_name = format!("tsql_snapfail_src_{pid}");
+    let backup_dir = std::env::temp_dir().join(format!("tsql-snapfail-backup-{pid}"));
+
+    // The failing run and the drop are sequenced exactly as `run_backup`
+    // does on a failure path; the assertions run after the drop.
+    let outcome = async {
+        let mut src = snapshot_source(&src_name).await?;
+        let snap_name = create_snapshot(&mut src, &src_name).await?;
+        let guard = SnapshotGuard::new(config_for(&src_name), snap_name.clone());
+        let result = failing_snapshot_backup(&src_name, &snap_name, &backup_dir).await;
+        guard.finish().await;
+        // The snapshot must be gone although the run failed.
+        assert_no_snapshot_left().await?;
+        match result {
+            Err(e) if e.to_string().contains("already holds a backup") => Ok(()),
+            Err(e) => Err(failed(&format!(
+                "the snapshot backup failed unexpectedly: {e}"
+            ))),
+            Ok(_) => Err(failed(
+                "the backup into a destination that already holds one must fail",
+            )),
+        }
+    }
+    .await;
+
+    // Best-effort cleanup before the outcome is unwrapped.
+    drop_scratch_databases(&[src_name.as_str()]).await;
+    drop_leftover_snapshots().await;
+    let _ = std::fs::remove_dir_all(&backup_dir);
+
+    outcome.expect("the --db-snapshot failure cleanup failed");
 }

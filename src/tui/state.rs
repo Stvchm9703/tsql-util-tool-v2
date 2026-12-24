@@ -1635,6 +1635,9 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         // The TUI form has no split toggle either; TUI backups keep one
         // whole-table job per table (the CLI's `--split-tables` splits).
         split_tables: false,
+        // No snapshot toggle either; TUI backups read the live database
+        // (the CLI's `--db-snapshot` backs up from a snapshot).
+        db_snapshot: false,
     };
     Ok((
         Screen::BackupProgress { summary: None },
