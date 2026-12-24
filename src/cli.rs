@@ -191,6 +191,14 @@ enum Command {
         #[arg(long, default_value_t = crate::data::DEFAULT_CHUNK_ROWS)]
         chunk_rows: u64,
 
+        /// Split a table larger than --chunk-rows into contiguous
+        /// clustered-key ranges (read from index statistics, no table
+        /// scan), each dumped as its own job so one huge table no longer
+        /// occupies a single worker. Opt-in: the ranges are read at
+        /// different moments, so a split table is not one point in time.
+        #[arg(long)]
+        split_tables: bool,
+
         /// Only plan: read the catalog, estimate every selected table and
         /// print how it would be chunked (rows, files per table); nothing
         /// is written.
@@ -474,6 +482,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             jobs,
             archive,
             chunk_rows,
+            split_tables,
             plan_only,
         } => {
             let args = live::BackupArgs {
@@ -486,6 +495,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 jobs,
                 archive,
                 chunk_rows,
+                split_tables,
             };
             if plan_only {
                 return tokio_runtime()?.block_on(live::run_backup_plan(args));

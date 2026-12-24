@@ -86,16 +86,36 @@ pub struct BackupArgs {
     /// chunk files, `0` keeps one file per table (see
     /// [`BackupOptions::chunk_rows`]).
     pub chunk_rows: u64,
+    /// Split tables larger than `chunk_rows` into contiguous
+    /// clustered-key ranges, one job each (see
+    /// [`BackupOptions::split_tables`]); opt-in because the ranges are
+    /// read at different moments, so a split table is not one point in
+    /// time.
+    pub split_tables: bool,
 }
 
 /// Show how `backup` would chunk the data, without writing anything: read
-/// the catalog, size every selected table and print the chunk plan.
+/// the catalog, size every selected table and print the chunk plan. With
+/// `--split-tables` the number of key ranges each qualifying table would
+/// be cut into is printed too.
 pub async fn run_backup_plan(opts: BackupArgs) -> Result<(), ToolError> {
     TableFilter::new(&opts.exclude_tables)?;
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), 1).await?;
     let backup_opts = backup_options(&opts, database.clone());
     let plan = crate::backup::plan_backup(&mut sessions, &backup_opts).await?;
     crate::progress::print_chunk_plan(&format!("Backup plan · {database}"), &plan);
+    if backup_opts.split_tables {
+        // The ranges each qualifying table would be cut into, from the
+        // same statistics the run itself would use.
+        let splits =
+            crate::backup::plan_split_ranges(&mut sessions[0], &plan, &backup_opts).await?;
+        for (table, ranges, est_rows) in splits {
+            println!(
+                "{table}: {ranges} ranges (est rows {})",
+                crate::progress::fmt_int(est_rows)
+            );
+        }
+    }
     Ok(())
 }
 
@@ -108,6 +128,7 @@ fn backup_options(opts: &BackupArgs, db_name: String) -> BackupOptions {
         db_name,
         jobs: opts.jobs,
         chunk_rows: opts.chunk_rows,
+        split_tables: opts.split_tables,
     }
 }
 

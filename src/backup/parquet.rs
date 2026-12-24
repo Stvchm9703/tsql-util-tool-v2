@@ -212,6 +212,17 @@ pub(crate) fn chunk_tmp_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Temp base stem of range job `part` (1-based) of a split table: its
+/// chunk files are written as `<base>.rNNNN.partNNNNN.parquet.tmp`, so
+/// the parts of one table never collide with each other or with a
+/// whole table's own chunk temp names. The caller assembles the parts
+/// and publishes them under the table's real part names.
+pub(crate) fn range_tmp_base(base: &Path, part: usize) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".r{part:04}"));
+    PathBuf::from(os)
+}
+
 /// Stream every row of one table into one or more Parquet chunk files.
 ///
 /// Rows are consumed from `stream` in bounded batches and written as one

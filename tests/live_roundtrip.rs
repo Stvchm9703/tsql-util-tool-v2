@@ -431,6 +431,7 @@ async fn round_trip(src_name: &str, dst_name: &str, backup_dir: &Path) -> Result
         db_name: src_name.to_string(),
         jobs: 1,
         chunk_rows: 0,
+        split_tables: false,
     };
     let _ = std::fs::remove_dir_all(backup_dir);
     let manifest = backup_database(&mut src, backup_dir, &opts).await?;
@@ -486,6 +487,163 @@ async fn round_trip(src_name: &str, dst_name: &str, backup_dir: &Path) -> Result
     }
 
     Ok(())
+}
+
+/// The `--split-tables` round trip, as a `Result` so the caller can
+/// clean up the scratch databases before unwrapping the outcome.
+///
+/// The source table holds 100,000 rows when `UPDATE STATISTICS` fixes
+/// the ranges; 500 more rows with higher keys are inserted AFTER that,
+/// so the last range is stale and only its missing upper bound can
+/// capture them. The backup runs with four workers and 10,000 rows per
+/// chunk file, so the table is cut into ranges; a restore into a
+/// second scratch database must then match the source in both EXCEPT
+/// directions.
+async fn split_round_trip(
+    src_name: &str,
+    dst_name: &str,
+    backup_dir: &Path,
+) -> Result<(), ToolError> {
+    // Two empty scratch databases (drop first: a crashed earlier run may
+    // have left them behind).
+    let mut master = connect_sqlserver(&config_for("master")).await?;
+    for name in [src_name, dst_name] {
+        master.execute_batch(&drop_database_sql(name)).await?;
+    }
+    for name in [src_name, dst_name] {
+        master
+            .execute_batch(&format!("CREATE DATABASE [{name}]"))
+            .await?;
+    }
+
+    // The source table: a clustered int key (identity) plus a payload.
+    // `jobs` sessions, exactly as the run opens them.
+    let mut src: Vec<SqlServerSession> = Vec::with_capacity(4);
+    for _ in 0..4 {
+        src.push(connect_sqlserver(&config_for(src_name)).await?);
+    }
+    src[0]
+        .execute_batch(
+            "CREATE TABLE dbo.split_rows (\
+             [id] int IDENTITY(1,1) NOT NULL PRIMARY KEY, \
+             [payload] int NOT NULL)",
+        )
+        .await?;
+
+    // 100,000 rows in one set-based insert (no per-row round trips).
+    src[0]
+        .execute_batch(
+            "WITH n AS (SELECT TOP (100000) ROW_NUMBER() OVER \
+             (ORDER BY (SELECT NULL)) AS rn FROM sys.all_columns a \
+             CROSS JOIN sys.all_columns b) \
+             INSERT INTO dbo.split_rows ([payload]) SELECT rn FROM n",
+        )
+        .await?;
+
+    // The ranges are cut from the statistics HERE. The next 500 rows get
+    // higher identity keys, so only the open last range can catch them.
+    src[0]
+        .execute_batch("UPDATE STATISTICS dbo.split_rows")
+        .await?;
+    src[0]
+        .execute_batch(
+            "WITH n AS (SELECT TOP (500) ROW_NUMBER() OVER \
+             (ORDER BY (SELECT NULL)) AS rn FROM sys.all_columns a \
+             CROSS JOIN sys.all_columns b) \
+             INSERT INTO dbo.split_rows ([payload]) SELECT 500000 + rn FROM n",
+        )
+        .await?;
+
+    // Back the source up into a fresh directory: the table is far larger
+    // than one chunk file and is split into key ranges, one job each.
+    let opts = BackupOptions {
+        skip_data: false,
+        table_prefix: String::new(),
+        exclude_tables: Vec::new(),
+        emit_sql: false,
+        db_name: src_name.to_string(),
+        jobs: 4,
+        chunk_rows: 10_000,
+        split_tables: true,
+    };
+    let _ = std::fs::remove_dir_all(backup_dir);
+    let manifest = backup_database(&mut src, backup_dir, &opts).await?;
+    if manifest.tables.len() != 1 {
+        return Err(failed("the split backup did not dump exactly one table"));
+    }
+    let entry = &manifest.tables[0];
+    // The 500 rows newer than the statistics were captured by the open
+    // last range.
+    if entry.row_count != 100_500 {
+        return Err(failed(
+            "the split backup did not capture the rows newer than the statistics",
+        ));
+    }
+    if !entry.is_chunked() {
+        return Err(failed("the split backup did not publish chunked parts"));
+    }
+    // A run that split a table records per-range consistency.
+    let raw = std::fs::read_to_string(backup_dir.join("manifest.toml"))?;
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|e| ToolError::Toml(e.to_string()))?;
+    if parsed["consistency"].as_str() != Some("per-range") {
+        return Err(failed(
+            "the split manifest does not record per-range consistency",
+        ));
+    }
+
+    // Restore into the empty destination database; restore needs no
+    // change of its own (the parts list is the chunked layout).
+    let mut dst = [connect_sqlserver(&config_for(dst_name)).await?];
+    restore_descriptions(
+        &mut dst,
+        backup_dir,
+        &RestoreOptions {
+            strict: true,
+            load_data: true,
+            exclude_tables: Vec::new(),
+        },
+    )
+    .await?;
+
+    // Both EXCEPT directions over the restored copy must be empty.
+    let projection = "[id], [payload]";
+    let dst_table = format!("[{dst_name}].dbo.split_rows");
+    let lost = except_count(&mut src[0], projection, "dbo.split_rows", &dst_table).await?;
+    if lost != 0 {
+        return Err(failed(
+            "the split restore lost or changed rows of dbo.split_rows",
+        ));
+    }
+    let invented = except_count(&mut src[0], projection, &dst_table, "dbo.split_rows").await?;
+    if invented != 0 {
+        return Err(failed(
+            "the split restore changed rows or invented rows in dbo.split_rows",
+        ));
+    }
+    Ok(())
+}
+
+/// `--split-tables`: a 100,000-row table backed up with four workers and
+/// 10,000 rows per chunk file is cut into clustered-key ranges; 500 rows
+/// inserted AFTER `UPDATE STATISTICS` must still be captured by the open
+/// last range, and a restore into a second scratch database must match
+/// the source in both EXCEPT directions. The scratch databases are
+/// dropped on success AND on failure.
+#[tokio::test]
+async fn split_backup_restores_every_row() {
+    let pid = std::process::id();
+    let src_name = format!("tsql_split_src_{pid}");
+    let dst_name = format!("tsql_split_dst_{pid}");
+    let backup_dir = std::env::temp_dir().join(format!("tsql-split-backup-{pid}"));
+
+    let outcome = split_round_trip(&src_name, &dst_name, &backup_dir).await;
+
+    // Best-effort cleanup before the outcome is unwrapped, so a failure
+    // still leaves no scratch databases behind on the disposable server.
+    drop_scratch_databases(&[src_name.as_str(), dst_name.as_str()]).await;
+    let _ = std::fs::remove_dir_all(&backup_dir);
+
+    outcome.expect("the split round trip failed");
 }
 
 /// Back up a scratch database holding one row of every supported type and

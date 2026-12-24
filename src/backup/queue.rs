@@ -7,10 +7,14 @@
 //! runtime each database session gets its own OS thread
 //! ([`run_workers`]), so row decoding, Parquet encoding and SHA-256
 //! hashing run truly in parallel while the network driver stays on the
-//! main runtime. In this task every table is exactly one job
-//! (`part == 0`, no predicate); range splitting comes later.
+//! main runtime. A table is normally exactly one job (`part == 0`, no
+//! predicate); with `--split-tables` a large table becomes one job per
+//! clustered-key range (`part` 1..N, one predicate each), stashing its
+//! chunk files per part until the table's last range assembles them
+//! into the published part files.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -22,23 +26,24 @@ use crate::data::chunk_plan::chunks_for;
 use crate::db::DbSession;
 use crate::error::ToolError;
 
-use super::{TableTask, publish_chunks};
+use super::parquet::WrittenChunk;
+use super::{TableTask, publish_chunks, publish_range_chunks};
 
 /// One unit of dump work: part `part` of table `table` (the index into
 /// the task list), sized by `est_rows` so the largest jobs are pulled
-/// first. In this task every table is exactly one job with `part == 0`
-/// and no predicate.
+/// first. A whole table is one job with `part == 0` and no predicate; a
+/// split table is one job per key range (`part` 1..N, one predicate
+/// each).
 pub(crate) struct Job {
     /// Index into [`WorkerCtx::tasks`]: the table this job dumps.
     pub table: usize,
-    /// Part of a split table; always 0 while every table is one
+    /// Part of a split table (1..N over its key ranges); `0` for a
     /// whole-table job.
     pub part: usize,
     /// Estimated rows: the queue is drained largest first.
     pub est_rows: u64,
-    /// Key-range predicate of a split job; `None` while every table is
-    /// one whole-table job (range splitting arrives with T6-P5B).
-    #[allow(dead_code)] // read once range predicates exist (T6-P5B)
+    /// Key-range predicate of a split job (`[c] < b`, ...); `None` for a
+    /// whole-table job, whose streamed SQL carries no WHERE at all.
     pub predicate: Option<String>,
 }
 
@@ -49,14 +54,22 @@ pub(crate) fn order_jobs(jobs: &mut [Job]) {
 }
 
 /// Shared state of a draining queue: the next job index to hand out, the
-/// first error (fail-fast dispatch stops when it is set), and one
-/// manifest result slot per table so the manifest ends up in description
-/// order regardless of completion order.
+/// first error (fail-fast dispatch stops when it is set), one manifest
+/// result slot per table so the manifest ends up in description order
+/// regardless of completion order, and the finished chunk files of a
+/// split table's range jobs, assembled once its last range lands.
 #[derive(Debug)]
 pub(crate) struct WorkState {
     pub next: usize,
     pub first_err: Option<ToolError>,
     pub results: Vec<Option<TableSnapshot>>,
+    /// Finished chunk files of a split table's range jobs, keyed by
+    /// (table, part); drained when the table's last range job lands.
+    pub range_chunks: HashMap<(usize, usize), Vec<WrittenChunk>>,
+    /// Range jobs of each split table still outstanding. It reaches 0
+    /// only when every range succeeded — a failed job never decrements
+    /// it — and that is when the table is assembled.
+    pub range_pending: Vec<usize>,
 }
 
 /// Everything a worker needs, borrowed from the run: the tables, the
@@ -70,13 +83,74 @@ pub(crate) struct WorkerCtx<'a> {
     pub dest: &'a Path,
     /// Rows per chunk file; 0 = unlimited (one file per table).
     pub chunk_rows: u64,
+    /// Range jobs per table (0 = one whole-table job): a table is
+    /// assembled and published when its last range job lands.
+    pub range_parts: Vec<usize>,
     pub shared: Arc<Mutex<WorkState>>,
+}
+
+/// How one job ended.
+enum JobOutcome {
+    /// The table is published (whole-table job, or the last range of a
+    /// split table): its manifest entry, or the failure.
+    Done(Result<TableSnapshot, ToolError>),
+    /// A range job that is not its table's last: the chunks are stashed
+    /// in the shared state and nothing is published yet.
+    Pending,
+}
+
+/// Publish one finished job's chunk files. A whole-table job publishes
+/// directly (today's path); a range job stashes its part, and the
+/// table's LAST range — every range succeeded, since a failed job never
+/// decrements `range_pending` — assembles all parts in key order and
+/// publishes them as the table's final part files.
+fn finish_job(ctx: &WorkerCtx<'_>, job: &Job, chunks: Vec<WrittenChunk>) -> JobOutcome {
+    let index = job.table;
+    let task = &ctx.tasks[index];
+    if job.predicate.is_none() {
+        // One warning per table whose text was decoded with replacement
+        // characters: the count is rows, never occurrences, and the
+        // warning never names a value.
+        warn_lossy(&task.label, chunks.iter().map(|c| c.lossy_values).sum());
+        return JobOutcome::Done(publish_chunks(ctx.dest, task, chunks));
+    }
+    let mut g = ctx.shared.lock().expect("backup work queue");
+    g.range_chunks.insert((index, job.part), chunks);
+    g.range_pending[index] -= 1;
+    if g.range_pending[index] > 0 {
+        return JobOutcome::Pending;
+    }
+    // The table's last range: its parts in key order.
+    let parts: Vec<Vec<WrittenChunk>> = (1..=ctx.range_parts[index])
+        .map(|part| {
+            g.range_chunks
+                .remove(&(index, part))
+                .expect("every range job of the table succeeded")
+        })
+        .collect();
+    drop(g);
+    warn_lossy(
+        &task.label,
+        parts.iter().flatten().map(|c| c.lossy_values).sum(),
+    );
+    JobOutcome::Done(publish_range_chunks(ctx.dest, task, parts))
+}
+
+/// One warning per table whose text was decoded with replacement
+/// characters: the count is rows, never occurrences, and the warning
+/// never names a value.
+fn warn_lossy(label: &str, lossy: u64) {
+    if lossy > 0 {
+        crate::progress::current().warn(&format!(
+            "{label}: {lossy} value(s) contained invalid text and were replaced"
+        ));
+    }
 }
 
 /// Pull jobs until the queue is empty or a job failed: the first error
 /// stops dispatch (fail-fast), and each job's result lands in its
 /// table's own manifest slot. The table's progress bar starts when its
-/// job starts and finishes when it completes.
+/// first job starts and finishes when its last one completes.
 async fn worker<S: DbSession>(session: &mut S, ctx: &WorkerCtx<'_>) {
     loop {
         // Fail-fast: stop dispatching the moment a job failed.
@@ -95,12 +169,25 @@ async fn worker<S: DbSession>(session: &mut S, ctx: &WorkerCtx<'_>) {
         let bar = &ctx.bars[index];
         let expected_chunks = chunks_for(job.est_rows, ctx.chunk_rows).max(1);
         bar.start();
-        let base_path = ctx.dest.join(&task.base);
+        // A whole-table job writes under the table's own base stem; a
+        // range job under `<base>.rNNNN`, so parts never collide and
+        // the table is assembled from them when its last part lands.
+        let base_path = match &job.predicate {
+            Some(_) => super::parquet::range_tmp_base(&ctx.dest.join(&task.base), job.part),
+            None => ctx.dest.join(&task.base),
+        };
+        // A range job streams the task's select list narrowed by its
+        // validated predicate (the bounds were checked before they were
+        // interpolated); a whole-table job streams no WHERE at all.
+        let sql = match &job.predicate {
+            Some(predicate) => format!("{} WHERE {predicate}", task.sql),
+            None => task.sql.clone(),
+        };
         let column_names: Vec<String> = task.columns.iter().map(|c| c.name.clone()).collect();
-        // Bounded streaming is per table: at most one BATCH_ROWS buffer
-        // per in-flight table, so peak memory stays proportional to the
+        // Bounded streaming is per job: at most one BATCH_ROWS buffer
+        // per in-flight job, so peak memory stays proportional to the
         // number of workers.
-        let mut stream = session.stream_rows(&task.sql);
+        let mut stream = session.stream_rows(&sql);
         let dumped = super::parquet::write_table_parquet(
             &task.label,
             &column_names,
@@ -115,24 +202,12 @@ async fn worker<S: DbSession>(session: &mut S, ctx: &WorkerCtx<'_>) {
             &|n| bar.inc(n),
         )
         .await;
-        let outcome: Result<TableSnapshot, ToolError> = match dumped {
-            Ok(chunks) => {
-                // One warning per table whose text was decoded with
-                // replacement characters: the count is rows, never
-                // occurrences, and the warning never names a value.
-                let lossy: u64 = chunks.iter().map(|c| c.lossy_values).sum();
-                if lossy > 0 {
-                    crate::progress::current().warn(&format!(
-                        "{}: {lossy} value(s) contained invalid text and were replaced",
-                        task.label
-                    ));
-                }
-                publish_chunks(ctx.dest, task, chunks)
-            }
-            Err(e) => Err(e),
+        let outcome = match dumped {
+            Ok(chunks) => finish_job(ctx, job, chunks),
+            Err(e) => JobOutcome::Done(Err(e)),
         };
         match &outcome {
-            Ok(entry) => {
+            JobOutcome::Done(Ok(entry)) => {
                 bar.set_total(entry.row_count);
                 bar.set_chunk(
                     entry.data_files().len() as u32,
@@ -140,16 +215,19 @@ async fn worker<S: DbSession>(session: &mut S, ctx: &WorkerCtx<'_>) {
                 );
                 bar.finish();
             }
-            Err(e) => bar.fail(&e.to_string()),
+            JobOutcome::Done(Err(e)) => bar.fail(&e.to_string()),
+            // Not the table's last range: its bar keeps running.
+            JobOutcome::Pending => {}
         }
         let mut g = ctx.shared.lock().expect("backup work queue");
         match outcome {
-            Ok(entry) => g.results[index] = Some(entry),
-            Err(e) => {
+            JobOutcome::Done(Ok(entry)) => g.results[index] = Some(entry),
+            JobOutcome::Done(Err(e)) => {
                 if g.first_err.is_none() {
                     g.first_err = Some(e);
                 }
             }
+            JobOutcome::Pending => {}
         }
         if g.first_err.is_some() {
             break;

@@ -39,10 +39,11 @@ version-check SOURCE TARGET
 
 live (needs `DATABASE_CONNECTION`):
 ```
-backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--exclude-table PATTERN] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive] [--chunk-rows N] [--plan-only]
+backup -o OUTPUT [--db-name NAME] [--table-prefix PREFIX] [--exclude-table PATTERN] [--skip-data] [--emit-sql] [-j|--jobs N] [--archive] [--chunk-rows N] [--split-tables] [--plan-only]
   description tree + complete, validated Parquet snapshots; --emit-sql also exports object SQL (raw fallback with warning per object)
   --jobs: tables pulled in parallel, one connection each; --archive: pack into a verified OUTPUT.7z, then remove the directory
   --chunk-rows: plan first, then split a large table into ordered Parquet chunk files of at most N rows (default 10,000,000; 0 = one file); --plan-only prints the plan and writes nothing
+  --split-tables: opt-in; a table larger than --chunk-rows is cut into contiguous clustered-key ranges (read from index statistics, no table scan), one job each, so one huge table no longer occupies a single worker — the ranges are read at different moments, so a split table is not one point in time; use --db-snapshot (planned, next release) for one point in time
   restore of a chunked table commits one transaction per chunk file; a failure reports the committed prefix
   datasync plans inputs over 2M rows (or chunked snapshots) through a bounded-memory external sort-merge; its bundle sidecars are chunked part files tagged by role
   backup / restore / datasync draw a live rich_rust dashboard on stderr (per-table bars, chunk counters, ETA, result table) when stderr is a terminal

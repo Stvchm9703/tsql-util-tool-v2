@@ -1632,6 +1632,9 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         // unarchived (the CLI's `--archive` packs them).
         archive: false,
         chunk_rows: crate::data::DEFAULT_CHUNK_ROWS,
+        // The TUI form has no split toggle either; TUI backups keep one
+        // whole-table job per table (the CLI's `--split-tables` splits).
+        split_tables: false,
     };
     Ok((
         Screen::BackupProgress { summary: None },

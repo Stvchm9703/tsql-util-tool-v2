@@ -38,6 +38,10 @@ struct BackupFake {
     /// pause (tokio has no "time" feature) that makes parallel workers
     /// overlap in real time.
     pause_ms: u64,
+    /// Every SQL statement `stream_rows` was called with; lets tests
+    /// assert on the shape of the streamed query (no WHERE without the
+    /// split flag, range predicates with it).
+    streamed_sql: Vec<String>,
 }
 
 impl BackupFake {
@@ -52,6 +56,7 @@ impl BackupFake {
             queries: 0,
             thread_ids: Vec::new(),
             pause_ms: 0,
+            streamed_sql: Vec::new(),
         }
     }
 }
@@ -83,6 +88,7 @@ impl DbSession for BackupFake {
         sql: &'a str,
     ) -> Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>> {
         self.thread_ids.push(std::thread::current().id());
+        self.streamed_sql.push(sql.to_string());
         if self.pause_ms > 0 {
             // A blocking pause on the calling thread: on the threaded
             // worker path each session pauses on its own OS thread, so
@@ -174,6 +180,7 @@ fn opts() -> BackupOptions {
         db_name: "contract".to_string(),
         jobs: 1,
         chunk_rows: 0,
+        split_tables: false,
     }
 }
 
@@ -830,4 +837,289 @@ async fn plan_backup_without_estimates_is_still_a_plan() {
         .unwrap();
     assert_eq!(plan.tables[0].rows, None);
     assert!(!plan.fully_estimated());
+}
+
+// ---------------------------------------------------------------------------
+// Split tables (`--split-tables`: key ranges from index statistics).
+// ---------------------------------------------------------------------------
+
+/// The split-table fixture as one fake: the catalog `columns`, an
+/// estimate of `est` rows for `table`, its `id` int clustered key
+/// (statistics object 2) and the histogram `steps` (`high`, `rows`
+/// pairs). The data streams come per test, matched by the range
+/// predicate of the streamed SQL.
+fn split_fake(
+    table: &str,
+    est: i64,
+    columns: Vec<DbRow>,
+    steps: Vec<(&str, i64)>,
+    streams: Vec<(&'static str, Vec<FakeItem>)>,
+) -> BackupFake {
+    let hist: Vec<DbRow> = steps
+        .into_iter()
+        .map(|(high, rows)| row(&[("high", text(high)), ("rows", int(rows))]))
+        .collect();
+    BackupFake::new(
+        vec![
+            (
+                "dm_db_partition_stats",
+                vec![row(&[
+                    ("schema_name", text("dbo")),
+                    ("table_name", text(table)),
+                    ("est_rows", int(est)),
+                ])],
+            ),
+            (
+                "split-key",
+                vec![row(&[
+                    ("column_name", text("id")),
+                    ("type_name", text("int")),
+                    ("stats_id", int(2)),
+                ])],
+            ),
+            ("split-hist", hist),
+            ("computed_definition", columns),
+        ],
+        streams,
+    )
+}
+
+/// Split-on options for the fixtures: two workers, two rows per chunk
+/// file, splitting enabled. One fake session still dumps the ranges one
+/// after another; only the option count matters for the split decision.
+fn split_opts() -> BackupOptions {
+    let mut options = opts();
+    options.jobs = 2;
+    options.chunk_rows = 2;
+    options.split_tables = true;
+    options
+}
+
+/// One `(id, name)` row of a range stream.
+fn item_row(id: i64, name: &str) -> FakeItem {
+    FakeItem::Row(row(&[("id", int(id)), ("name", text(name))]))
+}
+
+/// No `*.tmp` file survives under `data/`.
+fn no_tmp_files(dest: &std::path::Path) -> bool {
+    std::fs::read_dir(dest.join("data"))
+        .unwrap()
+        .all(|e| e.unwrap().path().extension().is_none_or(|x| x != "tmp"))
+}
+
+#[tokio::test]
+async fn split_table_publishes_parts_in_key_order() {
+    let dest = scratch("split_key_order");
+    // The estimate (3) exceeds the chunk rows (2) and the histogram
+    // crosses the target once, so the table is cut into two ranges at
+    // key 20: `[id] < 20` (2 rows) and `[id] >= 20` (1 row).
+    let fake = split_fake(
+        "items",
+        3,
+        items_column_rows(),
+        vec![("10", 1), ("20", 2)],
+        vec![
+            ("[id] < 20", vec![item_row(1, "a"), item_row(2, "b")]),
+            ("[id] >= 20", vec![item_row(3, "c")]),
+        ],
+    );
+    let manifest = backup_database(&mut [fake], &dest, &split_opts())
+        .await
+        .unwrap();
+    let entry = &manifest.tables[0];
+    assert_eq!(entry.table, "dbo.items");
+    assert_eq!(entry.row_count, 3);
+    assert!(entry.is_chunked());
+    let files = entry.data_files();
+    assert_eq!(
+        files.iter().map(|f| f.row_count).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert_eq!(files[0].path, "data/dbo.items.part00001.parquet");
+    assert_eq!(files[1].path, "data/dbo.items.part00002.parquet");
+    assert_eq!(entry.path, files[0].path);
+    for f in &files {
+        assert!(dest.join(&f.path).is_file(), "{} must exist", f.path);
+    }
+    assert!(!dest.join("data/dbo.items.parquet").exists());
+    assert_eq!(
+        entry.sha256,
+        tsql_util_tool_v2::data::combined_digest(&files)
+    );
+    // Rows read back in key order, straight across the range parts.
+    assert_eq!(read_items(&dest, entry), vec![1, 2, 3]);
+    // A run that split a table records per-range consistency.
+    let raw = std::fs::read_to_string(dest.join("manifest.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&raw).unwrap();
+    assert_eq!(parsed["consistency"].as_str(), Some("per-range"));
+    assert!(no_tmp_files(&dest), "range temp stems must be gone");
+}
+
+#[tokio::test]
+async fn empty_range_publishes_no_part() {
+    let dest = scratch("split_empty_range");
+    // The histogram crosses the target at 10 and 20: three ranges, the
+    // middle one coming back empty.
+    let fake = split_fake(
+        "items",
+        3,
+        items_column_rows(),
+        vec![("10", 2), ("20", 2)],
+        vec![
+            ("[id] < 10", vec![item_row(1, "a")]),
+            ("[id] >= 10 AND [id] < 20", Vec::new()),
+            ("[id] >= 20", vec![item_row(20, "c")]),
+        ],
+    );
+    let manifest = backup_database(&mut [fake], &dest, &split_opts())
+        .await
+        .unwrap();
+    let entry = &manifest.tables[0];
+    assert_eq!(entry.row_count, 2);
+    let files = entry.data_files();
+    assert_eq!(
+        files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        [
+            "data/dbo.items.part00001.parquet",
+            "data/dbo.items.part00002.parquet"
+        ]
+    );
+    assert_eq!(
+        files.iter().map(|f| f.row_count).collect::<Vec<_>>(),
+        vec![1, 1]
+    );
+    for f in &files {
+        assert!(dest.join(&f.path).is_file(), "{} must exist", f.path);
+    }
+    // The empty range's temp file is gone: no *.tmp survives anywhere.
+    assert!(no_tmp_files(&dest));
+    assert_eq!(read_items(&dest, entry), vec![1, 20]);
+}
+
+#[tokio::test]
+async fn all_ranges_empty_publishes_one_empty_file() {
+    let dest = scratch("split_all_empty");
+    // Three ranges, every one empty: exactly one (empty) data file is
+    // published, in the single-file layout.
+    let fake = split_fake(
+        "items",
+        3,
+        items_column_rows(),
+        vec![("10", 2), ("20", 2)],
+        vec![
+            ("[id] < 10", Vec::new()),
+            ("[id] >= 10 AND [id] < 20", Vec::new()),
+            ("[id] >= 20", Vec::new()),
+        ],
+    );
+    let manifest = backup_database(&mut [fake], &dest, &split_opts())
+        .await
+        .unwrap();
+    let entry = &manifest.tables[0];
+    assert_eq!(entry.row_count, 0);
+    assert!(!entry.is_chunked());
+    assert!(entry.files.is_empty());
+    assert_eq!(entry.path, "data/dbo.items.parquet");
+    assert!(dest.join("data/dbo.items.parquet").is_file());
+    assert!(!dest.join("data/dbo.items.part00001.parquet").exists());
+    assert!(no_tmp_files(&dest));
+}
+
+#[tokio::test]
+async fn column_null_in_one_range_restores() {
+    let dest = scratch("split_null_column");
+    // `dbo.spread` (int id, nullable int val): the first range holds
+    // integers, the second only NULLs, so the parts fix different
+    // Parquet storage kinds for `val` — the all-NULL part stores it as
+    // nullable UTF-8 — and both must read back with their values intact.
+    let columns = vec![
+        col_row("dbo", "spread", "id", "int", 4, 10, 0, false, true, None),
+        col_row("dbo", "spread", "val", "int", 4, 10, 0, true, false, None),
+    ];
+    let fake = split_fake(
+        "spread",
+        4,
+        columns,
+        // The estimate (4) exceeds the chunk rows (2) and the histogram
+        // crosses once at key 20: two ranges.
+        vec![("10", 1), ("20", 3)],
+        vec![
+            (
+                "[id] < 20",
+                vec![
+                    FakeItem::Row(row(&[("id", int(1)), ("val", int(10))])),
+                    FakeItem::Row(row(&[("id", int(2)), ("val", int(20))])),
+                ],
+            ),
+            (
+                "[id] >= 20",
+                vec![
+                    FakeItem::Row(row(&[("id", int(3)), ("val", null())])),
+                    FakeItem::Row(row(&[("id", int(4)), ("val", null())])),
+                ],
+            ),
+        ],
+    );
+    let manifest = backup_database(&mut [fake], &dest, &split_opts())
+        .await
+        .unwrap();
+    let entry = &manifest.tables[0];
+    assert_eq!(entry.table, "dbo.spread");
+    assert_eq!(entry.row_count, 4);
+
+    use tsql_util_tool_v2::data::{TypedValue, open_table_rows};
+    let rows: Vec<(i64, Option<i64>)> = open_table_rows(&dest, entry)
+        .unwrap()
+        .map(|r| {
+            let r = r.unwrap();
+            let id = match r.get("id") {
+                Some(TypedValue::Int(n)) => *n,
+                other => panic!("unexpected id cell {other:?}"),
+            };
+            let val = match r.get("val") {
+                Some(TypedValue::Int(n)) => Some(*n),
+                Some(TypedValue::Null) | None => None,
+                other => panic!("unexpected val cell {other:?}"),
+            };
+            (id, val)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(1, Some(10)), (2, Some(20)), (3, None), (4, None)]
+    );
+}
+
+#[tokio::test]
+async fn no_split_without_the_flag() {
+    let dest = scratch("no_split_flag");
+    // The same fixture as the split tests, but the flag is off: one
+    // whole-table job whose stream carries no WHERE.
+    let mut sessions = [split_fake(
+        "items",
+        3,
+        items_column_rows(),
+        vec![("10", 1), ("20", 2)],
+        vec![("[dbo].[items]", item_rows(3))],
+    )];
+    let mut options = split_opts();
+    options.split_tables = false;
+    let manifest = backup_database(&mut sessions, &dest, &options)
+        .await
+        .unwrap();
+    assert_eq!(manifest.tables[0].table, "dbo.items");
+    assert_eq!(manifest.tables[0].row_count, 3);
+    assert_eq!(sessions[0].streamed_sql.len(), 1, "one whole-table stream");
+    assert!(
+        sessions[0]
+            .streamed_sql
+            .iter()
+            .all(|sql| !sql.contains("WHERE")),
+        "no range predicate without the flag: {:?}",
+        sessions[0].streamed_sql
+    );
+    // Nothing was split, so the manifest keeps per-table consistency.
+    let raw = std::fs::read_to_string(dest.join("manifest.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&raw).unwrap();
+    assert_eq!(parsed["consistency"].as_str(), Some("per-table"));
 }

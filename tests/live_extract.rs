@@ -382,11 +382,9 @@ mod live {
             db_name: cfg.database.clone(),
             jobs: 2,
             chunk_rows: tsql_util_tool_v2::data::DEFAULT_CHUNK_ROWS,
+            split_tables: false,
         };
-        let dest = std::env::temp_dir().join(format!(
-            "tsql-live-plan-{}",
-            std::process::id()
-        ));
+        let dest = std::env::temp_dir().join(format!("tsql-live-plan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
 
         let mut plan_session: SqlServerSession = connect_sqlserver(&cfg).await.unwrap();

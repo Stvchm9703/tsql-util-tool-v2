@@ -4,6 +4,7 @@
 mod extract;
 mod parquet;
 mod queue;
+mod split;
 
 use std::fs;
 use std::path::Path;
@@ -51,6 +52,12 @@ pub struct BackupOptions {
     /// writes one file per table regardless of size. See
     /// [`DEFAULT_CHUNK_ROWS`].
     pub chunk_rows: u64,
+    /// Split a table whose estimate exceeds `chunk_rows` into contiguous
+    /// clustered-key ranges read from the index statistics (no table
+    /// scan), one job each, so one huge table no longer occupies a
+    /// single worker. Opt-in: the ranges are read at different moments,
+    /// so a split table is not one point in time.
+    pub split_tables: bool,
 }
 
 impl BackupOptions {
@@ -155,6 +162,31 @@ async fn build_plan<S: DbSession>(
     )
 }
 
+/// The `--split-tables` view of a planned backup: `(table, ranges,
+/// est_rows)` for every table that would be cut into two or more
+/// clustered-key ranges. Powers `backup --plan-only` with
+/// `--split-tables`; the run itself re-derives the same ranges.
+pub async fn plan_split_ranges<S: DbSession>(
+    session: &mut S,
+    plan: &ChunkPlan,
+    opts: &BackupOptions,
+) -> Result<Vec<(String, usize, u64)>, ToolError> {
+    let predicates = split::split_predicates(session, plan, opts).await?;
+    Ok(plan
+        .tables
+        .iter()
+        .zip(&predicates)
+        .filter(|(_, predicates)| predicates.len() >= 2)
+        .map(|(table, predicates)| {
+            (
+                table.table.clone(),
+                predicates.len(),
+                table.rows.unwrap_or(0),
+            )
+        })
+        .collect())
+}
+
 /// Back up the live database behind `sessions[0]` (the catalog session)
 /// into `dest`; `sessions.len()` equals [`BackupOptions::jobs`].
 ///
@@ -162,7 +194,13 @@ async fn build_plan<S: DbSession>(
 /// is streamed a chunk plan is made ([`plan_backup`]): estimated rows per
 /// table give the progress totals, and with [`BackupOptions::chunk_rows`]
 /// set a table larger than that is split into ordered chunk files, each
-/// validated on its own and listed under the table's manifest entry. Unless
+/// validated on its own and listed under the table's manifest entry. With
+/// [`BackupOptions::split_tables`] a table whose estimate exceeds
+/// `chunk_rows` is additionally cut into contiguous clustered-key ranges
+/// read from its index statistics (no table scan), one job per range,
+/// assembled and published as the table's parts when its last range
+/// lands — the file names and the manifest entry keep the chunked shape,
+/// so restore reads a split table without any change of its own. Unless
 /// [`BackupOptions::skip_data`] is set, every selected table is then
 /// streamed to `<dest>/data/<schema>.<table>.parquet` through a temp
 /// file, validated (row count + SHA-256), renamed into place, and
@@ -189,7 +227,10 @@ async fn build_plan<S: DbSession>(
 /// NOTE: parallel connections do not give one point-in-time snapshot;
 /// neither did the sequential backup (no snapshot transaction is
 /// taken). The guarantee is unchanged, and the manifest records
-/// `consistency = "per-table"`.
+/// `consistency = "per-table"` — or `"per-range"` when
+/// [`BackupOptions::split_tables`] cut any table into key ranges, which
+/// are read at different moments (one `--db-snapshot` is the planned
+/// remedy).
 pub async fn backup_database<S: DbSession>(
     sessions: &mut [S],
     dest: &Path,
@@ -260,32 +301,72 @@ pub async fn backup_database<S: DbSession>(
     // has real totals and each table knows its expected chunk count.
     let plan = build_plan(&mut *catalog, &tasks, opts.chunk_rows).await;
 
+    // `--split-tables`: a table larger than `chunk_rows` is cut into
+    // contiguous clustered-key ranges from its index statistics, one
+    // job each, so one huge table no longer occupies a single worker.
+    // Tables that do not qualify (flag off, one worker, no `chunk_rows`,
+    // estimate within the limit, no supported key, histogram too small)
+    // stay one whole-table job whose stream carries no WHERE.
+    let predicates = if opts.split_tables {
+        split::split_predicates(&mut *catalog, &plan, opts).await?
+    } else {
+        vec![Vec::new(); tasks.len()]
+    };
+    let any_split = predicates.iter().any(|p| p.len() >= 2);
+
+    // The plan becomes the central job queue, ordered
+    // largest-estimate-first so a big table never waits behind many
+    // small ones: one job per table, or one job per key range of a
+    // split table (part 1..N, the estimate apportioned evenly — only
+    // ordering and progress totals read it). A job's result still lands
+    // in its table's own slot, so the manifest stays identical to a
+    // sequential run.
+    let mut jobs: Vec<Job> = Vec::new();
+    for (i, t) in plan.tables.iter().enumerate() {
+        let table_predicates = predicates.get(i).cloned().unwrap_or_default();
+        if table_predicates.len() >= 2 {
+            let est = t
+                .rows
+                .unwrap_or(0)
+                .div_ceil(table_predicates.len() as u64)
+                .max(1);
+            for (part, predicate) in table_predicates.iter().enumerate() {
+                jobs.push(Job {
+                    table: i,
+                    part: part + 1,
+                    est_rows: est,
+                    predicate: Some(predicate.clone()),
+                });
+            }
+        } else {
+            jobs.push(Job {
+                table: i,
+                part: 0,
+                est_rows: t.rows.unwrap_or(0),
+                predicate: None,
+            });
+        }
+    }
+    order_jobs(&mut jobs);
+    // Range jobs per table: a split table is assembled and published
+    // when its last range job lands (see `queue::finish_job`).
+    let mut range_parts = vec![0usize; tasks.len()];
+    for job in &jobs {
+        if job.predicate.is_some() {
+            range_parts[job.table] += 1;
+        }
+    }
+
     let shared = Arc::new(Mutex::new(WorkState {
         next: 0,
         first_err: None,
         results: vec![None; tasks.len()],
+        range_chunks: HashMap::new(),
+        range_pending: range_parts.clone(),
     }));
 
-    // The plan becomes the central job queue: one job per table here
-    // (part 0, no predicate; range splitting comes later), ordered
-    // largest-estimate-first so a big table never waits behind many
-    // small ones. A job's result still lands in its table's own slot,
-    // so the manifest stays identical to a sequential run.
-    let mut jobs: Vec<Job> = plan
-        .tables
-        .iter()
-        .enumerate()
-        .map(|(i, t)| Job {
-            table: i,
-            part: 0,
-            est_rows: t.rows.unwrap_or(0),
-            predicate: None,
-        })
-        .collect();
-    order_jobs(&mut jobs);
-
-    // A table's bar starts when its (single) job starts and finishes
-    // when it completes; the stage sums them.
+    // A table's bar starts when its first job starts and finishes when
+    // its last one completes; the stage sums them.
     let stage = progress.stage("Dumping table data", "rows");
     let bars: Vec<crate::progress::Task> = plan
         .tables
@@ -298,6 +379,7 @@ pub async fn backup_database<S: DbSession>(
         bars: &bars,
         dest,
         chunk_rows: opts.chunk_rows,
+        range_parts,
         shared: Arc::clone(&shared),
     };
     // Concurrency model: one worker per session drains the queue (see
@@ -348,7 +430,7 @@ pub async fn backup_database<S: DbSession>(
         .map(|slot| slot.expect("every pulled table completed"))
         .collect();
 
-    write_manifest(dest, &manifest)?;
+    write_manifest(dest, &manifest, any_split)?;
     Ok(manifest)
 }
 
@@ -406,6 +488,47 @@ fn publish_chunks(
     })
 }
 
+/// Assemble a split table's finished range jobs into its published
+/// parts: the chunk files of all ranges in key order, zero-row files
+/// dropped (exactly one kept when every range came back empty), then
+/// the same publish contract as [`publish_chunks`] — sync each temp
+/// file before it takes its final name, renumber the survivors
+/// sequentially as `<base>.partNNNNN.parquet` (single-file layout when
+/// one chunk survives) and fold the table digest from the file digests.
+fn publish_range_chunks(
+    dest: &Path,
+    task: &TableTask,
+    parts: Vec<Vec<parquet::WrittenChunk>>,
+) -> Result<TableSnapshot, ToolError> {
+    let all: Vec<parquet::WrittenChunk> = parts.into_iter().flatten().collect();
+    // Drop the empty files (a zero-row range leaves exactly one); keep a
+    // single empty chunk when every range came back empty, so the table
+    // still publishes one (empty) data file.
+    let mut chunks: Vec<parquet::WrittenChunk> = Vec::with_capacity(all.len());
+    let mut one_empty: Option<parquet::WrittenChunk> = None;
+    for chunk in all {
+        if chunk.rows > 0 {
+            chunks.push(chunk);
+        } else {
+            // Hold one empty chunk as the all-empty fallback; every
+            // further empty file goes now.
+            let dropped = one_empty.replace(chunk);
+            if let Some(dropped) = dropped {
+                let _ = fs::remove_file(&dropped.tmp_path);
+            }
+        }
+    }
+    match one_empty {
+        // Every range was empty: publish exactly one empty file.
+        Some(only) if chunks.is_empty() => chunks.push(only),
+        Some(unused) => {
+            let _ = fs::remove_file(&unused.tmp_path);
+        }
+        None => {}
+    }
+    publish_chunks(dest, task, chunks)
+}
+
 /// Remove every temp file of a failed run: `data/*.tmp` plus a stale
 /// manifest temp. Never panics on missing directories.
 fn remove_tmp_files(dest: &Path) {
@@ -430,9 +553,18 @@ pub(crate) fn sync_file(path: &Path) -> Result<(), ToolError> {
 }
 
 /// Write `manifest.toml` atomically: content to a temp file, then rename.
-fn write_manifest(dest: &Path, manifest: &SnapshotManifest) -> Result<(), ToolError> {
-    /// Serialized manifest document; `consistency` records that tables were
-    /// dumped per-table, not inside one snapshot transaction.
+/// `any_split` records whether any table was dumped in clustered-key
+/// ranges this run: the manifest's `consistency` is then `per-range`
+/// (the ranges were read at different moments), else `per-table` —
+/// neither is one point-in-time snapshot.
+fn write_manifest(
+    dest: &Path,
+    manifest: &SnapshotManifest,
+    any_split: bool,
+) -> Result<(), ToolError> {
+    /// Serialized manifest document; `consistency` records how table data
+    /// was read: per-table (one job per table) or per-range (a split
+    /// table's key ranges, read at different moments).
     #[derive(Serialize)]
     struct ManifestDoc {
         snapshot_format_version: u32,
@@ -446,7 +578,7 @@ fn write_manifest(dest: &Path, manifest: &SnapshotManifest) -> Result<(), ToolEr
         snapshot_format_version: manifest.snapshot_format_version,
         engine: manifest.engine.clone(),
         dialect: manifest.dialect.clone(),
-        consistency: "per-table".to_string(),
+        consistency: if any_split { "per-range" } else { "per-table" }.to_string(),
         tables: manifest.tables.clone(),
     };
     let text = toml::to_string(&doc).map_err(|e| ToolError::Toml(e.to_string()))?;
