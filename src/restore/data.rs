@@ -339,22 +339,34 @@ async fn load_one<S: DbSession>(
         .await?;
     if item.identity {
         session
-            .execute(&format!("SET IDENTITY_INSERT {table_sql} ON"), &[])
+            .execute_batch(&format!("SET IDENTITY_INSERT {table_sql} ON"))
             .await?;
     }
     let mut committed: u64 = 0;
     let loaded: Result<u64, ToolError> = if files.len() > 1 {
-        load_committed_per_chunk(session, desc_dir, item, &table_sql, &files, bar, &mut committed)
-            .await
+        load_committed_per_chunk(
+            session,
+            desc_dir,
+            item,
+            &table_sql,
+            &files,
+            bar,
+            &mut committed,
+        )
+        .await
     } else {
-        load_single_transaction(session, desc_dir, item, &table_sql, bar)
-            .await
+        load_single_transaction(session, desc_dir, item, &table_sql, bar).await
     };
     if !item.identity {
         return loaded;
     }
     // OFF also on failure; a failed load error wins over a failed OFF.
-    match (loaded, session.execute(&format!("SET IDENTITY_INSERT {table_sql} OFF"), &[]).await) {
+    match (
+        loaded,
+        session
+            .execute_batch(&format!("SET IDENTITY_INSERT {table_sql} OFF"))
+            .await,
+    ) {
         (Ok(total), Ok(_)) => Ok(total),
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
@@ -442,12 +454,7 @@ fn file_entry(item: &LoadItem, file: &crate::data::manifest::DataFile) -> TableS
 
 /// Error for a chunk that failed after earlier chunks had already been
 /// committed. Never row values: counts and the underlying reason only.
-fn partial_failure(
-    index: usize,
-    chunks: u32,
-    committed_rows: u64,
-    cause: ToolError,
-) -> ToolError {
+fn partial_failure(index: usize, chunks: u32, committed_rows: u64, cause: ToolError) -> ToolError {
     let chunk_no = index + 1;
     ToolError::Db(format!(
         "chunk {chunk_no}/{chunks} failed and was rolled back; {committed_rows} row(s) in earlier          committed chunk(s) are already loaded (the table is partially loaded): {cause}"

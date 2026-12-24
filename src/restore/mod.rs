@@ -23,8 +23,8 @@ use crate::sql::batch::split_go_batches;
 
 mod data;
 
-pub use data::DataLoadReport;
 use crate::table_filter::TableFilter;
+pub use data::DataLoadReport;
 use data::{load_table_data, read_snapshot_manifest};
 
 /// Result of a restore run.
@@ -182,7 +182,7 @@ pub async fn restore_descriptions<S: DbSession>(
 async fn run_ddl(session: &mut impl DbSession, ddl: &str) -> Result<(), ToolError> {
     for batch in split_go_batches(ddl)? {
         if !batch.sql.is_empty() {
-            session.execute(&batch.sql, &[]).await?;
+            session.execute_batch(&batch.sql).await?;
         }
     }
     Ok(())

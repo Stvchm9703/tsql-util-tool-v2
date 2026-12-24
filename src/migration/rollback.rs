@@ -36,8 +36,8 @@ use crate::migration::repository::legacy_up_checksum;
 use crate::migration::runner::{
     AttemptReport, Counts, MigrationFailure, READ_BATCH_ROWS, acquire_applock, bundle_version,
     cell_value, error_category, format_run_id, format_timestamp, open_reader, read_manifest,
-    sidecar_columns, sidecar_paths, split_statements, stage_rows, truncate, unix_now, validate_name,
-    verify_bundle,
+    sidecar_columns, sidecar_paths, split_statements, stage_rows, truncate, unix_now,
+    validate_name, verify_bundle,
 };
 
 /// Reversibility of this bundle's down, derived from the bundle contents
@@ -189,7 +189,7 @@ async fn run_down(
             ));
         };
         session
-            .execute(ddl, &[])
+            .execute_batch(ddl)
             .await
             .map_err(|source| ("stage".to_string(), source))?;
         let paths = sidecar_paths(&plan.data_dir, &plan.manifest, BundleRole::Before)
@@ -527,9 +527,8 @@ fn collect_inserted_keys(
     for path in sidecar_paths(data_dir, manifest, BundleRole::Upserts)? {
         let mut reader = open_reader(&path, READ_BATCH_ROWS)?;
         for batch in reader.by_ref() {
-            let batch: RecordBatch = batch.map_err(|e| {
-                ToolError::Validation(format!("upserts sidecar read failed: {e}"))
-            })?;
+            let batch: RecordBatch = batch
+                .map_err(|e| ToolError::Validation(format!("upserts sidecar read failed: {e}")))?;
             for row in 0..batch.num_rows() {
                 if !before_keys.contains(&key_token(&batch, &indexes, row)?) {
                     let values = indexes

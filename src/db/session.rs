@@ -184,6 +184,11 @@ pub trait DbSession: Send {
     async fn begin(&mut self) -> Result<(), ToolError>;
     /// Execute a write statement with bound parameters; returns affected rows.
     async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, ToolError>;
+    /// Run a statement that must outlive the call: transaction control, SET
+    /// options, temp-table DDL, and whole script batches. No parameters.
+    async fn execute_batch(&mut self, sql: &str) -> Result<(), ToolError> {
+        self.execute(sql, &[]).await.map(|_| ())
+    }
     /// Run a query with bound parameters; returns all rows.
     async fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, ToolError>;
     /// Commit the active transaction.
@@ -566,10 +571,10 @@ impl DbSession for SqlServerSession {
         if self.in_transaction {
             return Err(ToolError::Db("transaction already active".into()));
         }
-        self.client
-            .execute("BEGIN TRANSACTION", &[])
-            .await
-            .map_err(db_err)?;
+        // A plain batch: through sp_executesql, BEGIN TRANSACTION raises
+        // error 266 and leaves the transaction dangling on the session.
+        self.execute_batch("SET XACT_ABORT ON; BEGIN TRANSACTION")
+            .await?;
         self.in_transaction = true;
         Ok(())
     }
@@ -580,6 +585,16 @@ impl DbSession for SqlServerSession {
         let refs: Vec<&dyn ToSql> = bound.iter().map(|p| p as &dyn ToSql).collect();
         let result = self.client.execute(sql, &refs).await.map_err(db_err)?;
         Ok(result.rows_affected().iter().sum())
+    }
+
+    async fn execute_batch(&mut self, sql: &str) -> Result<(), ToolError> {
+        self.reject_if_compatibility_too_low()?;
+        // A plain Batch request, not sp_executesql: session state (temp
+        // tables, SET options, the transaction) must outlive the call. Every
+        // result set is drained so trailing error tokens surface as Err.
+        let stream = self.client.simple_query(sql).await.map_err(db_err)?;
+        let _ = stream.into_results().await.map_err(db_err)?;
+        Ok(())
     }
 
     async fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, ToolError> {
@@ -602,10 +617,7 @@ impl DbSession for SqlServerSession {
         if !self.in_transaction {
             return Err(ToolError::Db("no active transaction".into()));
         }
-        self.client
-            .execute("COMMIT TRANSACTION", &[])
-            .await
-            .map_err(db_err)?;
+        self.execute_batch("COMMIT TRANSACTION").await?;
         self.in_transaction = false;
         Ok(())
     }
@@ -614,12 +626,13 @@ impl DbSession for SqlServerSession {
         if !self.in_transaction {
             return Err(ToolError::Db("no active transaction".into()));
         }
-        self.client
-            .execute("ROLLBACK TRANSACTION", &[])
-            .await
-            .map_err(db_err)?;
+        // Guarded by @@TRANCOUNT so a batch-level rollback cannot error; the
+        // session no longer holds a transaction whatever the outcome.
+        let result = self
+            .execute_batch("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+            .await;
         self.in_transaction = false;
-        Ok(())
+        result
     }
 
     fn stream_rows<'a>(

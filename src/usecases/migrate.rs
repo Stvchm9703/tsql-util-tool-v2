@@ -19,12 +19,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::table_filter::TableFilter;
 use crate::data::legacy_csv::convert_legacy_csv;
 use crate::data::manifest::TableSnapshot;
 use crate::data::plan::{TablePolicy, plan_data_change_with_progress};
-use crate::data::stream_plan::write_bundle_streaming;
 use crate::data::snapshot::validate_snapshot;
+use crate::data::stream_plan::write_bundle_streaming;
 use crate::db::DbSession;
 use crate::description::{Engine, TableDescription};
 use crate::error::ToolError;
@@ -45,6 +44,7 @@ use crate::migration::{
     MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta, RollbackKind, write_bundle,
 };
 use crate::sql::split_go_batches;
+use crate::table_filter::TableFilter;
 use crate::usecases::live::{connection_configured, session_from_env};
 use crate::usecases::offline::diff_to_sql;
 
@@ -583,7 +583,7 @@ async fn execute_schema_script(
     let result = async {
         for batch in split_go_batches(&text)? {
             if !batch.sql.trim().is_empty() {
-                session.execute(&batch.sql, &[]).await?;
+                session.execute_batch(&batch.sql).await?;
             }
         }
         Ok::<(), ToolError>(())
@@ -792,11 +792,13 @@ pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
             let complete_parquet = |e: &TableSnapshot| {
                 matches!(
                     (e.mode, e.format),
-                    (crate::data::SnapshotMode::Complete, crate::data::SnapshotFormat::Parquet)
+                    (
+                        crate::data::SnapshotMode::Complete,
+                        crate::data::SnapshotFormat::Parquet
+                    )
                 )
             };
-            let streamable = complete_parquet(entry)
-                && before_entry.map_or(true, complete_parquet);
+            let streamable = complete_parquet(entry) && before_entry.map_or(true, complete_parquet);
             let stream = streamable
                 && (rows > IN_MEMORY_PLAN_MAX_ROWS
                     || entry.is_chunked()

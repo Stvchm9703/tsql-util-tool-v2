@@ -18,6 +18,7 @@ use tsql_util_tool_v2::data::snapshot::{TypedRow, TypedValue};
 use tsql_util_tool_v2::db::{DbRow, DbSession, DbValue};
 use tsql_util_tool_v2::description::Engine;
 use tsql_util_tool_v2::error::ToolError;
+use tsql_util_tool_v2::migration::runner::{apply_schema_down, apply_schema_up};
 use tsql_util_tool_v2::migration::{
     AttemptReport, Counts, MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta,
     RollbackKind, apply_up, read_migration, write_bundle,
@@ -66,6 +67,8 @@ struct DbModel {
 struct FakeSession {
     /// Every attempted call, in order: (sql, bound params).
     calls: Vec<(String, Vec<DbValue>)>,
+    /// SQL text of every `query` call, in order (query-vs-execute evidence).
+    queried: Vec<String>,
     /// When set, the call with this 0-based index fails.
     fail_at: Option<usize>,
     /// Committed state.
@@ -80,6 +83,7 @@ impl FakeSession {
     fn new(model: DbModel) -> Self {
         Self {
             calls: Vec::new(),
+            queried: Vec::new(),
             fail_at: None,
             committed: model,
             pending: None,
@@ -207,17 +211,30 @@ fn live_row_matches(row: &RowMap, keys: &[String], key_values: &[DbValue]) -> bo
 
 impl DbSession for FakeSession {
     async fn begin(&mut self) -> Result<(), ToolError> {
-        self.record("BEGIN TRANSACTION", &[])?;
-        if self.pending.is_some() {
-            return Err(ToolError::Db("transaction already active".into()));
-        }
-        self.pending = Some(self.committed.clone());
-        Ok(())
+        // Mirrors the live session: transaction control is one plain batch.
+        self.execute_batch("SET XACT_ABORT ON; BEGIN TRANSACTION")
+            .await
     }
 
     async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, ToolError> {
         self.record(sql, params)?;
         let upper = sql.to_ascii_uppercase();
+
+        if sql.contains("SET XACT_ABORT ON") && sql.contains("BEGIN TRANSACTION") {
+            // Transaction control as one plain batch, the way the live
+            // session sends it.
+            if self.pending.is_some() {
+                return Err(ToolError::Db("transaction already active".into()));
+            }
+            self.pending = Some(self.committed.clone());
+            return Ok(0);
+        }
+
+        if sql.starts_with("IF @@TRANCOUNT <> 1 THROW 51000") {
+            // The schema runner's boundary guard: the fake keeps the
+            // transaction the runner opened.
+            return Ok(0);
+        }
 
         if upper.starts_with("CREATE TABLE #STAGE_") {
             let name = sql["CREATE TABLE ".len()..]
@@ -396,11 +413,35 @@ impl DbSession for FakeSession {
             return Err(ToolError::Db(format!("fake: unhandled update: {sql}")));
         }
 
+        if upper.starts_with("DELETE FROM ") {
+            // Tracker-row removal after a successful down; data rows are
+            // never DELETE targets.
+            let rest = &sql["DELETE FROM ".len()..];
+            let table = rest.split(" WHERE ").next().unwrap_or_default().trim();
+            if table != "dbo.__migrations" {
+                return Err(ToolError::Db(format!(
+                    "fake: unexpected DELETE target {table}"
+                )));
+            }
+            let version = text_of(&params[0]);
+            let model = self.active_model();
+            let before = model.applied.len();
+            model.applied.retain(|v| *v != version);
+            return Ok((before - model.applied.len()) as u64);
+        }
+
+        if upper.starts_with("CREATE TABLE ") || upper.starts_with("DROP TABLE ") {
+            // Plain DDL of a schema-migration script (staging tables are
+            // handled above); nothing to model.
+            return Ok(0);
+        }
+
         Err(ToolError::Db(format!("fake: unhandled statement: {sql}")))
     }
 
     async fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, ToolError> {
         self.record(sql, params)?;
+        self.queried.push(sql.to_string());
 
         if sql.contains("sp_getapplock") {
             return Ok(vec![DbRow {
@@ -621,6 +662,21 @@ fn bundle_and_config() -> (MigrationBundle, MigrationConfig) {
     let written = write_bundle(&test_plan(), &root, &meta).expect("write_bundle");
     let bundle = read_migration(&written.sql_path).expect("read_migration");
     (bundle, test_config())
+}
+
+/// One legacy schema-only migration file (no `.data` sidecars) for the
+/// schema runner: a plain CREATE TABLE / DROP TABLE script pair.
+fn schema_bundle() -> MigrationBundle {
+    let root = std::env::temp_dir().join(format!("t6p2a-schema-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("20261216_130000_add_note.sql");
+    fs::write(
+        &path,
+        "-- migrate:up\nCREATE TABLE dbo.Note (Id INT NOT NULL);\n\n-- migrate:down\nDROP TABLE dbo.Note;\n",
+    )
+    .unwrap();
+    read_migration(&path).expect("read_migration")
 }
 
 fn gizmo_row(id: i64, name: &str, status: &str) -> RowMap {
@@ -973,6 +1029,97 @@ async fn rerun_is_idempotent() {
     );
     assert_eq!(session.committed.applied.len(), 1, "no second tracker row");
     assert_eq!(session.committed.history.len(), 1, "no second history row");
+}
+
+/// Transaction control, the staging DDL and the application lock travel
+/// the way a live session needs them: `begin` is one plain batch carrying
+/// XACT_ABORT, the stage tables are created through the batch path, and
+/// the applock result code is read through `query`.
+#[tokio::test]
+async fn transaction_and_lock_sql_travel_as_batches() {
+    let (bundle, cfg) = bundle_and_config();
+    let mut session = FakeSession::new(base_model());
+    apply_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("apply succeeds");
+
+    assert!(
+        session.calls.iter().any(|(sql, params)| {
+            sql.contains("SET XACT_ABORT ON")
+                && sql.contains("BEGIN TRANSACTION")
+                && params.is_empty()
+        }),
+        "begin is one plain batch: SET XACT_ABORT ON; BEGIN TRANSACTION"
+    );
+    assert!(
+        session.calls.iter().any(
+            |(sql, params)| sql.starts_with("CREATE TABLE #stage_upserts") && params.is_empty()
+        ),
+        "the staging DDL is a plain batch in a successful run"
+    );
+    assert!(
+        session
+            .queried
+            .iter()
+            .any(|sql| sql.contains("DECLARE @r int") && sql.contains("SELECT @r AS result")),
+        "the applock result is captured through query"
+    );
+}
+
+/// The schema paths run the script as plain batches and then verify the
+/// script left the transaction boundary intact — after the script, before
+/// the tracker write (up) and the tracker removal (down).
+#[tokio::test]
+async fn schema_paths_check_the_transaction_boundary_before_the_tracker() {
+    let bundle = schema_bundle();
+    let cfg = test_config();
+    let mut session = FakeSession::new(DbModel::default());
+
+    let up = apply_schema_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("schema up applies");
+    assert_eq!(up.phase, "commit");
+    let up_calls = session.calls.len();
+
+    let guard_index = |calls: &[(String, Vec<DbValue>)]| {
+        calls
+            .iter()
+            .position(|(sql, _)| sql.starts_with("IF @@TRANCOUNT <> 1 THROW 51000"))
+            .expect("the boundary guard runs")
+    };
+    let up_guard = guard_index(&session.calls[..up_calls]);
+    assert!(
+        session.calls[..up_guard]
+            .iter()
+            .any(|(sql, _)| sql.contains("CREATE TABLE dbo.Note")),
+        "up: the guard runs after the script batch"
+    );
+    assert!(
+        session.calls[..up_guard]
+            .iter()
+            .all(|(sql, _)| !sql.starts_with("INSERT INTO dbo.__migrations")),
+        "up: the guard runs before the tracker write"
+    );
+
+    let down = apply_schema_down(&mut session, &bundle, &cfg)
+        .await
+        .expect("schema down applies");
+    assert_eq!(down.phase, "commit");
+
+    let down_calls = &session.calls[up_calls..];
+    let down_guard = guard_index(down_calls);
+    assert!(
+        down_calls[..down_guard]
+            .iter()
+            .any(|(sql, _)| sql.contains("DROP TABLE dbo.Note")),
+        "down: the guard runs after the script batch"
+    );
+    assert!(
+        down_calls[..down_guard]
+            .iter()
+            .all(|(sql, _)| !sql.starts_with("DELETE FROM dbo.__migrations")),
+        "down: the guard runs before the tracker removal"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -230,7 +230,7 @@ async fn run_apply(
     if let Some(statement) = &staged.insert_stmt {
         if pre.identity_needed {
             session
-                .execute(&format!("SET IDENTITY_INSERT {} ON", pre.table), &[])
+                .execute_batch(&format!("SET IDENTITY_INSERT {} ON", pre.table))
                 .await
                 .map_err(|source| ("insert".to_string(), source))?;
             ctx.identity_insert_on = true;
@@ -241,7 +241,7 @@ async fn run_apply(
             .map_err(|source| ("insert".to_string(), source))? as i64;
         if pre.identity_needed {
             session
-                .execute(&format!("SET IDENTITY_INSERT {} OFF", pre.table), &[])
+                .execute_batch(&format!("SET IDENTITY_INSERT {} OFF", pre.table))
                 .await
                 .map_err(|source| ("insert".to_string(), source))?;
             ctx.identity_insert_on = false;
@@ -287,7 +287,7 @@ async fn failed(
     // restore OFF so the session remains usable.
     if ctx.identity_insert_on {
         let _ = session
-            .execute(&format!("SET IDENTITY_INSERT {} OFF", ctx.table), &[])
+            .execute_batch(&format!("SET IDENTITY_INSERT {} OFF", ctx.table))
             .await;
         ctx.identity_insert_on = false;
     }
@@ -524,8 +524,8 @@ pub(crate) fn read_manifest(data_dir: &Path) -> Result<BundleManifest, ToolError
     let bytes = fs::read(data_dir.join("manifest.toml"))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| ToolError::Validation(format!("bundle manifest is not UTF-8: {e}")))?;
-    let manifest: BundleManifest =
-        toml::from_str(text).map_err(|e| ToolError::Validation(format!("bundle manifest parse failed: {e}")))?;
+    let manifest: BundleManifest = toml::from_str(text)
+        .map_err(|e| ToolError::Validation(format!("bundle manifest parse failed: {e}")))?;
     manifest.validate_version()?;
     Ok(manifest)
 }
@@ -564,11 +564,14 @@ pub(crate) fn verify_bundle(
 // ---------------------------------------------------------------------------
 
 /// Take the exclusive, transaction-owned application lock so two runners
-/// cannot apply at once.
-pub(crate) async fn acquire_applock(session: &mut impl DbSession) -> Result<(), ToolError> {
+/// cannot apply at once. `sp_getapplock` through a plain batch returns no
+/// result set, so the return code is assigned to a variable and selected
+/// through the normal query path.
+pub async fn acquire_applock(session: &mut impl DbSession) -> Result<(), ToolError> {
     let sql = format!(
-        "EXEC sp_getapplock @Resource = N'{APPLOCK_RESOURCE}', \
-         @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0"
+        "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = N'{APPLOCK_RESOURCE}', \
+         @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0; \
+         SELECT @r AS result;"
     );
     let rows = session.query(&sql, &[]).await?;
     let code = rows
@@ -617,13 +620,13 @@ async fn stage_bundle(
 
     for statement in split_statements(&bundle.up_sql) {
         if statement.starts_with("CREATE TABLE #stage_upserts") {
-            session.execute(&statement, &[]).await?;
+            session.execute_batch(&statement).await?;
             stage_upserts = true;
         } else if statement.starts_with("CREATE TABLE #stage_removed_keys") {
-            session.execute(&statement, &[]).await?;
+            session.execute_batch(&statement).await?;
             stage_removed = true;
         } else if statement.starts_with("CREATE TABLE #stage_before") {
-            session.execute(&statement, &[]).await?;
+            session.execute_batch(&statement).await?;
         } else if statement.starts_with("UPDATE") && statement.contains("#stage_upserts") {
             staged.update_stmt = Some(statement);
         } else if statement.starts_with("INSERT") {
@@ -1313,6 +1316,17 @@ async fn run_schema_up(
         .await
         .map_err(|source| ("update".to_string(), source))?;
 
+    // The script must not have changed the transaction boundary: the
+    // tracker write and the commit below still expect exactly our
+    // transaction.
+    session
+        .execute_batch(
+            "IF @@TRANCOUNT <> 1 THROW 51000, \
+             'a migration script changed the transaction boundary', 1;",
+        )
+        .await
+        .map_err(|source| ("tracker".to_string(), source))?;
+
     // ---- tracker: the applied-state row ----
     record_applied(session, bundle)
         .await
@@ -1387,6 +1401,17 @@ async fn run_schema_down(
         .await
         .map_err(|source| ("update".to_string(), source))?;
 
+    // The script must not have changed the transaction boundary: the
+    // tracker removal and the commit below still expect exactly our
+    // transaction.
+    session
+        .execute_batch(
+            "IF @@TRANCOUNT <> 1 THROW 51000, \
+             'a migration script changed the transaction boundary', 1;",
+        )
+        .await
+        .map_err(|source| ("tracker".to_string(), source))?;
+
     // ---- tracker: remove the applied-state row (never a data row) ----
     let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
     validate_name("tracking table", &tracking).map_err(|source| ("tracker".to_string(), source))?;
@@ -1420,7 +1445,7 @@ async fn execute_script_batches(
 ) -> Result<(), ToolError> {
     for batch in split_go_batches(script)? {
         if !batch.sql.trim().is_empty() {
-            session.execute(&batch.sql, &[]).await?;
+            session.execute_batch(&batch.sql).await?;
         }
     }
     Ok(())
@@ -1491,8 +1516,8 @@ mod stream_bundle_tests {
     use super::*;
     use crate::data::manifest::{SnapshotFormat, SnapshotMode, TableSnapshot};
     use crate::data::plan::{SoftDeletePolicy, TablePolicy};
-    use crate::db::DbRow;
     use crate::data::{AuditClock, StreamLimits, write_bundle_streaming_with_limits};
+    use crate::db::DbRow;
     use crate::description::Engine;
     use crate::migration::{MigrationKind, MigrationMeta, RollbackKind};
     use std::pin::Pin;
@@ -1517,7 +1542,11 @@ mod stream_bundle_tests {
             self.calls.push((sql.to_string(), params.to_vec()));
             Ok(0)
         }
-        async fn query(&mut self, _sql: &str, _params: &[DbValue]) -> Result<Vec<DbRow>, ToolError> {
+        async fn query(
+            &mut self,
+            _sql: &str,
+            _params: &[DbValue],
+        ) -> Result<Vec<DbRow>, ToolError> {
             Ok(Vec::new())
         }
         async fn commit(&mut self) -> Result<(), ToolError> {
@@ -1535,10 +1564,7 @@ mod stream_bundle_tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "runner-stream-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("runner-stream-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1664,7 +1690,10 @@ mod stream_bundle_tests {
             limits(),
         )
         .expect("streamed bundle");
-        assert_eq!((counts.inserts, counts.updates, counts.soft_deletes), (1, 1, 1));
+        assert_eq!(
+            (counts.inserts, counts.updates, counts.soft_deletes),
+            (1, 1, 1)
+        );
 
         let data_dir = bundle.sql_path.with_extension("data");
         let manifest = read_manifest(&data_dir).unwrap();
@@ -1711,10 +1740,12 @@ mod stream_bundle_tests {
             vec![vec![DbValue::I64(5)]]
         );
         // The staging DDL ran (three staging tables), bound parameters only.
-        assert!(session
-            .calls
-            .iter()
-            .any(|(sql, _)| sql.starts_with("CREATE TABLE #stage_upserts")));
+        assert!(
+            session
+                .calls
+                .iter()
+                .any(|(sql, _)| sql.starts_with("CREATE TABLE #stage_upserts"))
+        );
         for (sql, params) in &session.calls {
             if sql.starts_with("INSERT INTO #stage") {
                 assert!(!params.is_empty(), "no literal-value inserts");
