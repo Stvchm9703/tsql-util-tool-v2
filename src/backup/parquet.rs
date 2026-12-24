@@ -293,9 +293,9 @@ async fn write_chunks<'a>(
                         })
                         .collect::<Vec<_>>();
                     let s: SchemaRef = Arc::new(Schema::new(fields));
-                    let f = file_opt.take().ok_or_else(|| {
-                        ToolError::Other("parquet writer already created".into())
-                    })?;
+                    let f = file_opt
+                        .take()
+                        .ok_or_else(|| ToolError::Other("parquet writer already created".into()))?;
                     writer = Some(
                         ArrowWriter::try_new(f, s.clone(), None)
                             .map_err(|e| ToolError::Other(format!("parquet writer: {e}")))?,

@@ -13,13 +13,11 @@ use std::collections::HashMap;
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 
-use crate::data::chunk_plan::{
-    ChunkPlan, DEFAULT_CHUNK_ROWS, chunk_rel_path, single_rel_path,
-};
+use crate::data::chunk_plan::{ChunkPlan, DEFAULT_CHUNK_ROWS, chunk_rel_path, single_rel_path};
 use crate::data::manifest::{DataFile, combined_digest};
 use crate::data::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
 use crate::db::{DbSession, DbValue};
-use crate::description::{DescriptionSet, Engine, write_description};
+use crate::description::{Column, DescriptionSet, Engine, write_description};
 use crate::error::ToolError;
 use crate::sql::format::format_sql_or_original;
 use crate::table_filter::TableFilter;
@@ -64,7 +62,9 @@ struct TableTask {
     label: String,
     /// `data/<schema>.<table>`: the chunk/file name stem under the root.
     base: String,
-    columns: Vec<String>,
+    /// Catalog column descriptions: the names for the Parquet header and
+    /// the types for the money conversion in [`select_sql`].
+    columns: Vec<Column>,
     sql: String,
 }
 
@@ -78,18 +78,15 @@ fn select_tables(
         .iter()
         .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
         .filter(|t| !exclude.is_excluded(&t.schema, &t.name))
-        .map(|t| {
-            let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
-            TableTask {
-                label: format!("{}.{}", t.schema, t.name),
-                base: format!(
-                    "data/{}.{}",
-                    crate::description::safe_file_component(&t.schema),
-                    crate::description::safe_file_component(&t.name)
-                ),
-                sql: select_sql(&t.schema, &t.name, &columns),
-                columns,
-            }
+        .map(|t| TableTask {
+            label: format!("{}.{}", t.schema, t.name),
+            base: format!(
+                "data/{}.{}",
+                crate::description::safe_file_component(&t.schema),
+                crate::description::safe_file_component(&t.name)
+            ),
+            sql: select_sql(&t.schema, &t.name, &t.columns),
+            columns: t.columns.clone(),
         })
         .collect()
 }
@@ -288,13 +285,15 @@ pub async fn backup_database<S: DbSession>(
                 let expected_chunks = plan.tables[index].chunks.unwrap_or(1).max(1);
                 bar.start();
                 let base_path = dest.join(&task.base);
+                let column_names: Vec<String> =
+                    task.columns.iter().map(|c| c.name.clone()).collect();
                 // Bounded streaming is per table: at most one BATCH_ROWS
                 // buffer per in-flight table, so peak memory stays
                 // proportional to the number of workers.
                 let mut stream = session.stream_rows(&task.sql);
                 let dumped = parquet::write_table_parquet(
                     &task.label,
-                    &task.columns,
+                    &column_names,
                     &base_path,
                     chunk_rows,
                     &mut stream,
@@ -531,11 +530,27 @@ fn quote_ident(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
-/// Read-only column selection for one table.
-fn select_sql(schema: &str, name: &str, columns: &[String]) -> String {
+/// Money and smallmoney columns: read as exact decimals, not through the
+/// driver's approximate `f64` money representation.
+fn is_money(data_type: &str) -> bool {
+    let t = data_type.to_ascii_lowercase();
+    t == "money" || t == "smallmoney"
+}
+
+/// Read-only column selection for one table. Money and smallmoney columns
+/// are converted server-side to `decimal(19,4)` so they arrive as exact
+/// decimals instead of the driver's `f64` approximation.
+fn select_sql(schema: &str, name: &str, columns: &[Column]) -> String {
     let list = columns
         .iter()
-        .map(|c| quote_ident(c))
+        .map(|c| {
+            let ident = quote_ident(&c.name);
+            if is_money(&c.data_type) {
+                format!("CONVERT(decimal(19,4), {ident}) AS {ident}")
+            } else {
+                ident
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -543,4 +558,44 @@ fn select_sql(schema: &str, name: &str, columns: &[String]) -> String {
         quote_ident(schema),
         quote_ident(name)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A catalog column description with just name and type.
+    fn column(name: &str, data_type: &str) -> Column {
+        Column {
+            name: name.into(),
+            data_type: data_type.into(),
+            ..Column::default()
+        }
+    }
+
+    #[test]
+    fn money_columns_are_selected_as_exact_decimals() {
+        let sql = select_sql("dbo", "t", &[column("amount", "money"), column("n", "int")]);
+        assert_eq!(
+            sql,
+            "SELECT CONVERT(decimal(19,4), [amount]) AS [amount], [n] FROM [dbo].[t]"
+        );
+    }
+
+    #[test]
+    fn smallmoney_is_converted_and_other_types_stay_plain() {
+        let sql = select_sql(
+            "s",
+            "t",
+            &[
+                column("price", "SMALLMONEY"),
+                column("qty", "int"),
+                column("note", "nvarchar(50)"),
+            ],
+        );
+        assert_eq!(
+            sql,
+            "SELECT CONVERT(decimal(19,4), [price]) AS [price], [qty], [note] FROM [s].[t]"
+        );
+    }
 }
