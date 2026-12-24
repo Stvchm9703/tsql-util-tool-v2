@@ -21,6 +21,7 @@ enum FakeItem {
     Fail(&'static str),
 }
 
+#[derive(Clone)]
 struct BackupFake {
     responses: Vec<(&'static str, Vec<DbRow>)>,
     streams: Vec<(&'static str, Vec<FakeItem>)>,
@@ -30,6 +31,13 @@ struct BackupFake {
     /// Number of `query` calls seen; lets tests assert that the catalog
     /// was never read.
     queries: usize,
+    /// OS thread ids `stream_rows` was called on; lets tests assert that
+    /// sessions work on separate threads.
+    thread_ids: Vec<std::thread::ThreadId>,
+    /// `std::thread::sleep` before answering a data query: a plain OS
+    /// pause (tokio has no "time" feature) that makes parallel workers
+    /// overlap in real time.
+    pause_ms: u64,
 }
 
 impl BackupFake {
@@ -42,6 +50,8 @@ impl BackupFake {
             streams,
             slow: false,
             queries: 0,
+            thread_ids: Vec::new(),
+            pause_ms: 0,
         }
     }
 }
@@ -72,6 +82,13 @@ impl DbSession for BackupFake {
         &'a mut self,
         sql: &'a str,
     ) -> Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>> {
+        self.thread_ids.push(std::thread::current().id());
+        if self.pause_ms > 0 {
+            // A blocking pause on the calling thread: on the threaded
+            // worker path each session pauses on its own OS thread, so
+            // two workers overlap in real time.
+            std::thread::sleep(std::time::Duration::from_millis(self.pause_ms));
+        }
         for (marker, rows) in &self.streams {
             if sql.contains(marker) {
                 let items: Vec<Result<DbRow, ToolError>> = rows
@@ -528,6 +545,95 @@ async fn parallel_backup_failure_leaves_no_manifest_or_tmp() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
         .collect();
     assert!(leftovers.is_empty(), "tmp files left behind: {leftovers:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Plan-and-queue dispatch (largest job first, one thread per session).
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workers_run_on_separate_threads() {
+    // On a multi-thread runtime with more than one session each session
+    // works on its own OS thread. Each fake records the thread its data
+    // stream was opened on and pauses there for 50 ms (a plain
+    // `std::thread::sleep`: tokio has no "time" feature), so the two
+    // streams must overlap on two different thread ids.
+    let dest = scratch("separate_threads");
+    let mut first = working_fake(false);
+    first.pause_ms = 50;
+    let mut second = working_fake(false);
+    second.pause_ms = 50;
+    let mut sessions = [first, second];
+    let mut options = opts();
+    options.jobs = 2;
+    let manifest = backup_database(&mut sessions, &dest, &options)
+        .await
+        .unwrap();
+    assert_eq!(manifest.tables.len(), 2);
+    assert_eq!(
+        sessions[0].thread_ids.len(),
+        1,
+        "one data stream per session"
+    );
+    assert_eq!(
+        sessions[1].thread_ids.len(),
+        1,
+        "one data stream per session"
+    );
+    assert_ne!(
+        sessions[0].thread_ids[0], sessions[1].thread_ids[0],
+        "each session streamed on its own OS thread"
+    );
+}
+
+#[tokio::test]
+async fn manifest_order_is_description_order() {
+    // The second table has the far larger estimate, so the queue is
+    // drained orders-first and it completes first; its result still
+    // lands in its own slot, so the manifest lists tables in
+    // description order.
+    let dest = scratch("manifest_order");
+    let estimates = vec![
+        row(&[
+            ("schema_name", text("dbo")),
+            ("table_name", text("items")),
+            ("est_rows", int(1)),
+        ]),
+        row(&[
+            ("schema_name", text("dbo")),
+            ("table_name", text("orders")),
+            ("est_rows", int(500)),
+        ]),
+    ];
+    let fake = BackupFake::new(
+        vec![
+            ("dm_db_partition_stats", estimates),
+            ("computed_definition", two_table_columns()),
+        ],
+        vec![
+            ("[dbo].[items]", items_stream_items()),
+            ("[dbo].[orders]", orders_stream_items()),
+        ],
+    );
+    // Slow streams force the two workers to actually interleave tables.
+    let mut first = fake.clone();
+    first.slow = true;
+    let mut second = fake;
+    second.slow = true;
+    let mut sessions = [first, second];
+    let mut options = opts();
+    options.jobs = 2;
+    let manifest = backup_database(&mut sessions, &dest, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        manifest
+            .tables
+            .iter()
+            .map(|t| t.table.as_str())
+            .collect::<Vec<_>>(),
+        ["dbo.items", "dbo.orders"]
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 
 mod extract;
 mod parquet;
+mod queue;
 
 use std::fs;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use std::collections::HashMap;
 
-use futures::{StreamExt, stream::FuturesUnordered};
+use queue::{Job, WorkState, WorkerCtx, order_jobs, run_workers};
 use serde::Serialize;
 
 use crate::data::chunk_plan::{ChunkPlan, DEFAULT_CHUNK_ROWS, chunk_rel_path, single_rel_path};
@@ -58,7 +59,7 @@ impl BackupOptions {
 }
 
 /// One table selected for data dump.
-struct TableTask {
+pub(crate) struct TableTask {
     label: String,
     /// `data/<schema>.<table>`: the chunk/file name stem under the root.
     base: String,
@@ -165,11 +166,13 @@ async fn build_plan<S: DbSession>(
 /// [`BackupOptions::skip_data`] is set, every selected table is then
 /// streamed to `<dest>/data/<schema>.<table>.parquet` through a temp
 /// file, validated (row count + SHA-256), renamed into place, and
-/// recorded as a `complete` manifest entry. Table data is pulled
-/// concurrently: up to `sessions.len()` tables stream at a time, one per
-/// session, each session taking the next pending table from a shared
-/// work queue; a single session reproduces the old sequential dump
-/// exactly. Before anything is created or the catalog is read, a
+/// recorded as a `complete` manifest entry. Table data is pulled as a
+/// central job queue ordered largest-estimate-first: up to
+/// `sessions.len()` jobs stream at a time, one per session, and on a
+/// multi-thread runtime each session works on its own OS thread, so
+/// row decoding, Parquet encoding and hashing run truly in parallel;
+/// a single session (or a current-thread runtime) reproduces the old
+/// sequential dump exactly. Before anything is created or the catalog is read, a
 /// destination that already holds a backup (a `manifest.toml` or a
 /// non-empty `data/`) is refused, so an existing backup is never
 /// damaged; an existing but empty destination proceeds. Text values
@@ -257,120 +260,60 @@ pub async fn backup_database<S: DbSession>(
     // has real totals and each table knows its expected chunk count.
     let plan = build_plan(&mut *catalog, &tasks, opts.chunk_rows).await;
 
-    #[derive(Debug)]
-    struct WorkState {
-        next: usize,
-        first_err: Option<ToolError>,
-        results: Vec<Option<TableSnapshot>>,
-    }
     let shared = Arc::new(Mutex::new(WorkState {
         next: 0,
         first_err: None,
         results: vec![None; tasks.len()],
     }));
 
-    // Concurrency model: concurrent futures over disjoint `&mut S`
-    // borrowed from the slice (FuturesUnordered + a shared next-table
-    // index). The sessions are never `tokio::spawn`ed: native
-    // async-fn-in-trait futures of a generic `S` are not provably `Send`,
-    // and everything here is polled on the current task.
-    // NOTE (unchanged guarantee): parallel connections give no single
-    // point-in-time snapshot; neither did the sequential backup (no
-    // snapshot transaction is taken).
+    // The plan becomes the central job queue: one job per table here
+    // (part 0, no predicate; range splitting comes later), ordered
+    // largest-estimate-first so a big table never waits behind many
+    // small ones. A job's result still lands in its table's own slot,
+    // so the manifest stays identical to a sequential run.
+    let mut jobs: Vec<Job> = plan
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Job {
+            table: i,
+            part: 0,
+            est_rows: t.rows.unwrap_or(0),
+            predicate: None,
+        })
+        .collect();
+    order_jobs(&mut jobs);
+
+    // A table's bar starts when its (single) job starts and finishes
+    // when it completes; the stage sums them.
     let stage = progress.stage("Dumping table data", "rows");
     let bars: Vec<crate::progress::Task> = plan
         .tables
         .iter()
         .map(|t| stage.task(&t.table, t.rows))
         .collect();
-    let mut workers = FuturesUnordered::new();
-    for session in sessions.iter_mut().take(opts.jobs.max(1)) {
-        let shared = Arc::clone(&shared);
-        let tasks = &tasks;
-        let bars = &bars;
-        let plan = &plan;
-        let chunk_rows = opts.chunk_rows;
-        workers.push(async move {
-            loop {
-                // Fail-fast: stop dispatching the moment a table failed.
-                let index = {
-                    let mut g = shared.lock().expect("backup work queue");
-                    if g.first_err.is_some() || g.next >= tasks.len() {
-                        break;
-                    }
-                    let index = g.next;
-                    g.next += 1;
-                    index
-                };
-                let task = &tasks[index];
-                let bar = &bars[index];
-                let expected_chunks = plan.tables[index].chunks.unwrap_or(1).max(1);
-                bar.start();
-                let base_path = dest.join(&task.base);
-                let column_names: Vec<String> =
-                    task.columns.iter().map(|c| c.name.clone()).collect();
-                // Bounded streaming is per table: at most one BATCH_ROWS
-                // buffer per in-flight table, so peak memory stays
-                // proportional to the number of workers.
-                let mut stream = session.stream_rows(&task.sql);
-                let dumped = parquet::write_table_parquet(
-                    &task.label,
-                    &column_names,
-                    &base_path,
-                    chunk_rows,
-                    &mut stream,
-                    &|i| {
-                        // The estimate can be stale: never show chunk 7/5.
-                        let of = expected_chunks.max(i as u64);
-                        bar.set_chunk(i as u32, of as u32);
-                    },
-                    &|n| bar.inc(n),
-                )
-                .await;
-                let outcome: Result<TableSnapshot, ToolError> = match dumped {
-                    Ok(chunks) => {
-                        // One warning per table whose text was decoded with
-                        // replacement characters: the count is rows, never
-                        // occurrences, and the warning never names a value.
-                        let lossy: u64 = chunks.iter().map(|c| c.lossy_values).sum();
-                        if lossy > 0 {
-                            crate::progress::current().warn(&format!(
-                                "{}: {lossy} value(s) contained invalid text and were replaced",
-                                task.label
-                            ));
-                        }
-                        publish_chunks(dest, task, chunks)
-                    }
-                    Err(e) => Err(e),
-                };
-                match &outcome {
-                    Ok(entry) => {
-                        bar.set_total(entry.row_count);
-                        bar.set_chunk(
-                            entry.data_files().len() as u32,
-                            entry.data_files().len() as u32,
-                        );
-                        bar.finish();
-                    }
-                    Err(e) => bar.fail(&e.to_string()),
-                }
-                let mut g = shared.lock().expect("backup work queue");
-                match outcome {
-                    Ok(entry) => g.results[index] = Some(entry),
-                    Err(e) => {
-                        if g.first_err.is_none() {
-                            g.first_err = Some(e);
-                        }
-                    }
-                }
-                if g.first_err.is_some() {
-                    break;
-                }
-            }
-        });
-    }
-    while workers.next().await.is_some() {}
-    drop(workers);
+    let ctx = WorkerCtx {
+        tasks: &tasks,
+        jobs: &jobs,
+        bars: &bars,
+        dest,
+        chunk_rows: opts.chunk_rows,
+        shared: Arc::clone(&shared),
+    };
+    // Concurrency model: one worker per session drains the queue (see
+    // `queue::run_workers`). On a multi-thread runtime each session
+    // works on its own OS thread, so decoding, Parquet encoding and
+    // hashing run in parallel; a current-thread runtime (or a single
+    // session) keeps concurrent futures over disjoint `&mut S`, as
+    // before — the sessions are never `tokio::spawn`ed, because native
+    // async-fn-in-trait futures of a generic `S` are not provably
+    // `Send`, and everything is polled on the current task there.
+    // NOTE (unchanged guarantee): parallel connections give no single
+    // point-in-time snapshot; neither did the sequential backup (no
+    // snapshot transaction is taken).
+    let workers = opts.jobs.max(1).min(sessions.len());
+    run_workers(&mut sessions[..workers], &ctx).await;
+    drop(ctx);
 
     let state = Arc::try_unwrap(shared)
         .expect("all backup workers finished")
