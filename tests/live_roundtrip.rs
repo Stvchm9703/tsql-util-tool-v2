@@ -1,0 +1,512 @@
+//! Live round-trip acceptance: every type the tool supports must survive a
+//! backup of one scratch database and a restore into a second, empty one.
+//!
+//! Opt-in: `--features live-tests` plus `TSQL_TEST_DATABASE_URL` pointing
+//! at a DISPOSABLE SQL Server 2017 (never the server in `.env`; the test
+//! drops and creates databases by name). The two scratch database names
+//! are built from the process id, so they cannot collide with a real
+//! database. Run with `--test-threads=1`.
+
+#![cfg(feature = "live-tests")]
+
+use std::path::Path;
+
+use tsql_util_tool_v2::backup::{BackupOptions, backup_database};
+use tsql_util_tool_v2::db::{
+    DbSession, DbValue, SqlServerConfig, SqlServerSession, connect_sqlserver,
+};
+use tsql_util_tool_v2::error::ToolError;
+use tsql_util_tool_v2::restore::{RestoreOptions, restore_descriptions};
+
+/// Scratch alias type in the source database: types have no
+/// `CREATE OR ALTER`, so the restore exercises the guarded `TYPE_ID` DDL.
+const ALIAS_TYPE: &str = "RtCode";
+
+/// Scratch synonym for `dbo.every_type`: restored through the guarded
+/// `OBJECT_ID(..., 'SN')` DDL.
+const SYNONYM: &str = "RtEveryType";
+
+/// One nullable column of `dbo.every_type`: its SQL type plus the cells of
+/// the minimum-values and maximum-values rows. `rowversion` carries no
+/// cells: the server generates it, so it is never inserted and never
+/// compared.
+struct TypeColumn {
+    name: &'static str,
+    sql_type: &'static str,
+    min: Option<DbValue>,
+    max: Option<DbValue>,
+}
+
+/// The connection settings of `TSQL_TEST_DATABASE_URL`, retargeted at one
+/// database: the connection string's Database entry is per-session, so
+/// every phase connects with its own copy.
+fn config_for(database: &str) -> SqlServerConfig {
+    let url = std::env::var("TSQL_TEST_DATABASE_URL")
+        .expect("live-tests require TSQL_TEST_DATABASE_URL (disposable SQL Server 2017)");
+    let mut cfg = SqlServerConfig::from_connection_string(&url).expect("valid connection string");
+    cfg.database = database.to_string();
+    cfg
+}
+
+/// A failed expectation as an error, so the scratch databases are cleaned
+/// up before the test reports the failure.
+fn failed(message: &str) -> ToolError {
+    ToolError::Validation(message.to_string())
+}
+
+/// A truthy cell: BIT expressions decode as `Bool`, integer 1/0 as `I64`.
+fn is_true(value: Option<&DbValue>) -> bool {
+    match value {
+        Some(DbValue::Bool(b)) => *b,
+        Some(DbValue::I64(n)) => *n != 0,
+        _ => false,
+    }
+}
+
+/// The 24 supported types, one column each, with the cells of the
+/// minimum-values and maximum-values rows: bit, tinyint, smallint, int,
+/// bigint, decimal(38,10), money, smallmoney, float, real, date, time(7),
+/// datetime, datetime2(7), smalldatetime, datetimeoffset(7), char(10),
+/// varchar(max), nvarchar(max), binary(16), varbinary(max),
+/// uniqueidentifier, xml, rowversion.
+fn every_type_columns() -> Vec<TypeColumn> {
+    // Long strings past the 4000-code-point NVARCHAR / 8000-byte VARBINARY
+    // row limit, so the real `(max)` storage paths are exercised; the
+    // NVARCHAR one carries non-ASCII code points for the UTF-16 decode.
+    let long_varchar = "v".repeat(9000);
+    let long_nvarchar = format!("{}end", "round-trip αβγ 漢字 ".repeat(300));
+    let big_varbinary: Vec<u8> = (0u8..=255).cycle().take(9000).collect();
+    vec![
+        TypeColumn {
+            name: "c_bit",
+            sql_type: "bit",
+            min: Some(DbValue::Bool(false)),
+            max: Some(DbValue::Bool(true)),
+        },
+        TypeColumn {
+            name: "c_tinyint",
+            sql_type: "tinyint",
+            min: Some(DbValue::I64(0)),
+            max: Some(DbValue::I64(255)),
+        },
+        TypeColumn {
+            name: "c_smallint",
+            sql_type: "smallint",
+            min: Some(DbValue::I64(-32768)),
+            max: Some(DbValue::I64(32767)),
+        },
+        TypeColumn {
+            name: "c_int",
+            sql_type: "int",
+            min: Some(DbValue::I64(i32::MIN as i64)),
+            max: Some(DbValue::I64(i32::MAX as i64)),
+        },
+        TypeColumn {
+            name: "c_bigint",
+            sql_type: "bigint",
+            min: Some(DbValue::I64(i64::MIN)),
+            max: Some(DbValue::I64(i64::MAX)),
+        },
+        TypeColumn {
+            name: "c_decimal",
+            sql_type: "decimal(38,10)",
+            min: Some(DbValue::Decimal(
+                "-9999999999999999999999999999.9999999999".into(),
+            )),
+            max: Some(DbValue::Decimal(
+                "9999999999999999999999999999.9999999999".into(),
+            )),
+        },
+        TypeColumn {
+            name: "c_money",
+            sql_type: "money",
+            min: Some(DbValue::Decimal("-922337203685477.5808".into())),
+            max: Some(DbValue::Decimal("922337203685477.5807".into())),
+        },
+        TypeColumn {
+            name: "c_smallmoney",
+            sql_type: "smallmoney",
+            min: Some(DbValue::Decimal("-214748.3648".into())),
+            max: Some(DbValue::Decimal("214748.3647".into())),
+        },
+        TypeColumn {
+            name: "c_float",
+            sql_type: "float",
+            min: Some(DbValue::F64(f64::MIN)),
+            max: Some(DbValue::F64(f64::MAX)),
+        },
+        TypeColumn {
+            name: "c_real",
+            sql_type: "real",
+            min: Some(DbValue::F64(f32::MIN as f64)),
+            max: Some(DbValue::F64(f32::MAX as f64)),
+        },
+        TypeColumn {
+            name: "c_date",
+            sql_type: "date",
+            min: Some(DbValue::DateTime("0001-01-01".into())),
+            max: Some(DbValue::DateTime("9999-12-31".into())),
+        },
+        TypeColumn {
+            name: "c_time",
+            sql_type: "time(7)",
+            min: Some(DbValue::DateTime("00:00:00.0000000".into())),
+            max: Some(DbValue::DateTime("23:59:59.9999999".into())),
+        },
+        TypeColumn {
+            // The maximum datetime ends on the .997 edge: .998/.999 do not
+            // exist in the 1/300-second tick grid.
+            name: "c_datetime",
+            sql_type: "datetime",
+            min: Some(DbValue::DateTime("1753-01-01T00:00:00.000".into())),
+            max: Some(DbValue::DateTime("9999-12-31T23:59:59.997".into())),
+        },
+        TypeColumn {
+            name: "c_datetime2",
+            sql_type: "datetime2(7)",
+            min: Some(DbValue::DateTime("0001-01-01T00:00:00.0000000".into())),
+            max: Some(DbValue::DateTime("9999-12-31T23:59:59.9999999".into())),
+        },
+        TypeColumn {
+            name: "c_smalldatetime",
+            sql_type: "smalldatetime",
+            min: Some(DbValue::DateTime("1900-01-01T00:00:00".into())),
+            max: Some(DbValue::DateTime("2079-06-06T23:59:00".into())),
+        },
+        TypeColumn {
+            // One negative and one positive UTC offset at the calendar
+            // extremes.
+            name: "c_datetimeoffset",
+            sql_type: "datetimeoffset(7)",
+            min: Some(DbValue::DateTime(
+                "0001-01-01T00:00:00.0000000-14:00".into(),
+            )),
+            max: Some(DbValue::DateTime(
+                "9999-12-31T23:59:59.9999999+14:00".into(),
+            )),
+        },
+        TypeColumn {
+            name: "c_char",
+            sql_type: "char(10)",
+            min: Some(DbValue::Text("aaaaaaaaaa".into())),
+            max: Some(DbValue::Text("zzzzzzzzzz".into())),
+        },
+        TypeColumn {
+            name: "c_varchar_max",
+            sql_type: "varchar(max)",
+            min: Some(DbValue::Text("a".into())),
+            max: Some(DbValue::Text(long_varchar)),
+        },
+        TypeColumn {
+            name: "c_nvarchar_max",
+            sql_type: "nvarchar(max)",
+            min: Some(DbValue::Text("a".into())),
+            max: Some(DbValue::Text(long_nvarchar)),
+        },
+        TypeColumn {
+            name: "c_binary",
+            sql_type: "binary(16)",
+            min: Some(DbValue::Bytes(vec![0u8; 16])),
+            max: Some(DbValue::Bytes(vec![255u8; 16])),
+        },
+        TypeColumn {
+            name: "c_varbinary_max",
+            sql_type: "varbinary(max)",
+            min: Some(DbValue::Bytes(Vec::new())),
+            max: Some(DbValue::Bytes(big_varbinary)),
+        },
+        TypeColumn {
+            name: "c_uniqueidentifier",
+            sql_type: "uniqueidentifier",
+            min: Some(DbValue::Text("00000000-0000-0000-0000-000000000000".into())),
+            max: Some(DbValue::Text("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF".into())),
+        },
+        TypeColumn {
+            name: "c_xml",
+            sql_type: "xml",
+            min: Some(DbValue::Text("<r a=\"min\"/>".into())),
+            max: Some(DbValue::Text(
+                "<r a=\"max\"><child>round trip</child></r>".into(),
+            )),
+        },
+        TypeColumn {
+            name: "c_rowversion",
+            sql_type: "rowversion",
+            min: None,
+            max: None,
+        },
+    ]
+}
+
+/// `CREATE TABLE dbo.every_type`: an identity int key column, then one
+/// nullable column per supported type. `rowversion` gets no nullability
+/// marker: it is server-generated and never null.
+fn create_table_sql(columns: &[TypeColumn]) -> String {
+    let mut lines = vec!["  [id] int IDENTITY(1,1) NOT NULL PRIMARY KEY".to_string()];
+    for c in columns {
+        let line = if c.sql_type == "rowversion" {
+            format!("  [{}] {}", c.name, c.sql_type)
+        } else {
+            format!("  [{}] {} NULL", c.name, c.sql_type)
+        };
+        lines.push(line);
+    }
+    format!("CREATE TABLE dbo.every_type (\n{}\n)", lines.join(",\n"))
+}
+
+/// One INSERT through bound parameters, the restore loader's convention:
+/// the literal `NULL` for null cells (a bound NULL is a typed NVARCHAR
+/// parameter, which SQL Server refuses to convert to binary) and `@P{n}`
+/// for every other cell. The rowversion column is absent from the
+/// statement: the server generates it.
+async fn insert_row(
+    session: &mut SqlServerSession,
+    columns: &[TypeColumn],
+    row: &[Option<DbValue>],
+) -> Result<(), ToolError> {
+    let mut cells: Vec<String> = Vec::new();
+    let mut params: Vec<DbValue> = Vec::new();
+    for (column, cell) in columns.iter().zip(row) {
+        if column.sql_type == "rowversion" {
+            continue;
+        }
+        match cell {
+            None => cells.push("NULL".to_string()),
+            Some(value) => {
+                cells.push(format!("@P{}", params.len() + 1));
+                params.push(value.clone());
+            }
+        }
+    }
+    let names = columns
+        .iter()
+        .filter(|c| c.sql_type != "rowversion")
+        .map(|c| format!("[{}]", c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    session
+        .execute(
+            &format!(
+                "INSERT INTO dbo.every_type ({names}) VALUES ({})",
+                cells.join(", ")
+            ),
+            &params,
+        )
+        .await?;
+    Ok(())
+}
+
+/// The comparison projection shared by both EXCEPT queries: the identity
+/// key plus every type column, except rowversion (each database generates
+/// its own values); xml is cast to nvarchar(max) so the comparison is over
+/// the document text.
+fn except_projection(columns: &[TypeColumn]) -> String {
+    let mut parts = vec!["[id]".to_string()];
+    for c in columns {
+        if c.sql_type == "rowversion" {
+            continue;
+        }
+        if c.sql_type == "xml" {
+            parts.push(format!(
+                "CAST([{}] AS nvarchar(max)) AS [{}]",
+                c.name, c.name
+            ));
+        } else {
+            parts.push(format!("[{}]", c.name));
+        }
+    }
+    parts.join(", ")
+}
+
+/// Row count of the EXCEPT between two `dbo.every_type` projections:
+/// 0 means that direction survived the round trip unchanged.
+async fn except_count(
+    session: &mut SqlServerSession,
+    projection: &str,
+    left: &str,
+    right: &str,
+) -> Result<i64, ToolError> {
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM (SELECT {projection} FROM {left} \
+         EXCEPT SELECT {projection} FROM {right}) d"
+    );
+    let rows = session.query(&sql, &[]).await?;
+    match rows.first().and_then(|r| r.get("n")) {
+        Some(DbValue::I64(n)) => Ok(*n),
+        _ => Err(ToolError::Db(
+            "the EXCEPT count query returned no count".into(),
+        )),
+    }
+}
+
+/// The destination-side object checks: the alias type exists, the synonym
+/// resolves, and the rowversion column was recreated with its type (its
+/// values cannot be compared: each database generates its own).
+fn object_check_sql() -> String {
+    format!(
+        "SELECT TYPE_ID(N'dbo.{ALIAS_TYPE}') IS NOT NULL AS alias_type_ok, \
+         OBJECT_ID(N'dbo.{SYNONYM}', 'SN') IS NOT NULL AS synonym_ok, \
+         (SELECT COUNT(*) FROM sys.columns WHERE object_id = \
+         OBJECT_ID(N'dbo.every_type') AND name = N'c_rowversion' AND \
+         TYPE_NAME(system_type_id) IN ('rowversion', 'timestamp')) = 1 \
+         AS rowversion_ok"
+    )
+}
+
+/// DROP DATABASE when it exists, after kicking lingering sessions out
+/// (`SET SINGLE_USER WITH ROLLBACK IMMEDIATE`), so a connection that is
+/// closed but not yet processed by the server cannot keep the drop from
+/// succeeding.
+fn drop_database_sql(name: &str) -> String {
+    let mut sql = format!("IF DB_ID(N'{name}') IS NOT NULL BEGIN ");
+    sql.push_str(&format!(
+        "ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+    ));
+    sql.push_str(&format!("DROP DATABASE [{name}]; END"));
+    sql
+}
+
+/// Best-effort DROP DATABASE for the scratch names, on success and on
+/// failure alike. The round-trip sessions are closed when this runs, so
+/// nothing holds the databases; a failing drop never fails the test.
+async fn drop_scratch_databases(names: &[&str]) {
+    let Ok(mut master) = connect_sqlserver(&config_for("master")).await else {
+        return;
+    };
+    for name in names {
+        let _ = master.execute_batch(&drop_database_sql(name)).await;
+    }
+}
+
+/// The round trip itself, as a `Result` so the caller can clean up the
+/// scratch databases before unwrapping the outcome.
+async fn round_trip(src_name: &str, dst_name: &str, backup_dir: &Path) -> Result<(), ToolError> {
+    let columns = every_type_columns();
+
+    // Phase 1 — two empty scratch databases, created through a
+    // master-connected session (`CREATE DATABASE` cannot run inside a
+    // transaction, hence the plain batches). A crashed earlier run may
+    // have left them behind, so drop first.
+    let mut master = connect_sqlserver(&config_for("master")).await?;
+    for name in [src_name, dst_name] {
+        master.execute_batch(&drop_database_sql(name)).await?;
+    }
+    for name in [src_name, dst_name] {
+        master
+            .execute_batch(&format!("CREATE DATABASE [{name}]"))
+            .await?;
+    }
+
+    // Phase 2 — the source schema: the every-type table, one alias type
+    // and one synonym, so the restore exercises the guarded DDL paths.
+    let mut src = [connect_sqlserver(&config_for(src_name)).await?];
+    src[0].execute_batch(&create_table_sql(&columns)).await?;
+    src[0]
+        .execute_batch(&format!(
+            "CREATE TYPE dbo.{ALIAS_TYPE} FROM varchar(20) NULL"
+        ))
+        .await?;
+    src[0]
+        .execute_batch(&format!("CREATE SYNONYM dbo.{SYNONYM} FOR dbo.every_type"))
+        .await?;
+
+    // Phase 3 — three rows: all NULLs, minimum values, maximum values.
+    // The identity key generates 1, 2, 3; rowversion generates itself.
+    let rows: Vec<Vec<Option<DbValue>>> = vec![
+        columns.iter().map(|_| None).collect(),
+        columns.iter().map(|c| c.min.clone()).collect(),
+        columns.iter().map(|c| c.max.clone()).collect(),
+    ];
+    for row in &rows {
+        insert_row(&mut src[0], &columns, row).await?;
+    }
+
+    // Phase 4 — back the source database up into a fresh directory (a
+    // destination holding a backup is refused).
+    let opts = BackupOptions {
+        skip_data: false,
+        table_prefix: String::new(),
+        exclude_tables: Vec::new(),
+        emit_sql: false,
+        db_name: src_name.to_string(),
+        jobs: 1,
+        chunk_rows: 0,
+    };
+    let _ = std::fs::remove_dir_all(backup_dir);
+    let manifest = backup_database(&mut src, backup_dir, &opts).await?;
+    if manifest.tables.len() != 1 {
+        return Err(failed("the backup did not dump exactly one table"));
+    }
+    if manifest.tables[0].row_count != 3 {
+        return Err(failed("the backup did not dump all three rows"));
+    }
+
+    // Phase 5 — restore into the empty destination database.
+    let mut dst = [connect_sqlserver(&config_for(dst_name)).await?];
+    restore_descriptions(
+        &mut dst,
+        backup_dir,
+        &RestoreOptions {
+            strict: true,
+            load_data: true,
+            exclude_tables: Vec::new(),
+        },
+    )
+    .await?;
+
+    // Phase 6 — both EXCEPT directions must be empty, run on the source
+    // session against the restored copy.
+    let projection = except_projection(&columns);
+    let dst_table = format!("[{dst_name}].dbo.every_type");
+    let lost = except_count(&mut src[0], &projection, "dbo.every_type", &dst_table).await?;
+    if lost != 0 {
+        return Err(failed("the restore lost or changed rows of dbo.every_type"));
+    }
+    let invented = except_count(&mut src[0], &projection, &dst_table, "dbo.every_type").await?;
+    if invented != 0 {
+        return Err(failed(
+            "the restore changed rows or invented rows in dbo.every_type",
+        ));
+    }
+
+    // Phase 7 — the guarded-DDL objects and the rowversion column exist in
+    // the destination.
+    let checks = dst[0].query(&object_check_sql(), &[]).await?;
+    let row = checks
+        .first()
+        .ok_or_else(|| ToolError::Db("the object check query returned no rows".into()))?;
+    if !is_true(row.get("alias_type_ok")) {
+        return Err(failed("the alias type was not restored"));
+    }
+    if !is_true(row.get("synonym_ok")) {
+        return Err(failed("the synonym was not restored"));
+    }
+    if !is_true(row.get("rowversion_ok")) {
+        return Err(failed("the rowversion column was not restored"));
+    }
+
+    Ok(())
+}
+
+/// Back up a scratch database holding one row of every supported type and
+/// restore it into a second, empty scratch database: both directions of a
+/// cross-database EXCEPT over `dbo.every_type` must return 0 rows, and the
+/// guarded-DDL objects (one alias type, one synonym) must exist in the
+/// destination. The scratch databases are dropped on success AND on
+/// failure.
+#[tokio::test]
+async fn every_type_survives_backup_and_restore() {
+    let pid = std::process::id();
+    let src_name = format!("tsql_rt_src_{pid}");
+    let dst_name = format!("tsql_rt_dst_{pid}");
+    let backup_dir = std::env::temp_dir().join(format!("tsql-rt-backup-{pid}"));
+
+    let outcome = round_trip(&src_name, &dst_name, &backup_dir).await;
+
+    // Best-effort cleanup before the outcome is unwrapped, so a failure
+    // still leaves no scratch databases behind on the disposable server.
+    drop_scratch_databases(&[src_name.as_str(), dst_name.as_str()]).await;
+    let _ = std::fs::remove_dir_all(&backup_dir);
+
+    outcome.expect("the every-type round trip failed");
+}
