@@ -182,6 +182,7 @@ pub async fn apply_up_in_project(
     diagnostics::record_failure(
         project,
         session,
+        cfg,
         &event,
         &failure.report,
         &failure.source.to_string(),
@@ -258,12 +259,12 @@ async fn run_apply(
     }
 
     // ---- tracker: the applied-state row ----
-    record_applied(session, bundle)
+    record_applied(session, cfg, bundle)
         .await
         .map_err(|source| ("tracker".to_string(), source))?;
 
     // ---- history: one append-only success row ----
-    append_history(session, &success_history_event(bundle, cfg, ctx))
+    append_history(session, cfg, &success_history_event(bundle, cfg, ctx))
         .await
         .map_err(|source| ("history".to_string(), source))?;
 
@@ -1177,6 +1178,7 @@ pub async fn apply_schema_up_in_project(
     diagnostics::record_failure(
         project,
         session,
+        cfg,
         &event,
         &failure.report,
         &failure.source.to_string(),
@@ -1248,6 +1250,7 @@ pub async fn apply_schema_down_in_project(
     diagnostics::record_failure(
         project,
         session,
+        cfg,
         &event,
         &failure.report,
         &failure.source.to_string(),
@@ -1345,12 +1348,12 @@ async fn run_schema_up(
         .map_err(|source| ("tracker".to_string(), source))?;
 
     // ---- tracker: the applied-state row ----
-    record_applied(session, bundle)
+    record_applied(session, cfg, bundle)
         .await
         .map_err(|source| ("tracker".to_string(), source))?;
 
     // ---- history: one append-only success row ----
-    append_history(session, &success_history_event(bundle, cfg, ctx))
+    append_history(session, cfg, &success_history_event(bundle, cfg, ctx))
         .await
         .map_err(|source| ("history".to_string(), source))?;
 
@@ -1441,7 +1444,7 @@ async fn run_schema_down(
         .map_err(|source| ("tracker".to_string(), source))?;
 
     // ---- history: one append-only down row ----
-    append_history(session, &schema_down_history_event(bundle, cfg, ctx))
+    append_history(session, cfg, &schema_down_history_event(bundle, cfg, ctx))
         .await
         .map_err(|source| ("history".to_string(), source))?;
 

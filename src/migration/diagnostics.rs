@@ -10,9 +10,10 @@
 //! could leak through. Row data is never passed into this module.
 //!
 //! A second, best-effort step then appends a concise `failed` row to
-//! `__migration_history` in a NEW transaction; if that database write
-//! fails it is simply ignored — the local file is the record — and no
-//! history success is claimed. Detailed errors never reach the database.
+//! the configured history table in a NEW transaction; if that database
+//! write fails it is simply ignored — the local file is the record —
+//! and no history success is claimed. Detailed errors never reach the
+//! database.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use serde::Serialize;
 
 use crate::db::DbSession;
 use crate::error::ToolError;
+use crate::migration::config::MigrationConfig;
 use crate::migration::history::{HistoryEvent, append_history};
 use crate::migration::runner::AttemptReport;
 
@@ -134,13 +136,15 @@ pub fn write_diagnostic(
 /// Persist the failure trace after the transaction rollback (which has
 /// already happened when this is called): first the local diagnostic
 /// file — printed to stderr instead if the file write itself fails —
-/// then a best-effort concise `failed` history row in a NEW transaction.
+/// then a best-effort concise `failed` history row (in the configured
+/// history table) in a NEW transaction.
 ///
 /// A failed history attempt is ignored (the local file is the record)
 /// and history success is never claimed; detailed errors stay local.
 pub(crate) async fn record_failure(
     project: &Path,
     session: &mut impl DbSession,
+    cfg: &MigrationConfig,
     event: &HistoryEvent,
     attempt: &AttemptReport,
     detail: &str,
@@ -164,7 +168,7 @@ pub(crate) async fn record_failure(
     // never reported as history-recorded.
     if session.begin().await.is_ok() {
         let recorded =
-            append_history(session, event).await.is_ok() && session.commit().await.is_ok();
+            append_history(session, cfg, event).await.is_ok() && session.commit().await.is_ok();
         if !recorded {
             let _ = session.rollback().await;
         }

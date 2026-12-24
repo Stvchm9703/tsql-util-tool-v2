@@ -148,6 +148,7 @@ pub async fn apply_down_in_project(
     diagnostics::record_failure(
         project,
         session,
+        cfg,
         &event,
         &failure.report,
         &failure.source.to_string(),
@@ -251,9 +252,13 @@ async fn run_down(
         .map_err(|source| ("tracker".to_string(), source))?;
 
     // ---- history: one append-only down row ----
-    append_history(session, &down_history_event(bundle, cfg, ctx, plan.kind))
-        .await
-        .map_err(|source| ("history".to_string(), source))?;
+    append_history(
+        session,
+        cfg,
+        &down_history_event(bundle, cfg, ctx, plan.kind),
+    )
+    .await
+    .map_err(|source| ("history".to_string(), source))?;
 
     // ---- commit ----
     session

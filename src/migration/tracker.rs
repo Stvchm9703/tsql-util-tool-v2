@@ -9,11 +9,6 @@ use super::config::MigrationConfig;
 use super::file::parse_migration_filename;
 use super::repository::legacy_up_checksum;
 
-/// Default tracker table, identical to the Python tool's
-/// `dbo.__migrations` (`record_applied` targets it; the table name is
-/// validated at config time and never concatenated from data).
-const DEFAULT_TRACKING: &str = "dbo.__migrations";
-
 /// Qualified table name; identifiers were validated at config time.
 fn qualified(schema: &str, table: &str) -> String {
     format!("{schema}.{table}")
@@ -22,9 +17,11 @@ fn qualified(schema: &str, table: &str) -> String {
 /// Ensure the tracker table exists with the exact Python-compatible
 /// columns (version, name, applied_at, checksum) plus the new
 /// `checksum_kind` column, default `'legacy-up'`, added idempotently so
-/// an existing Python-era table is upgraded in place. Also creates the
-/// append-only history table (see [`super::history`]). Never updates or
-/// deletes data.
+/// an existing Python-era table is upgraded in place, and a unique
+/// version index on the tracker (skipped when the index already exists
+/// or the table holds duplicate versions, so a duplicated table is
+/// never blocked). Also creates the append-only history table (see
+/// [`super::history`]). Never updates or deletes data.
 pub async fn ensure_tracking_schema(
     session: &mut impl DbSession,
     cfg: &MigrationConfig,
@@ -63,7 +60,25 @@ pub async fn ensure_tracking_schema(
         )
         .await?;
 
-    // 3. Append-only history table with a unique run id.
+    // 3. Unique version index: created only when it does not exist AND
+    //    the tracker holds no duplicate versions, so a table that
+    //    already has duplicates is left as-is and never blocks
+    //    migrations (closing the concurrent-apply race window between
+    //    preflight and lock).
+    session
+        .execute(
+            &format!(
+                "IF NOT EXISTS (SELECT 1 FROM sys.indexes \
+                 WHERE name = N'UX_{table}_version' AND object_id = OBJECT_ID(N'{tracker}')) \
+                 AND NOT EXISTS (SELECT version FROM {tracker} GROUP BY version HAVING COUNT(*) > 1) \
+                 CREATE UNIQUE INDEX UX_{table}_version ON {tracker} (version)",
+                table = cfg.tracking_table
+            ),
+            &[],
+        )
+        .await?;
+
+    // 4. Append-only history table with a unique run id.
     let history = qualified(&cfg.tracking_schema, &cfg.history_table);
     session
         .execute(
@@ -102,13 +117,19 @@ pub async fn ensure_tracking_schema(
 
 /// Record one migration as applied: a single INSERT into the tracker
 /// table (the only write this module ever issues — no UPDATE, no
-/// DELETE). The checksum kind distinguishes Python-era up-section
-/// digests (`legacy-up`) from format-2 bundle digests (`bundle-sha256`),
+/// DELETE). The table name comes from the validated config
+/// (`{tracking_schema}.{tracking_table}`, default `dbo.__migrations`),
+/// exactly like the read side in [`super::repository`], so a project
+/// that renames the tracker never splits reads from writes. The
+/// checksum kind distinguishes Python-era up-section digests
+/// (`legacy-up`) from format-2 bundle digests (`bundle-sha256`),
 /// so legacy applied files keep their Python-era checksum identity.
 pub async fn record_applied(
     session: &mut impl DbSession,
+    cfg: &MigrationConfig,
     bundle: &MigrationBundle,
 ) -> Result<(), ToolError> {
+    let tracker = qualified(&cfg.tracking_schema, &cfg.tracking_table);
     let kind = if bundle.checksum == legacy_up_checksum(bundle) {
         "legacy-up"
     } else {
@@ -129,7 +150,7 @@ pub async fn record_applied(
     session
         .execute(
             &format!(
-                "INSERT INTO {DEFAULT_TRACKING} \
+                "INSERT INTO {tracker} \
                  (version, name, applied_at, checksum, checksum_kind) \
                  VALUES (@P1, @P2, SYSUTCDATETIME(), @P3, @P4)"
             ),

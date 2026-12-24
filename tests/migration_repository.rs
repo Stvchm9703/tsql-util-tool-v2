@@ -35,6 +35,21 @@ fn default_config() -> MigrationConfig {
     read_migration_config(&root).unwrap()
 }
 
+/// Config with non-default tracker/history table names
+/// (`ops.applied` / `ops.log`), exercising the config-validated name
+/// path of the write side.
+fn configured_config() -> MigrationConfig {
+    let root = temp_root("cfg-ops");
+    fs::write(
+        root.join("migrate.toml"),
+        "tracking_schema = \"ops\"\ntracking_table = \"applied\"\n\
+         history_table = \"log\"\ndefault_author = \"migrator\"\n\
+         [engine]\nkind = \"sqlserver\"\ndialect = \"tsql\"\ncompatibility_level = 140\n",
+    )
+    .unwrap();
+    read_migration_config(&root).unwrap()
+}
+
 /// A legacy (Python-era) migration file with no format header.
 fn write_legacy(root: &Path) -> MigrationBundle {
     let path = root.join("20200101_000000_legacy_thing.sql");
@@ -181,14 +196,22 @@ async fn history_is_append_only() {
     assert_eq!(session.calls.len(), ddl_len * 2);
 
     let before = session.calls.len();
-    record_applied(&mut session, &bundle).await.unwrap();
-    append_history(&mut session, &history_event("run-1", "up", "succeeded"))
-        .await
-        .unwrap();
-    append_history(&mut session, &history_event("run-2", "down", "succeeded"))
-        .await
-        .unwrap();
-    append_history(&mut session, &history_event("run-3", "up", "failed"))
+    record_applied(&mut session, &cfg, &bundle).await.unwrap();
+    append_history(
+        &mut session,
+        &cfg,
+        &history_event("run-1", "up", "succeeded"),
+    )
+    .await
+    .unwrap();
+    append_history(
+        &mut session,
+        &cfg,
+        &history_event("run-2", "down", "succeeded"),
+    )
+    .await
+    .unwrap();
+    append_history(&mut session, &cfg, &history_event("run-3", "up", "failed"))
         .await
         .unwrap();
 
@@ -220,6 +243,81 @@ async fn history_is_append_only() {
             "history must be append-only: {sql}"
         );
     }
+}
+
+/// Writes use the configured tracker/history table names: with
+/// `tracking_schema = "ops"`, `tracking_table = "applied"` and
+/// `history_table = "log"`, `record_applied` inserts into `ops.applied`
+/// and `append_history` into `ops.log`; no statement mentions the
+/// `dbo.__migration*` defaults (reads and writes must never split
+/// across two tables).
+#[tokio::test]
+async fn configured_table_names_are_used_for_writes() {
+    let root = temp_root("configured-writes");
+    let cfg = configured_config();
+    let bundle = write_legacy(&root);
+
+    let mut session = FakeSession::new();
+    record_applied(&mut session, &cfg, &bundle).await.unwrap();
+    append_history(
+        &mut session,
+        &cfg,
+        &history_event("run-1", "up", "succeeded"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(session.calls.len(), 2);
+    assert!(
+        session.calls[0].0.starts_with("INSERT INTO ops.applied"),
+        "tracker insert must target ops.applied: {}",
+        session.calls[0].0
+    );
+    assert!(
+        session.calls[1].0.starts_with("INSERT INTO ops.log"),
+        "history insert must target ops.log: {}",
+        session.calls[1].0
+    );
+    for (sql, _) in &session.calls {
+        assert!(
+            !sql.contains("dbo.__migration"),
+            "configured names must replace the dbo defaults: {sql}"
+        );
+    }
+}
+
+/// `ensure_tracking_schema` creates exactly one unique version index
+/// named after the configured tracker table, and the creation is
+/// guarded twice: it is skipped when the index already exists AND when
+/// the tracker already holds duplicate versions — a duplicated table is
+/// left as-is and never blocks migrations.
+#[tokio::test]
+async fn tracker_gets_a_unique_version_index_unless_duplicates_exist() {
+    let cfg = configured_config();
+
+    let mut session = FakeSession::new();
+    ensure_tracking_schema(&mut session, &cfg).await.unwrap();
+
+    let index_stmts: Vec<&str> = session
+        .calls
+        .iter()
+        .map(|(sql, _)| sql.as_str())
+        .filter(|sql| sql.contains("CREATE UNIQUE INDEX UX_applied_version"))
+        .collect();
+    assert_eq!(
+        index_stmts.len(),
+        1,
+        "exactly one guarded version-index statement, got: {index_stmts:?}"
+    );
+    let sql = index_stmts[0];
+    assert!(
+        sql.contains("IF NOT EXISTS (SELECT 1 FROM sys.indexes"),
+        "index creation must be guarded by an index-existence check: {sql}"
+    );
+    assert!(
+        sql.contains("HAVING COUNT(*) > 1"),
+        "index creation must be skipped when duplicate versions exist: {sql}"
+    );
 }
 
 /// A soft-delete table without an explicit deleted_value (and no project

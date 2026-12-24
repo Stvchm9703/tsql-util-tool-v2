@@ -71,13 +71,17 @@ pub fn failure_history_event(
     }
 }
 
-/// Append one history event: a single INSERT, nothing else. The table is
-/// created idempotently by
-/// [`super::tracker::ensure_tracking_schema`], which uses the
-/// config-validated history table name (default
-/// `dbo.__migration_history`, identical to the one below).
+/// Append one history event: a single INSERT, nothing else. The table
+/// name comes from the validated config
+/// (`{tracking_schema}.{history_table}`, default
+/// `dbo.__migration_history`), exactly like the read side in
+/// [`super::repository`], so a project that renames the history table
+/// never splits reads from writes. The table is created idempotently by
+/// [`super::tracker::ensure_tracking_schema`], which uses the same
+/// config-validated name.
 pub async fn append_history(
     session: &mut impl DbSession,
+    cfg: &MigrationConfig,
     event: &HistoryEvent,
 ) -> Result<(), ToolError> {
     if !matches!(event.direction.as_str(), "up" | "down") {
@@ -103,12 +107,16 @@ pub async fn append_history(
         ));
     }
 
+    let history = format!("{}.{}", cfg.tracking_schema, cfg.history_table);
+
     session
         .execute(
-            "INSERT INTO dbo.__migration_history \
-             (run_id, version, direction, outcome, author, started_at, finished_at, \
-              checksum_kind, checksum, inserted, updated, soft_deleted) \
-             VALUES (@P1, @P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12)",
+            &format!(
+                "INSERT INTO {history} \
+                 (run_id, version, direction, outcome, author, started_at, finished_at, \
+                 checksum_kind, checksum, inserted, updated, soft_deleted) \
+                 VALUES (@P1, @P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12)"
+            ),
             &[
                 DbValue::Text(event.run_id.clone()),
                 DbValue::Text(event.version.clone()),

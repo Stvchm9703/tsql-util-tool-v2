@@ -608,9 +608,10 @@ async fn stamp_baseline(
     cfg: &MigrationConfig,
     bundle: &MigrationBundle,
 ) -> Result<(), ToolError> {
-    record_applied(session, bundle).await?;
+    record_applied(session, cfg, bundle).await?;
     append_history(
         session,
+        cfg,
         &HistoryEvent {
             run_id: new_run_id(),
             version: file_version(bundle),
