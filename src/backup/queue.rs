@@ -184,6 +184,14 @@ async fn worker<S: DbSession>(session: &mut S, ctx: &WorkerCtx<'_>) {
             None => task.sql.clone(),
         };
         let column_names: Vec<String> = task.columns.iter().map(|c| c.name.clone()).collect();
+        // The catalog's declared types fix every column's Parquet storage
+        // kind before the first row, so a late first value can never clash
+        // with the schema (and every split range agrees on the types).
+        let kinds: Vec<super::parquet::ColKind> = task
+            .columns
+            .iter()
+            .map(|c| super::parquet::catalog_kind(&c.data_type))
+            .collect();
         // Bounded streaming is per job: at most one BATCH_ROWS buffer
         // per in-flight job, so peak memory stays proportional to the
         // number of workers.
@@ -191,6 +199,7 @@ async fn worker<S: DbSession>(session: &mut S, ctx: &WorkerCtx<'_>) {
         let dumped = super::parquet::write_table_parquet(
             &task.label,
             &column_names,
+            &kinds,
             &base_path,
             ctx.chunk_rows,
             &mut stream,

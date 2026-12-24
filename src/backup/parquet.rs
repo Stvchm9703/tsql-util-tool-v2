@@ -19,10 +19,12 @@
 //!   the Python `data_dumper` makes.
 //! - `BINARY`/`VARBINARY` -> Parquet binary; byte-exact and lossless.
 //!
-//! A column whose rows would need two different Parquet storage types is an
-//! error naming the table and column, never a silent coercion. Columns that
-//! are NULL in every buffered row of the first batch default to nullable
-//! UTF-8 (all-NULL), documented here.
+//! Each column's Parquet storage kind comes from the catalog's declared
+//! SQL type ([`catalog_kind`]) — never discovered from the data — so it is
+//! fixed before the first row is read and every chunk (and every split
+//! range) of a table agrees. A value that cannot be stored losslessly in
+//! the declared column type is an error naming the table and column,
+//! never a silent coercion.
 //!
 //! Rows are streamed in bounded batches ([`BATCH_ROWS`]); a whole table is
 //! never loaded into memory. A table larger than the configured chunk size
@@ -48,9 +50,10 @@ use crate::error::ToolError;
 /// Upper bound of rows buffered before one RecordBatch is flushed.
 const BATCH_ROWS: usize = 10_000;
 
-/// Parquet storage kind of one column, fixed by the first non-null value.
+/// Parquet storage kind of one column, fixed from the catalog's declared
+/// type before the first row is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColKind {
+pub(crate) enum ColKind {
     Bool,
     Int,
     Float,
@@ -130,6 +133,28 @@ fn kind_dtype(kind: ColKind) -> DataType {
         ColKind::Float => DataType::Float64,
         ColKind::Text => DataType::Utf8,
         ColKind::Bytes => DataType::Binary,
+    }
+}
+
+/// Parquet storage kind of a column from its catalog-declared SQL type.
+///
+/// The declared type fixes the file's schema BEFORE any row is read, so a
+/// column's kind can never flip mid-table: with value-driven discovery, a
+/// column that stayed NULL through the first flushed batch fixed its
+/// schema to the all-NULL UTF-8 placeholder, and its first non-null value
+/// then clashed with that frozen schema ("expected Utf8 but found Int64").
+/// Unknown type names store as UTF-8, the kind every text-like value
+/// decodes to (money arrives as exact decimal text, dates as text, XML
+/// and GUIDs as text).
+pub(crate) fn catalog_kind(data_type: &str) -> ColKind {
+    let lowered = data_type.to_ascii_lowercase();
+    let base = lowered.split('(').next().unwrap_or_default().trim();
+    match base {
+        "int" | "bigint" | "smallint" | "tinyint" => ColKind::Int,
+        "bit" => ColKind::Bool,
+        "float" | "real" => ColKind::Float,
+        "binary" | "varbinary" | "image" | "timestamp" | "rowversion" => ColKind::Bytes,
+        _ => ColKind::Text,
     }
 }
 
@@ -237,9 +262,14 @@ pub(crate) fn range_tmp_base(base: &Path, part: usize) -> PathBuf {
 ///
 /// `on_chunk(index)` is called (1-based) when a chunk file is opened and
 /// `on_rows(n)` after every flushed batch, for progress reporting.
+///
+/// `kinds` fixes every column's Parquet storage type up front (from the
+/// catalog, see [`catalog_kind`]); a value that disagrees with its
+/// column's fixed kind is an error naming the table and column.
 pub(crate) async fn write_table_parquet<'a>(
     table_label: &str,
     columns: &[String],
+    kinds: &[ColKind],
     base: &Path,
     chunk_rows: u64,
     stream: &mut Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>>,
@@ -250,6 +280,7 @@ pub(crate) async fn write_table_parquet<'a>(
     let result = write_chunks(
         table_label,
         columns,
+        kinds,
         base,
         chunk_rows,
         stream,
@@ -272,6 +303,7 @@ pub(crate) async fn write_table_parquet<'a>(
 async fn write_chunks<'a>(
     table_label: &str,
     columns: &[String],
+    kinds: &[ColKind],
     base: &Path,
     chunk_rows: u64,
     stream: &mut Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send + 'a>>,
@@ -279,9 +311,9 @@ async fn write_chunks<'a>(
     on_rows: &(dyn Fn(u64) + Sync),
     chunks: &mut Vec<WrittenChunk>,
 ) -> Result<(), ToolError> {
-    // Column storage kinds persist across chunks, so every chunk of one
-    // table agrees on its Parquet types once a non-null value fixed them.
-    let mut kinds: Vec<Option<ColKind>> = vec![None; columns.len()];
+    // Column storage kinds are fixed by the caller from the catalog's
+    // declared types, so every chunk (and every split range) of one table
+    // agrees on its Parquet schema from the first row.
     let mut exhausted = false;
 
     while !exhausted {
@@ -303,10 +335,8 @@ async fn write_chunks<'a>(
                 if writer.is_none() {
                     let fields = columns
                         .iter()
-                        .zip(&kinds)
-                        .map(|(name, k)| {
-                            Field::new(name.clone(), kind_dtype(k.unwrap_or(ColKind::Text)), true)
-                        })
+                        .zip(kinds.iter())
+                        .map(|(name, k)| Field::new(name.clone(), kind_dtype(*k), true))
                         .collect::<Vec<_>>();
                     let s: SchemaRef = Arc::new(Schema::new(fields));
                     let f = file_opt
@@ -351,18 +381,13 @@ async fn write_chunks<'a>(
                 if !row_lossy && matches!(&cell, Some(Cell::Text(s)) if s.contains('\u{FFFD}')) {
                     row_lossy = true;
                 }
-                if let Some(c) = &cell {
-                    let k = cell_kind(c);
-                    match kinds[i] {
-                        Some(fixed) if fixed != k => {
-                            return Err(ToolError::Unsupported(format!(
-                                "column {label}: value kind cannot be stored losslessly in the \
-                                 column's Parquet type"
-                            )));
-                        }
-                        None => kinds[i] = Some(k),
-                        _ => {}
-                    }
+                if let Some(c) = &cell
+                    && cell_kind(c) != kinds[i]
+                {
+                    return Err(ToolError::Unsupported(format!(
+                        "column {label}: value kind cannot be stored losslessly in the \
+                         column's Parquet type"
+                    )));
                 }
                 cells.push(cell);
             }
@@ -430,11 +455,11 @@ async fn write_chunks<'a>(
 fn write_batch(
     writer: &mut ArrowWriter<File>,
     schema: &SchemaRef,
-    kinds: &[Option<ColKind>],
+    kinds: &[ColKind],
     rows: &[Vec<Option<Cell>>],
 ) -> Result<(), ToolError> {
     let arrays: Vec<ArrayRef> = (0..kinds.len())
-        .map(|i| cells_to_array(kinds[i].unwrap_or(ColKind::Text), rows, i))
+        .map(|i| cells_to_array(kinds[i], rows, i))
         .collect();
     let batch = RecordBatch::try_new(schema.clone(), arrays)
         .map_err(|e| ToolError::Other(format!("record batch: {e}")))?;
@@ -470,17 +495,29 @@ mod tests {
 
     /// Write `rows` of one table through [`write_table_parquet`] into a
     /// fresh scratch directory; the chunk temp files are removed after.
+    /// `id` is an int column, `name` a text column, as the fixtures use.
     async fn write_rows(columns: &[&str], rows: Vec<DbRow>) -> Vec<WrittenChunk> {
         let dir = std::env::temp_dir().join(format!("tsql_parquet_lossy_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let names: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+        let kinds: Vec<ColKind> = columns
+            .iter()
+            .map(|c| {
+                if *c == "id" {
+                    ColKind::Int
+                } else {
+                    ColKind::Text
+                }
+            })
+            .collect();
         let items = rows.into_iter().map(Ok::<DbRow, ToolError>);
         let mut stream: Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send>> =
             Box::pin(stream::iter(items));
         let chunks = write_table_parquet(
             "dbo.items",
             &names,
+            &kinds,
             &dir.join("dbo.items"),
             0,
             &mut stream,
@@ -523,5 +560,92 @@ mod tests {
         // Clean text counts nothing.
         let clean = write_rows(&["id", "name"], vec![text_row(1, "a"), text_row(2, "b")]).await;
         assert_eq!(clean[0].lossy_values, 0);
+    }
+
+    #[test]
+    fn catalog_types_map_to_storage_kinds() {
+        use super::catalog_kind;
+        assert_eq!(catalog_kind("int"), ColKind::Int);
+        assert_eq!(catalog_kind("BIGINT"), ColKind::Int);
+        assert_eq!(catalog_kind("nvarchar(20)"), ColKind::Text);
+        assert_eq!(catalog_kind("money"), ColKind::Text);
+        assert_eq!(catalog_kind("datetime2(7)"), ColKind::Text);
+        assert_eq!(catalog_kind("bit"), ColKind::Bool);
+        assert_eq!(catalog_kind("float"), ColKind::Float);
+        assert_eq!(catalog_kind("varbinary(max)"), ColKind::Bytes);
+        assert_eq!(catalog_kind("timestamp"), ColKind::Bytes);
+    }
+
+    /// The bug this regression test pins: a column whose first non-null
+    /// value arrives AFTER the first flushed batch used to flip its
+    /// storage kind against an already-frozen all-NULL UTF-8 schema
+    /// ("column types must match schema types, expected Utf8 but found
+    /// Int64"). With catalog-fixed kinds the schema says Int64 from the
+    /// start and the write succeeds.
+    #[tokio::test]
+    async fn late_first_value_keeps_the_catalog_kind() {
+        let dir = std::env::temp_dir().join(format!("tsql_parquet_late_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `flag` is NULL for the whole first BATCH_ROWS batch, then an int.
+        let mut rows: Vec<DbRow> = Vec::new();
+        for id in 1..=super::BATCH_ROWS as i64 {
+            rows.push(DbRow {
+                columns: vec!["id".into(), "flag".into()],
+                values: vec![DbValue::I64(id), DbValue::Null],
+            });
+        }
+        rows.push(DbRow {
+            columns: vec!["id".into(), "flag".into()],
+            values: vec![DbValue::I64(super::BATCH_ROWS as i64 + 1), DbValue::I64(42)],
+        });
+        let items = rows.into_iter().map(Ok::<DbRow, ToolError>);
+        let mut stream: Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send>> =
+            Box::pin(stream::iter(items));
+        let chunks = write_table_parquet(
+            "dbo.items",
+            &["id".into(), "flag".into()],
+            &[ColKind::Int, ColKind::Int],
+            &dir.join("dbo.items"),
+            0,
+            &mut stream,
+            &|_| {},
+            &|_| {},
+        )
+        .await
+        .expect("the late first value must not clash with the schema");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].rows, super::BATCH_ROWS as u64 + 1);
+
+        // The written column really is Int64, with the late value present.
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let file = std::fs::File::open(&chunks[0].tmp_path).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .with_batch_size(64 * 1024)
+            .build()
+            .unwrap();
+        let mut flag_col = None;
+        let mut total = 0usize;
+        for batch in reader {
+            let batch = batch.unwrap();
+            total += batch.num_rows();
+            let flag = batch.column_by_name("flag").expect("flag column");
+            if flag_col.is_none() {
+                use arrow::datatypes::DataType;
+                assert_eq!(flag.data_type(), &DataType::Int64);
+            }
+            flag_col = Some(flag.clone());
+        }
+        assert_eq!(total, super::BATCH_ROWS + 1);
+        let array = flag_col.expect("flag array");
+        use arrow::array::Int64Array;
+        let ints = array.as_any().downcast_ref::<Int64Array>().expect("int64");
+        assert_eq!(ints.len(), super::BATCH_ROWS + 1);
+        assert_eq!(ints.value(super::BATCH_ROWS), 42);
+        for chunk in &chunks {
+            let _ = std::fs::remove_file(&chunk.tmp_path);
+        }
     }
 }
