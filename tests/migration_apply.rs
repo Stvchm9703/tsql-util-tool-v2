@@ -72,6 +72,12 @@ struct FakeSession {
     queried: Vec<String>,
     /// When set, the call with this 0-based index fails.
     fail_at: Option<usize>,
+    /// Optional hook run when the applock SQL is seen, before the lock is
+    /// answered: models a racing writer that committed while this runner
+    /// waited for the lock. It receives the committed model; its change
+    /// is mirrored into the open transaction, so the in-lock re-checks
+    /// see it and it survives this runner's rollback.
+    applock_hook: Option<Box<dyn FnOnce(&mut DbModel) + Send>>,
     /// Committed state.
     committed: DbModel,
     /// Transaction buffer; writes inside the transaction land here.
@@ -86,6 +92,7 @@ impl FakeSession {
             calls: Vec::new(),
             queried: Vec::new(),
             fail_at: None,
+            applock_hook: None,
             committed: model,
             pending: None,
             identity_insert: None,
@@ -185,7 +192,10 @@ fn parse_literal(expr: &str) -> DbValue {
     }
 }
 
-/// `SELECT c1, c2 FROM <table> WHERE k = @P1 AND ...` -> (cols, table, keys).
+/// `SELECT c1, c2 FROM <table> [WITH (UPDLOCK, HOLDLOCK)] WHERE k = @P1
+/// AND ...` -> (cols, table, keys). The runner's in-lock re-checks carry
+/// the `WITH (UPDLOCK, HOLDLOCK)` hint; the fake ignores it when matching
+/// the table.
 fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
     let after = &sql["SELECT ".len()..];
     let (cols, rest) = after.split_once(" FROM ").expect("select has FROM");
@@ -201,7 +211,12 @@ fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
         })
         .collect();
     let cols = cols.split(", ").map(|c| c.trim().to_string()).collect();
-    (cols, table.trim().to_string(), keys)
+    let table = table
+        .trim()
+        .strip_suffix(" WITH (UPDLOCK, HOLDLOCK)")
+        .unwrap_or(table.trim())
+        .to_string();
+    (cols, table, keys)
 }
 
 fn live_row_matches(row: &RowMap, keys: &[String], key_values: &[DbValue]) -> bool {
@@ -445,6 +460,16 @@ impl DbSession for FakeSession {
         self.queried.push(sql.to_string());
 
         if sql.contains("sp_getapplock") {
+            // A racing writer may have acted while this runner waited for
+            // the lock: the hook's change is committed state, visible to
+            // the in-lock re-checks inside this transaction and still
+            // there after its rollback.
+            if let Some(hook) = self.applock_hook.take() {
+                hook(&mut self.committed);
+                if let Some(pending) = &mut self.pending {
+                    *pending = self.committed.clone();
+                }
+            }
             return Ok(vec![DbRow {
                 columns: vec!["code".to_string()],
                 values: vec![DbValue::I64(0)],
@@ -1097,6 +1122,138 @@ async fn stale_before_snapshot_fails_without_writes() {
     assert_eq!(session.committed, expected, "live data unchanged");
     assert!(session.committed.applied.is_empty());
     assert!(session.committed.history.is_empty());
+}
+
+/// A version applied by another runner while this one waited for the
+/// application lock is refused by the in-lock re-check: phase `preflight`,
+/// no DML, and the re-check itself reads the tracker under
+/// `WITH (UPDLOCK, HOLDLOCK)`.
+#[tokio::test]
+async fn version_applied_while_waiting_is_refused() {
+    let (bundle, cfg) = bundle_and_config();
+
+    // A first runner applies the version.
+    let mut first = FakeSession::new(base_model());
+    let applied = apply_up(&mut first, &bundle, &cfg)
+        .await
+        .expect("first apply");
+    assert_eq!(applied.phase, "commit");
+
+    // A second runner passes preflight (the version is not applied yet on
+    // its snapshot); the racing apply commits while it waits for the lock.
+    let version = applied.version.clone();
+    let refused_message = format!("migration {version} is already applied; rerun refused");
+    let mut session = FakeSession::new(base_model());
+    session.applock_hook = Some(Box::new(move |model: &mut DbModel| {
+        model.applied.push(version);
+    }));
+    let failure = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "preflight");
+    assert_eq!(
+        failure.report.error_category,
+        Some("validation".to_string())
+    );
+    match &failure.source {
+        ToolError::Validation(message) => assert_eq!(message, &refused_message),
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+
+    // The applied-version re-check ran under the row lock, inside the
+    // application lock.
+    assert!(
+        session
+            .calls
+            .iter()
+            .any(|(sql, _)| sql
+                .starts_with("SELECT 1 FROM dbo.__migrations WITH (UPDLOCK, HOLDLOCK)")),
+        "the in-lock applied-version re-check carries WITH (UPDLOCK, HOLDLOCK)"
+    );
+
+    // Refused before any DML: no data write, no tracker or history write of
+    // this run, and the racing apply's tracker row survives the rollback.
+    assert!(
+        session.calls.iter().all(|(sql, _)| {
+            !(sql.starts_with("UPDATE")
+                || sql.starts_with("INSERT INTO dbo.Gizmo")
+                || sql.starts_with("INSERT INTO dbo.__migrations")
+                || sql.starts_with("INSERT INTO dbo.__migration_history"))
+        }),
+        "no DML ran before the refusal"
+    );
+    assert_eq!(
+        session.committed.tables,
+        base_model().tables,
+        "no data change was committed"
+    );
+    assert_eq!(
+        session.committed.applied,
+        vec![applied.version.clone()],
+        "only the racing apply's tracker row remains"
+    );
+    assert!(session.committed.history.is_empty());
+    assert_eq!(
+        session.calls.last().expect("calls").0,
+        "ROLLBACK TRANSACTION"
+    );
+}
+
+/// A live row changed by another writer after this runner's preflight is
+/// caught by the in-lock re-check: phase `preflight`, no DML, and the
+/// writer's value is still the live value afterwards.
+#[tokio::test]
+async fn row_changed_after_preflight_is_refused() {
+    let (bundle, cfg) = bundle_and_config();
+    let mut session = FakeSession::new(base_model());
+
+    // The racing writer changes the updated row's Name while this runner
+    // waits for the lock (preflight already passed on the old value).
+    session.applock_hook = Some(Box::new(|model: &mut DbModel| {
+        let table = model.tables.get_mut("dbo.Gizmo").expect("fixture table");
+        let row = table
+            .rows
+            .iter_mut()
+            .find(|r| r.get("Id") == Some(&DbValue::I64(10)))
+            .expect("updated row");
+        row.insert(
+            "Name".to_string(),
+            DbValue::Text("racing-writer".to_string()),
+        );
+    }));
+
+    let failure = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "preflight");
+    assert_eq!(
+        failure.report.error_category,
+        Some("validation".to_string())
+    );
+    match &failure.source {
+        // Table and column names only; never the row values.
+        ToolError::Validation(message) => assert_eq!(
+            message,
+            "table dbo.Gizmo: column Name no longer equals the snapshot before-image"
+        ),
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+
+    // No DML ran: the racing writer's value is still the live value.
+    assert!(
+        session.calls.iter().all(|(sql, _)| {
+            !(sql.starts_with("UPDATE") || sql.starts_with("INSERT INTO dbo.Gizmo"))
+        }),
+        "no DML ran before the refusal"
+    );
+    let gizmo = &session.committed.tables["dbo.Gizmo"];
+    assert_eq!(
+        gizmo.rows[0].get("Name"),
+        Some(&DbValue::Text("racing-writer".to_string())),
+        "the racing writer's value survived; nothing was overwritten"
+    );
+    assert!(session.committed.applied.is_empty());
+    assert!(session.committed.history.is_empty());
+    assert_eq!(
+        session.calls.last().expect("calls").0,
+        "ROLLBACK TRANSACTION"
+    );
 }
 
 /// IDENTITY_INSERT is turned OFF after a failed insert and rollback, so the

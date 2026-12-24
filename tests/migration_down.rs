@@ -63,6 +63,12 @@ struct FakeSession {
     calls: Vec<(String, Vec<DbValue>)>,
     /// When set, the call with this 0-based index fails.
     fail_at: Option<usize>,
+    /// Optional hook run when the applock SQL is seen, before the lock is
+    /// answered: models a racing writer that committed while this runner
+    /// waited for the lock. It receives the committed model; its change
+    /// is mirrored into the open transaction, so the in-lock re-checks
+    /// see it and it survives this runner's rollback.
+    applock_hook: Option<Box<dyn FnOnce(&mut DbModel) + Send>>,
     /// Committed state.
     committed: DbModel,
     /// Transaction buffer; writes inside the transaction land here.
@@ -76,6 +82,7 @@ impl FakeSession {
         Self {
             calls: Vec::new(),
             fail_at: None,
+            applock_hook: None,
             committed: model,
             pending: None,
             identity_insert: None,
@@ -486,6 +493,16 @@ impl DbSession for FakeSession {
         self.record(sql, params)?;
 
         if sql.contains("sp_getapplock") {
+            // A racing writer may have acted while this runner waited for
+            // the lock: the hook's change is committed state, visible to
+            // the in-lock re-checks inside this transaction and still
+            // there after its rollback.
+            if let Some(hook) = self.applock_hook.take() {
+                hook(&mut self.committed);
+                if let Some(pending) = &mut self.pending {
+                    *pending = self.committed.clone();
+                }
+            }
             return Ok(vec![DbRow {
                 columns: vec!["code".to_string()],
                 values: vec![DbValue::I64(0)],
@@ -579,7 +596,10 @@ impl DbSession for FakeSession {
     }
 }
 
-/// `SELECT c1, c2 FROM <table> WHERE k = @P1 AND ...` -> (cols, table, keys).
+/// `SELECT c1, c2 FROM <table> [WITH (UPDLOCK, HOLDLOCK)] WHERE k = @P1
+/// AND ...` -> (cols, table, keys). The runner's in-lock re-checks carry
+/// the `WITH (UPDLOCK, HOLDLOCK)` hint; the fake ignores it when matching
+/// the table.
 fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
     let after = &sql["SELECT ".len()..];
     let (cols, rest) = after.split_once(" FROM ").expect("select has FROM");
@@ -595,7 +615,12 @@ fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
         })
         .collect();
     let cols = cols.split(", ").map(|c| c.trim().to_string()).collect();
-    (cols, table.trim().to_string(), keys)
+    let table = table
+        .trim()
+        .strip_suffix(" WITH (UPDLOCK, HOLDLOCK)")
+        .unwrap_or(table.trim())
+        .to_string();
+    (cols, table, keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,5 +1089,92 @@ async fn irreversible_down_fails_before_mutation() {
         gizmo.rows[0].get("Name"),
         Some(&DbValue::Text("alpha".to_string())),
         "updated row was not restored by the refused down"
+    );
+}
+
+/// A row the up migration wrote that a later writer changed is caught by
+/// the down path's in-lock re-check of the upserts sidecar: phase
+/// `preflight`, nothing staged or restored, and the later writer's value
+/// is still the live value.
+#[tokio::test]
+async fn rollback_refuses_rows_changed_since_apply() {
+    let bundle = bundle_for(&logical_plan());
+    let cfg = config_with("dbo.Gizmo", Some(gizmo_soft_delete()));
+    let mut session = FakeSession::new(logical_model());
+    apply_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("up applies");
+
+    // A later writer changes a row the up migration upserted, directly
+    // against the live table.
+    let later_name = DbValue::Text("later-writer".to_string());
+    {
+        let table = session
+            .committed
+            .tables
+            .get_mut("dbo.Gizmo")
+            .expect("fixture table");
+        let row = table
+            .rows
+            .iter_mut()
+            .find(|r| r.get("Id") == Some(&DbValue::I64(10)))
+            .expect("upserted row");
+        row.insert("Name".to_string(), later_name.clone());
+    }
+
+    let calls_before = session.calls.len();
+    let failure = apply_down(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "preflight");
+    assert_eq!(
+        failure.report.error_category,
+        Some("validation".to_string())
+    );
+    match &failure.source {
+        // Table and column names only; never the row values.
+        ToolError::Validation(message) => assert_eq!(
+            message,
+            "table dbo.Gizmo: column Name no longer equals the snapshot before-image"
+        ),
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+
+    // Nothing was staged or restored: no DML of any kind ran after the
+    // lock, and the transaction was rolled back.
+    for (sql, _) in &session.calls[calls_before..] {
+        assert!(
+            !(sql.starts_with("UPDATE")
+                || sql.starts_with("INSERT")
+                || sql.starts_with("CREATE TABLE #stage")
+                || sql.starts_with("DELETE")),
+            "the refused down wrote nothing, saw: {sql}"
+        );
+    }
+    assert_eq!(
+        session.calls.last().expect("calls").0,
+        "ROLLBACK TRANSACTION"
+    );
+
+    // The later writer's value is still the live value; the tracker row is
+    // untouched by the refused down.
+    let gizmo = &session.committed.tables["dbo.Gizmo"];
+    let row10 = gizmo
+        .rows
+        .iter()
+        .find(|r| r.get("Id") == Some(&DbValue::I64(10)))
+        .expect("upserted row");
+    assert_eq!(
+        row10.get("Name"),
+        Some(&later_name),
+        "nothing was restored over the later writer's value"
+    );
+    assert_eq!(
+        session.committed.applied,
+        vec!["20261216_120000".to_string()],
+        "tracker row untouched by the refused down"
+    );
+    assert_eq!(
+        session.committed.history.len(),
+        1,
+        "no second history row by the refused down"
     );
 }

@@ -15,7 +15,11 @@
 //! Server 2017, compatibility level 140), that the target table/columns
 //! exist and that every affected key still equals the bundle's
 //! before-image — all before any write. A rerun of an applied version is
-//! refused before any DML.
+//! refused before any DML. Once the transaction and the application lock
+//! are held, the applied-state and before-image checks are repeated under
+//! `WITH (UPDLOCK, HOLDLOCK)`: a runner that waited for the lock cannot
+//! apply a version another runner just applied, nor overwrite rows another
+//! writer changed — a refusal there still precedes every DML.
 //!
 //! No hard DELETE is ever issued, and error text never carries row values
 //! or credentials: table/column names and counts only.
@@ -57,6 +61,29 @@ pub(crate) const READ_BATCH_ROWS: usize = 5000;
 const PARAM_BUDGET: usize = 2000;
 /// Application-lock resource shared by all apply runners.
 const APPLOCK_RESOURCE: &str = "tsql-util:migrate:apply";
+
+/// Row-lock hint a verification read appends to its table reference.
+/// [`RowLock::None`] is the plain preflight read; [`RowLock::UntilCommit`]
+/// is the re-check inside the transaction and the application lock, so a
+/// row verified there cannot change again before the commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowLock {
+    /// Plain read, no lock hint.
+    None,
+    /// `WITH (UPDLOCK, HOLDLOCK)`: the rows read stay locked until the
+    /// owning transaction ends.
+    UntilCommit,
+}
+
+impl RowLock {
+    /// Table-reference hint text (empty for [`RowLock::None`]).
+    fn table_hint(self) -> &'static str {
+        match self {
+            RowLock::None => "",
+            RowLock::UntilCommit => " WITH (UPDLOCK, HOLDLOCK)",
+        }
+    }
+}
 
 /// Row effects of one apply attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -214,6 +241,25 @@ async fn run_apply(
         .await
         .map_err(|source| ("lock".to_string(), source))?;
 
+    // ---- in-lock re-checks (no writes yet): another runner may have
+    //      applied this version or changed the target rows while this
+    //      one waited for the lock. The re-checked rows are held until
+    //      commit; a refusal here reports preflight and rolls back with
+    //      no DML run. ----
+    ensure_not_applied(session, cfg, &ctx.version, RowLock::UntilCommit)
+        .await
+        .map_err(|source| ("preflight".to_string(), source))?;
+    verify_rows_match(
+        session,
+        &pre.table,
+        &pre.keys,
+        &pre.before_paths,
+        &pre.before_columns,
+        RowLock::UntilCommit,
+    )
+    .await
+    .map_err(|source| ("preflight".to_string(), source))?;
+
     // ---- stage: bound rows in bounded chunks into session temp tables ----
     let staged = stage_bundle(session, bundle, &pre)
         .await
@@ -317,10 +363,16 @@ async fn failed(
 
 /// Everything the later phases need from a passed preflight.
 struct Preflight {
+    /// Configured key columns of the target table.
+    keys: Vec<String>,
     table: String,
     manifest: BundleManifest,
     data_dir: PathBuf,
     identity_needed: bool,
+    /// Before-image sidecar part files, in manifest order.
+    before_paths: Vec<PathBuf>,
+    /// Before-image sidecar columns.
+    before_columns: Vec<String>,
 }
 
 /// Verify (with no DB writes) that this bundle can be applied right now:
@@ -371,19 +423,7 @@ async fn preflight(
     }
 
     // 4. Rerun of an applied version is refused before any DML.
-    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
-    validate_name("tracking table", &tracking)?;
-    let applied = session
-        .query(
-            &format!("SELECT 1 FROM {tracking} WHERE version = @P1"),
-            &[DbValue::Text(version.to_string())],
-        )
-        .await?;
-    if !applied.is_empty() {
-        return Err(ToolError::Validation(format!(
-            "migration {version} is already applied; rerun refused"
-        )));
-    }
+    ensure_not_applied(session, cfg, version, RowLock::None).await?;
 
     // 5. Live table and columns exist; detect identity columns so INSERT
     //    can be wrapped in IDENTITY_INSERT when it needs to be.
@@ -441,40 +481,48 @@ async fn preflight(
     //    like the bundle's before snapshot (drift fails preflight, and
     //    nothing is written).
     let before_paths = sidecar_paths(&data_dir, &manifest, BundleRole::Before)?;
-    verify_before_images(
+    verify_rows_match(
         session,
         &table,
         &policy.key_columns,
         &before_paths,
         &before_columns,
+        RowLock::None,
     )
     .await?;
 
     Ok(Preflight {
+        keys: policy.key_columns.clone(),
         table,
         manifest,
         data_dir,
         identity_needed,
+        before_paths,
+        before_columns,
     })
 }
 
-/// Stream the before-image sidecars (every part file of the stream, in
-/// manifest order) in bounded batches and require each affected key to
-/// still live-match its before image. Never reports row values, only table
-/// and column names.
-async fn verify_before_images(
+/// Stream one sidecar stream (every part file, in manifest order) in
+/// bounded batches and require each affected key to still live-match its
+/// snapshot image — the before image on the up path, the upsert image on
+/// the down path. `lock` adds `WITH (UPDLOCK, HOLDLOCK)` for the re-check
+/// under the application lock, so a verified row cannot change again
+/// before the commit. Never reports row values, only table and column
+/// names.
+pub(crate) async fn verify_rows_match(
     session: &mut impl DbSession,
     table: &str,
     keys: &[String],
-    before_paths: &[PathBuf],
-    before_columns: &[String],
+    paths: &[PathBuf],
+    columns: &[String],
+    lock: RowLock,
 ) -> Result<(), ToolError> {
-    if keys.is_empty() || before_columns.is_empty() {
+    if keys.is_empty() || columns.is_empty() {
         return Ok(());
     }
     let mut key_indexes = Vec::with_capacity(keys.len());
     for key in keys {
-        let Some(index) = before_columns.iter().position(|c| c == key) else {
+        let Some(index) = columns.iter().position(|c| c == key) else {
             return Err(ToolError::Validation(format!(
                 "table {table}: before-image sidecar has no key column {key}"
             )));
@@ -487,10 +535,10 @@ async fn verify_before_images(
         .map(|(i, key)| format!("{key} = @P{}", i + 1))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let select_list = before_columns.join(", ");
+    let select_list = columns.join(", ");
 
-    for before_path in before_paths {
-        let mut reader = open_reader(before_path, READ_BATCH_ROWS)?;
+    for path in paths {
+        let mut reader = open_reader(path, READ_BATCH_ROWS)?;
         for batch in reader.by_ref() {
             let batch: RecordBatch = batch.map_err(|e| {
                 ToolError::Validation(format!("before-image sidecar read failed: {e}"))
@@ -502,7 +550,10 @@ async fn verify_before_images(
                 }
                 let live = session
                     .query(
-                        &format!("SELECT {select_list} FROM {table} WHERE {predicate}"),
+                        &format!(
+                            "SELECT {select_list} FROM {table}{hint} WHERE {predicate}",
+                            hint = lock.table_hint()
+                        ),
                         &params,
                     )
                     .await?;
@@ -511,7 +562,7 @@ async fn verify_before_images(
                         "table {table}: a snapshot before-image key is no longer present live"
                     )));
                 };
-                for (index, column) in before_columns.iter().enumerate() {
+                for (index, column) in columns.iter().enumerate() {
                     let staged = cell_value(batch.column(index), row)?;
                     let Some(actual) = live_row.values.get(index) else {
                         return Err(ToolError::Validation(format!(
@@ -526,6 +577,64 @@ async fn verify_before_images(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Applied-state check of the up paths: a version already recorded in the
+/// tracker is refused. [`RowLock::None`] serves the preflight read;
+/// [`RowLock::UntilCommit`] serves the re-check inside the transaction
+/// and the application lock, where a racing apply's committed row must
+/// still be visible.
+pub(crate) async fn ensure_not_applied(
+    session: &mut impl DbSession,
+    cfg: &MigrationConfig,
+    version: &str,
+    lock: RowLock,
+) -> Result<(), ToolError> {
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    validate_name("tracking table", &tracking)?;
+    let applied = session
+        .query(
+            &format!(
+                "SELECT 1 FROM {tracking}{hint} WHERE version = @P1",
+                hint = lock.table_hint()
+            ),
+            &[DbValue::Text(version.to_string())],
+        )
+        .await?;
+    if !applied.is_empty() {
+        return Err(ToolError::Validation(format!(
+            "migration {version} is already applied; rerun refused"
+        )));
+    }
+    Ok(())
+}
+
+/// Applied-state check of the down paths: the version must still be
+/// recorded in the tracker when the runner acts on it, with the same
+/// lock-hint contract as [`ensure_not_applied`].
+pub(crate) async fn ensure_applied(
+    session: &mut impl DbSession,
+    cfg: &MigrationConfig,
+    version: &str,
+    lock: RowLock,
+) -> Result<(), ToolError> {
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    validate_name("tracking table", &tracking)?;
+    let applied = session
+        .query(
+            &format!(
+                "SELECT 1 FROM {tracking}{hint} WHERE version = @P1",
+                hint = lock.table_hint()
+            ),
+            &[DbValue::Text(version.to_string())],
+        )
+        .await?;
+    if applied.is_empty() {
+        return Err(ToolError::Validation(format!(
+            "migration {version} is not applied; down refused"
+        )));
     }
     Ok(())
 }
@@ -1294,19 +1403,7 @@ async fn schema_preflight(
         }
     }
     // Rerun of an applied version is refused before any write.
-    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
-    validate_name("tracking table", &tracking)?;
-    let applied = session
-        .query(
-            &format!("SELECT 1 FROM {tracking} WHERE version = @P1"),
-            &[DbValue::Text(version.to_string())],
-        )
-        .await?;
-    if !applied.is_empty() {
-        return Err(ToolError::Validation(format!(
-            "migration {version} is already applied; rerun refused"
-        )));
-    }
+    ensure_not_applied(session, cfg, version, RowLock::None).await?;
     Ok(())
 }
 
@@ -1330,6 +1427,13 @@ async fn run_schema_up(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock re-check: the version must still be unapplied when the
+    //      lock is finally held; a racing apply's tracker row is refused
+    //      before any script batch runs. ----
+    ensure_not_applied(session, cfg, &ctx.version, RowLock::UntilCommit)
+        .await
+        .map_err(|source| ("preflight".to_string(), source))?;
 
     // ---- update: the script, batch by batch (GO splitting) ----
     execute_script_batches(session, &bundle.up_sql)
@@ -1415,6 +1519,13 @@ async fn run_schema_down(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock re-check: the version must still be applied when the
+    //      lock is finally held; a racing down that removed the tracker
+    //      row is refused before any script batch runs. ----
+    ensure_applied(session, cfg, &ctx.version, RowLock::UntilCommit)
+        .await
+        .map_err(|source| ("preflight".to_string(), source))?;
 
     // ---- update: the down script, batch by batch ----
     execute_script_batches(session, &down_sql)
@@ -1728,6 +1839,10 @@ mod stream_bundle_tests {
             manifest: manifest.clone(),
             data_dir: data_dir.clone(),
             identity_needed: false,
+            // Unused by stage_bundle: the in-lock re-checks own them.
+            keys: Vec::new(),
+            before_paths: Vec::new(),
+            before_columns: Vec::new(),
         };
         let mut session = StageFake::new();
         stage_bundle(&mut session, &bundle, &pre)

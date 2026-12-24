@@ -172,7 +172,10 @@ fn parse_literal(expr: &str) -> DbValue {
     }
 }
 
-/// `SELECT c1, c2 FROM <table> WHERE k = @P1 AND ...` -> (cols, table, keys).
+/// `SELECT c1, c2 FROM <table> [WITH (UPDLOCK, HOLDLOCK)] WHERE k = @P1
+/// AND ...` -> (cols, table, keys). The runner's in-lock re-checks carry
+/// the `WITH (UPDLOCK, HOLDLOCK)` hint; the fake ignores it when matching
+/// the table.
 fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
     let after = &sql["SELECT ".len()..];
     let (cols, rest) = after.split_once(" FROM ").expect("select has FROM");
@@ -188,7 +191,12 @@ fn parse_select(sql: &str) -> (Vec<String>, String, Vec<String>) {
         })
         .collect();
     let cols = cols.split(", ").map(|c| c.trim().to_string()).collect();
-    (cols, table.trim().to_string(), keys)
+    let table = table
+        .trim()
+        .strip_suffix(" WITH (UPDLOCK, HOLDLOCK)")
+        .unwrap_or(table.trim())
+        .to_string();
+    (cols, table, keys)
 }
 
 fn live_row_matches(row: &RowMap, keys: &[String], key_values: &[DbValue]) -> bool {

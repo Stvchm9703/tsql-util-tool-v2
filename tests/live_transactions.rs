@@ -123,6 +123,78 @@ async fn second_runner_cannot_take_the_lock() {
     let _ = b.rollback().await;
 }
 
+/// The in-lock re-check primitive: while one runner's transaction holds
+/// the exclusive application lock, a `SELECT ... WITH (UPDLOCK, HOLDLOCK)`
+/// on the tracker under that transaction succeeds and sees a tracker row
+/// committed by another session after the transaction opened — exactly
+/// what the runner's applied-version re-check must observe to refuse a
+/// racing apply.
+#[tokio::test]
+async fn lock_rechecks_stop_a_racing_apply() {
+    let mut a = session().await;
+    let mut b = session().await;
+    let cfg = live_config();
+    ensure_tracking_schema(&mut a, &cfg)
+        .await
+        .expect("tracking schema");
+
+    // A clean probe version, removed outside any transaction.
+    let version = "20991231_235959";
+    for session in [&mut a, &mut b] {
+        session
+            .execute(
+                "DELETE FROM dbo.__migrations WHERE version = @P1",
+                &[DbValue::Text(version.to_string())],
+            )
+            .await
+            .expect("probe row cleanup");
+    }
+
+    // Runner A holds the application lock inside its transaction.
+    a.begin().await.expect("a begins");
+    acquire_applock(&mut a).await.expect("a takes the lock");
+
+    // Runner B commits the same version's tracker row while A holds the
+    // lock (B never needs that lock to write the row).
+    b.begin().await.expect("b begins");
+    b.execute(
+        "INSERT INTO dbo.__migrations (version, name, applied_at, checksum, checksum_kind) \
+         VALUES (@P1, @P2, SYSUTCDATETIME(), @P3, @P4)",
+        &[
+            DbValue::Text(version.to_string()),
+            DbValue::Text("probe".to_string()),
+            DbValue::Text("0".repeat(64)),
+            DbValue::Text("bundle-sha256".to_string()),
+        ],
+    )
+    .await
+    .expect("b records the racing apply");
+    b.commit().await.expect("b commits");
+
+    // A's in-lock re-check: the hinted SELECT succeeds under A's open
+    // transaction and sees B's committed row.
+    let rows = a
+        .query(
+            "SELECT 1 FROM dbo.__migrations WITH (UPDLOCK, HOLDLOCK) WHERE version = @P1",
+            &[DbValue::Text(version.to_string())],
+        )
+        .await
+        .expect("the in-lock re-check reads the tracker under the row lock");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the racing apply's committed tracker row is visible under the lock"
+    );
+
+    let _ = a.rollback().await;
+    a.execute(
+        "DELETE FROM dbo.__migrations WHERE version = @P1",
+        &[DbValue::Text(version.to_string())],
+    )
+    .await
+    .expect("probe row cleanup");
+}
+
 // ---------------------------------------------------------------------------
 // The full data-bundle cycle: apply, refused rerun, exact down.
 // ---------------------------------------------------------------------------

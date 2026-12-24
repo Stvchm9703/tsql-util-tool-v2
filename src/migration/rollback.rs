@@ -11,10 +11,13 @@
 //! before any database change, with the tracker row untouched.
 //!
 //! Everything runs in one session transaction under the same exclusive
-//! `sp_getapplock` as the up runner: the applied-state tracker row is
-//! removed and one append-only down history row is written only after the
-//! reversal succeeded; any failure at any phase rolls the transaction
-//! back. No hard DELETE is ever issued against a data table (the only
+//! `sp_getapplock` as the up runner: once the lock is held, every row the
+//! up migration wrote is re-verified against the bundle's upsert image
+//! under `WITH (UPDLOCK, HOLDLOCK)` — rows changed since the apply are
+//! refused before any restore or soft-delete DML — then the applied-state
+//! tracker row is removed and one append-only down history row is written
+//! only after the reversal succeeded; any failure at any phase rolls the
+//! transaction back. No hard DELETE is ever issued against a data table (the only
 //! DELETE is the tracker-row removal), and error text never carries row
 //! values or credentials.
 
@@ -34,10 +37,10 @@ use crate::migration::diagnostics;
 use crate::migration::history::{HistoryEvent, append_history, failure_history_event};
 use crate::migration::repository::legacy_up_checksum;
 use crate::migration::runner::{
-    AttemptReport, Counts, MigrationFailure, READ_BATCH_ROWS, acquire_applock, bundle_version,
-    cell_value, error_category, format_run_id, format_timestamp, open_reader, read_manifest,
-    sidecar_columns, sidecar_paths, split_statements, stage_rows, truncate, unix_now,
-    validate_name, verify_bundle,
+    AttemptReport, Counts, MigrationFailure, READ_BATCH_ROWS, RowLock, acquire_applock,
+    bundle_version, cell_value, ensure_applied, error_category, format_run_id, format_timestamp,
+    open_reader, read_manifest, sidecar_columns, sidecar_paths, split_statements, stage_rows,
+    truncate, unix_now, validate_name, verify_bundle, verify_rows_match,
 };
 
 /// Reversibility of this bundle's down, derived from the bundle contents
@@ -58,6 +61,10 @@ struct DownPlan {
     data_dir: PathBuf,
     keys: Vec<String>,
     before_columns: Vec<String>,
+    /// Columns of the upserts sidecar (the image the up migration wrote).
+    upserts_columns: Vec<String>,
+    /// Part files of the upserts sidecar, in manifest order.
+    upserts_paths: Vec<PathBuf>,
     /// Keys the up migration inserted (empty for an Exact down).
     inserted_keys: Vec<Vec<DbValue>>,
     /// Soft-delete policy used by a Logical down.
@@ -178,6 +185,22 @@ async fn run_down(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock re-check (no writes yet): every row the up migration
+    //      wrote must still hold the bundle's upsert image, so a restore
+    //      never overwrites a later writer's change. The re-checked rows
+    //      are held until commit; a refusal here reports preflight and
+    //      rolls back before any staging or restore DML. ----
+    verify_rows_match(
+        session,
+        &plan.table,
+        &plan.keys,
+        &plan.upserts_paths,
+        &plan.upserts_columns,
+        RowLock::UntilCommit,
+    )
+    .await
+    .map_err(|source| ("preflight".to_string(), source))?;
 
     // ---- stage: the before image, bound in bounded chunks ----
     if !plan.before_columns.is_empty() {
@@ -363,19 +386,7 @@ async fn preflight_down(
     }
 
     // 5. Applied state: down only runs for an applied version.
-    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
-    validate_name("tracking table", &tracking)?;
-    let applied = session
-        .query(
-            &format!("SELECT 1 FROM {tracking} WHERE version = @P1"),
-            &[DbValue::Text(version.to_string())],
-        )
-        .await?;
-    if applied.is_empty() {
-        return Err(ToolError::Validation(format!(
-            "migration {version} is not applied; down refused"
-        )));
-    }
+    ensure_applied(session, cfg, version, RowLock::None).await?;
 
     // 6. Live table and columns exist.
     let before_columns = sidecar_columns(&data_dir, &manifest, BundleRole::Before)?;
@@ -457,6 +468,7 @@ async fn preflight_down(
             before_stage_ddl = Some(statement);
         }
     }
+    let upserts_paths = sidecar_paths(&data_dir, &manifest, BundleRole::Upserts)?;
 
     Ok(DownPlan {
         kind,
@@ -465,6 +477,8 @@ async fn preflight_down(
         data_dir,
         keys: policy.key_columns.clone(),
         before_columns,
+        upserts_columns,
+        upserts_paths,
         inserted_keys,
         policy: soft_delete,
         restore_stmt,
