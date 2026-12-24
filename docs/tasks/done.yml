@@ -148,3 +148,58 @@ tasks:
     file: docs/tasks/T5/P3-A_document_parallel_jobs_and_restore_data_load.mdx
     completed: 2026-12-16
     commit: 7f8688c
+  - id: T6-P1A
+    title: "Read every column value exactly"
+    file: docs/tasks/T6/P1-A_read_every_column_value_exactly.mdx
+    completed: 2026-12-24
+    commit: eae7e00
+  - id: T6-P2B
+    title: "Backup output safety"
+    file: docs/tasks/T6/P2-B_backup_output_safety.mdx
+    completed: 2026-12-24
+    commit: eb3b782
+  - id: T6-P3B
+    title: "Plan and queue backup workers"
+    file: docs/tasks/T6/P3-B_plan_and_queue_backup_workers.mdx
+    completed: 2026-12-24
+    commit: d6e7118
+  - id: T6-P2A
+    title: "Send transaction and session SQL as batches"
+    file: docs/tasks/T6/P2-A_send_transaction_and_session_sql_as_batches.mdx
+    completed: 2026-12-24
+    commit: f669e0c
+  - id: T6-P3A
+    title: "Restore loads what backup saved"
+    file: docs/tasks/T6/P3-A_restore_loads_what_backup_saved.mdx
+    completed: 2026-12-24
+    commit: bfb0dab
+  - id: T6-P4C
+    title: "Removed-keys stub column fails preflight"
+    file: docs/tasks/T6/P4-C_removed_keys_stub_column_fails_preflight.mdx
+    completed: 2026-12-24
+    commit: cf3afe3
+  - id: T6-P4A
+    title: "Honour configured tracker tables"
+    file: docs/tasks/T6/P4-A_honour_configured_tracker_tables.mdx
+    completed: 2026-12-24
+    commit: bc17615
+  - id: T6-P4B
+    title: "Live round trip acceptance"
+    file: docs/tasks/T6/P4-B_live_round_trip_acceptance.mdx
+    completed: 2026-12-24
+    commit: fc4f98b
+  - id: T6-P5A
+    title: "Verify migration state under the lock"
+    file: docs/tasks/T6/P5-A_verify_migration_state_under_the_lock.mdx
+    completed: 2026-12-24
+    commit: e6d85c2
+  - id: T6-P5B
+    title: "Split large tables across workers"
+    file: docs/tasks/T6/P5-B_split_large_tables_across_workers.mdx
+    completed: 2026-12-24
+    commit: 4650800
+  - id: T6-P6A
+    title: "Point in time backup from a database snapshot"
+    file: docs/tasks/T6/P6-A_point_in_time_backup_from_a_database_snapshot.mdx
+    completed: 2026-12-24
+    commit: c6e29e9

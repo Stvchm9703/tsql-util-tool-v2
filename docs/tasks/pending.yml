@@ -1,41 +1,5 @@
 tasks:
-  - id: T6-P1A
-    title: "Read every column value exactly"
-    file: docs/tasks/T6/P1-A_read_every_column_value_exactly.mdx
-    depends_on: []
-  - id: T6-P2A
-    title: "Send transaction and session SQL as batches"
-    file: docs/tasks/T6/P2-A_send_transaction_and_session_sql_as_batches.mdx
-    depends_on: [T6-P1A]
-  - id: T6-P2B
-    title: "Backup output safety"
-    file: docs/tasks/T6/P2-B_backup_output_safety.mdx
-    depends_on: [T6-P1A]
-  - id: T6-P3A
-    title: "Restore loads what backup saved"
-    file: docs/tasks/T6/P3-A_restore_loads_what_backup_saved.mdx
-    depends_on: [T6-P2A]
-  - id: T6-P3B
-    title: "Plan and queue backup workers"
-    file: docs/tasks/T6/P3-B_plan_and_queue_backup_workers.mdx
-    depends_on: [T6-P2B]
-  - id: T6-P4A
-    title: "Honour configured tracker tables"
-    file: docs/tasks/T6/P4-A_honour_configured_tracker_tables.mdx
-    depends_on: [T6-P3A]
-  - id: T6-P4B
-    title: "Live round trip acceptance"
-    file: docs/tasks/T6/P4-B_live_round_trip_acceptance.mdx
-    depends_on: [T6-P3A]
-  - id: T6-P5A
-    title: "Verify migration state under the lock"
-    file: docs/tasks/T6/P5-A_verify_migration_state_under_the_lock.mdx
-    depends_on: [T6-P4A]
-  - id: T6-P5B
-    title: "Split large tables across workers"
-    file: docs/tasks/T6/P5-B_split_large_tables_across_workers.mdx
-    depends_on: [T6-P3B, T6-P4B]
-  - id: T6-P6A
-    title: "Point in time backup from a database snapshot"
-    file: docs/tasks/T6/P6-A_point_in_time_backup_from_a_database_snapshot.mdx
-    depends_on: [T6-P5B]
+  - id: T6-P7A
+    title: "Live verification gate"
+    file: docs/tasks/T6/P7-A_live_verification_gate.mdx
+    depends_on: [T6-P2A, T6-P3A, T6-P4A, T6-P4B, T6-P5A, T6-P5B, T6-P6A]

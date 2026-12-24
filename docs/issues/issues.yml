@@ -10,3 +10,13 @@ issues:
     effort: standard
     fix_task: T2-P5B
     resolved: 2026-12-16
+  - id: T6-P3A-I1
+    task: T6-P3A
+    title: "Removed-keys stub column _row fails preflight on real tables"
+    file: docs/issues/T6-P3A-I1.md
+    status: resolved
+    created: 2026-12-24
+    agent: worker
+    model: glm-5.3
+    effort: standard
+    fix_task: T6-P4C

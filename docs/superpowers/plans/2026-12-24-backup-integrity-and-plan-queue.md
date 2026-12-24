@@ -19,7 +19,7 @@
 - Live tests run only against a **disposable** SQL Server with TCP and a SQL login, given in `TSQL_TEST_DATABASE_URL`. Never point them at the server in `.env` (192.168.98.7). LocalDB does not work: the driver cannot use named pipes.
 - Live tests that use more than one worker use `#[tokio::test(flavor = "multi_thread")]`.
 - Do not commit `copy_from_fms_uat.ps1` or anything under `.pi/`.
-- Every task ends with `cargo test` and `cargo clippy --all-targets -- -D warnings` passing.
+- Every task ends with `cargo test` passing and `cargo clippy --all-targets` clean **in the files it touched** (the repo carries pre-existing lints elsewhere: collapsible ifs in data/bundle.rs, data/plan.rs, restore/mod.rs, a large Err variant in migration, dead `is_known` in prisma/emit.rs — fix them only when a task owns that file anyway).
 
 ## Review Focus
 

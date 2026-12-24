@@ -1,0 +1,89 @@
+---
+id: T6-P7A
+taskNumber: 6
+phase: 7
+minor: "A"
+title: "Live verification gate"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+---
+
+# Task 7.A — Live verification gate
+
+## Objective
+
+Run every live test of the T6 wave against a disposable SQL Server once one
+exists, and close the wave only when they all pass. The code tasks
+T6-P2A, T6-P3A, T6-P4A, T6-P4B, T6-P5A, T6-P5B and T6-P6A were implemented
+and fake-verified without a server; their live tests were written but could
+not be RUN (no disposable SQL Server was available: the local instance is
+disabled and the session is not elevated).
+
+Depends on: T6-P2A, T6-P3A, T6-P4A, T6-P4B, T6-P5A, T6-P5B, T6-P6A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- (none; test failures found here are fixed in the owning task's files with a
+  unit test first)
+
+---
+
+## Required Public APIs
+
+```rust
+// no new APIs; this task runs what exists
+```
+
+---
+
+## Required Behaviors
+
+- Requires `TSQL_TEST_DATABASE_URL` pointing at a DISPOSABLE SQL Server
+  (2017+, TCP, SQL login). Never the server in `.env`.
+- Run, in order:
+  - `cargo test --features live-tests --test live_transactions -- --test-threads=1`
+  - `cargo test --features live-tests --test live_roundtrip -- --test-threads=1`
+  - the timing measurement owed by T6-P3B (`backup -j 1` vs `-j 8`) and the
+    measurements owed by T6-P5B/T6-P6A if their specs ask for one.
+- A failure is a bug in the owning task: reproduce with a unit test there,
+  fix it there, re-run. No behavior may be relaxed to make a live test pass.
+- On full pass: record the measurements, move this entry to `done.yml`.
+
+---
+
+## Implementation Constraints
+
+- Do not connect to any server listed in `.env`.
+- Error output must never contain credentials.
+
+---
+
+## Steps
+
+- [ ] Obtain a disposable SQL Server; put it in TSQL_TEST_DATABASE_URL
+- [ ] Run the live suites listed above
+- [ ] Fix any failure in its owning task (unit test first)
+- [ ] Record the timing measurements in the commit message
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- every test in tests/live_transactions.rs, green
+- every test in tests/live_roundtrip.rs, green
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "test: live verification gate passes (record timings)"
+```

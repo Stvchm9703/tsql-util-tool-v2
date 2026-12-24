@@ -1,0 +1,128 @@
+---
+id: T6-P4C
+taskNumber: 6
+phase: 4
+minor: "C"
+title: "Removed-keys stub column fails preflight"
+plan: "docs/superpowers/plans/2026-12-24-backup-integrity-and-plan-queue.md"
+resolves: T6-P3A-I1
+---
+
+# Task 4.C — Removed-keys stub column fails preflight
+
+## Source Issue
+
+- Issue: T6-P3A-I1 — docs/issues/T6-P3A-I1.md
+- Affected task: T6-P3A — docs/tasks/T6/P3-A_restore_loads_what_backup_saved.mdx
+
+## Problem
+
+A data bundle whose plan removes zero keys (update-only, pure-insert) is
+refused at preflight against every real table: the bundle writer publishes
+the empty removed-keys sidecar with a synthetic `_row` column, and preflight
+requires every sidecar column to exist on the live table.
+
+## Root Cause
+
+`src/data/bundle.rs` (lines 802-806) publishes the stub column so the
+declared sidecar file exists; `src/migration/runner.rs` preflight validates
+every staged column against the live table without knowing that a
+removed-keys sidecar with zero rows stages nothing and therefore places no
+demand on the live table's columns. The offline fakes masked the defect by
+adding `_row` to their fake live tables.
+
+## Solution
+
+In preflight, validate the removed-keys columns against the live table only
+when that sidecar actually holds rows (row count > 0 across its part
+files). A removed-keys sidecar with zero rows — whatever its columns,
+including the synthetic `_row` — is skipped for the live-column check; the
+bundle then applies on real tables. Upserts and before-image columns keep
+today's strict validation. The on-disk bundle format is unchanged (the stub
+column is still published so the file exists). Then remove the `_row`
+workaround columns from every fake live-table fixture that carries one and
+confirm those tests still pass — the fakes must tell the truth about real
+tables.
+
+## Recommendation
+
+When a synthetic column is introduced again, give the consumers a way to
+recognize it (or gate validation on emptiness as here) instead of teaching
+every fixture to lie.
+
+## Objective
+
+Make zero-removed-keys data bundles pass preflight against real tables, and
+make the offline fixtures honest again.
+
+Depends on: T6-P3A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/migration/runner.rs (preflight live-column validation only)
+- tests/migration_apply.rs, tests/migration_down.rs (remove `_row` from fake
+  live-table column lists and any related workaround comments)
+
+---
+
+## Required Public APIs
+
+```rust
+// no signature changes
+```
+
+---
+
+## Required Behaviors
+
+- A bundle with zero removed keys passes preflight against a live table
+  that has NO `_row` column; the apply proceeds (fake end-to-end).
+- A bundle WITH removed keys whose key column is absent from the live table
+  still fails preflight with the existing message shape.
+- Upserts/before-image columns keep the strict live-column validation.
+- No fake live table lists `_row` anymore; every affected test still passes.
+- The on-disk bundle format and the staging DDL are unchanged.
+
+---
+
+## Implementation Constraints
+
+- Error text never contains row values or credentials.
+- Do NOT touch docs/, .pi/, .env, snapshots/, copy_from_fms_uat.ps1,
+  src/backup/, src/restore/, src/data/bundle.rs.
+- Do NOT run plain cargo fmt; write rustfmt-clean code.
+- No live database is available; do not connect anywhere.
+
+---
+
+## Steps
+
+- [ ] Create failing tests (fake-based, per Required Behaviors)
+- [ ] Implement the emptiness-gated validation
+- [ ] Remove the fixture workarounds
+- [ ] Run cargo test and clippy (supervisor)
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- zero_removed_keys_bundle_passes_preflight_without_row_column
+- removed_keys_with_missing_live_column_still_refused
+- no fixture lists `_row` (existing tests, unmodified semantics)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix: skip live-column validation for an empty removed-keys sidecar"
+```
