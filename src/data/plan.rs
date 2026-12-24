@@ -257,7 +257,10 @@ struct Staged {
 }
 
 /// Read `<root>/tables/<schema>.<name>.toml`.
-pub(crate) fn read_table_description(root: &Path, label: &str) -> Result<TableDescription, ToolError> {
+pub(crate) fn read_table_description(
+    root: &Path,
+    label: &str,
+) -> Result<TableDescription, ToolError> {
     let path = root.join("tables").join(format!("{label}.toml"));
     let text = std::fs::read_to_string(&path)
         .map_err(|_| ToolError::Validation(format!("table {label}: missing description file")))?;
@@ -272,14 +275,39 @@ pub(crate) fn read_table_description(root: &Path, label: &str) -> Result<TableDe
     Ok(desc)
 }
 
+/// A rowversion (`timestamp`) column: the server generates a new value on
+/// every write, so it is never inserted, updated or staged.
+pub(crate) fn is_rowversion(column: &Column) -> bool {
+    let dt = column.data_type.to_ascii_lowercase();
+    dt.contains("rowversion") || dt.contains("timestamp")
+}
+
 /// A column is mutable only when it is not generated, not an identity and
 /// not a rowversion (`timestamp`) column; those are never updated.
 pub(crate) fn is_mutable(column: &Column) -> bool {
-    let dt = column.data_type.to_ascii_lowercase();
-    column.identity.is_none()
-        && column.computed.is_none()
-        && !dt.contains("rowversion")
-        && !dt.contains("timestamp")
+    column.identity.is_none() && column.computed.is_none() && !is_rowversion(column)
+}
+
+/// A row image with the rowversion (`timestamp`) columns dropped: the
+/// server regenerates them, so they never enter a staged upsert or before
+/// image (staging one would make the generated UPDATE/INSERT statements
+/// write a rowversion column, which SQL Server rejects).
+fn stageable_row(desc: &TableDescription, row: &TypedRow) -> TypedRow {
+    if !desc.columns.iter().any(is_rowversion) {
+        return row.clone();
+    }
+    let values = row
+        .values
+        .iter()
+        .filter(|(name, _)| {
+            !desc
+                .columns
+                .iter()
+                .any(|c| &c.name == name && is_rowversion(c))
+        })
+        .cloned()
+        .collect();
+    TypedRow { values }
 }
 
 /// Stage one input snapshot's rows with collation-aware, duplicate-free keys.
@@ -434,7 +462,7 @@ pub fn plan_data_change_with_progress(
             None => {
                 ops.push(PlannedOp::Insert {
                     key: row.key.clone(),
-                    row: row.row.clone(),
+                    row: stageable_row(&desc, &row.row),
                 });
                 continue;
             }
@@ -465,7 +493,7 @@ pub fn plan_data_change_with_progress(
         if !changes.is_empty() {
             updates.push(PlannedOp::Update {
                 key: row.key.clone(),
-                before_image: before_row.row.clone(),
+                before_image: stageable_row(&desc, &before_row.row),
                 changes,
             });
         }
@@ -496,7 +524,7 @@ pub fn plan_data_change_with_progress(
                 let row = &before_staged.as_ref().unwrap().rows[i];
                 ops.push(PlannedOp::SoftDelete {
                     key: row.key.clone(),
-                    before_image: row.row.clone(),
+                    before_image: stageable_row(&desc, &row.row),
                     stamps: vec![
                         (
                             soft.status_column.clone(),

@@ -39,3 +39,5 @@ pub mod session;
 pub use session::{
     DbRow, DbSession, DbValue, SqlServerConfig, SqlServerSession, connect_sqlserver,
 };
+
+pub(crate) use session::values_tuple;

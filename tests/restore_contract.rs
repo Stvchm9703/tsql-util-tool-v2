@@ -11,8 +11,9 @@ use std::sync::Arc;
 use common::FakeSession;
 use tsql_util_tool_v2::db::DbValue;
 use tsql_util_tool_v2::description::{
-    Column, DescriptionSet, Identity, MetaDescription, ProcedureDescription, TableDescription,
-    ViewDescription, write_description,
+    AliasTypeDescription, Column, DescriptionSet, Identity, MetaDescription, ProcedureDescription,
+    SynonymDescription, TableDescription, TableTypeDescription, TypeDescription, ViewDescription,
+    write_description,
 };
 use tsql_util_tool_v2::restore::{RestoreOptions, restore_descriptions};
 
@@ -227,6 +228,20 @@ fn two_table_set() -> DescriptionSet {
     set
 }
 
+/// `dbo.users` with an identity `id`, `name`, and a `ver` rowversion
+/// (`timestamp`) column: the server generates `ver` on every write, so it
+/// must never be inserted.
+fn rowversion_users_set() -> DescriptionSet {
+    let mut set = identity_users_set();
+    set.tables[0].columns.push(Column {
+        name: "ver".into(),
+        data_type: "timestamp".into(),
+        nullable: true,
+        ..Column::default()
+    });
+    set
+}
+
 /// Write a two-column (`id` Int64, `name` Utf8) Parquet snapshot with `rows`
 /// rows (`id = i`, `name = "row{i}"`) at `path`; returns the file's SHA-256
 /// hex digest.
@@ -266,11 +281,66 @@ fn write_snapshot_parquet(path: &Path, rows: i64) -> String {
         .collect()
 }
 
+/// Three-column (`id` Int64, `name` Utf8, `ver` Utf8) Parquet snapshot
+/// with `rows` rows (`id = i`, `name = "row{i}"`, `ver` = a dummy
+/// generated value) — the shape a real backup of a table with a rowversion
+/// column has (the load must never expect the `ver` cells); returns the
+/// file's SHA-256 hex digest.
+fn write_snapshot_parquet_with_rowversion(path: &Path, rows: i64) -> String {
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use sha2::{Digest, Sha256};
+
+    let ids: Vec<i64> = (0..rows).collect();
+    let names: Vec<String> = (0..rows).map(|i| format!("row{i}")).collect();
+    let vers: Vec<String> = (0..rows).map(|i| format!("{i:016X}")).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("ver", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(names)),
+            Arc::new(StringArray::from(vers)),
+        ],
+    )
+    .expect("record batch");
+    let file = std::fs::File::create(path).expect("create parquet file");
+    let mut writer = ArrowWriter::try_new(file, schema, None).expect("parquet writer");
+    writer.write(&batch).expect("write parquet batch");
+    writer.close().expect("close parquet writer");
+
+    let bytes = std::fs::read(path).expect("read parquet back");
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Write one table's data file under `<root>/data/` and return the
 /// `(qualified name, sha256, row count)` manifest entry for it.
 fn snapshot_entry(root: &Path, table: &str, rows: i64) -> (String, String, u64) {
     std::fs::create_dir_all(root.join("data")).expect("create data dir");
     let sha = write_snapshot_parquet(&root.join("data").join(format!("{table}.parquet")), rows);
+    (table.to_string(), sha, rows as u64)
+}
+
+/// Like [`snapshot_entry`], for a snapshot that still carries the
+/// rowversion column's generated values.
+fn snapshot_entry_with_ver(root: &Path, table: &str, rows: i64) -> (String, String, u64) {
+    std::fs::create_dir_all(root.join("data")).expect("create data dir");
+    let sha = write_snapshot_parquet_with_rowversion(
+        &root.join("data").join(format!("{table}.parquet")),
+        rows,
+    );
     (table.to_string(), sha, rows as u64)
 }
 
@@ -489,7 +559,11 @@ async fn restore_exclude_table_creates_but_does_not_load() {
         load_data: true,
         exclude_tables: vec!["re:(".to_string()],
     };
-    assert!(restore_descriptions(&mut sessions, &root, &bad).await.is_err());
+    assert!(
+        restore_descriptions(&mut sessions, &root, &bad)
+            .await
+            .is_err()
+    );
 }
 
 /// Two-chunk snapshot of `dbo.users`: chunk files of 1500 and 1000 rows are
@@ -498,7 +572,9 @@ async fn restore_exclude_table_creates_but_does_not_load() {
 async fn restore_loads_a_table_stored_as_several_chunk_files() {
     use sha2::{Digest, Sha256};
     use tsql_util_tool_v2::data::manifest::combined_digest;
-    use tsql_util_tool_v2::data::{DataFile, SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+    use tsql_util_tool_v2::data::{
+        DataFile, SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot,
+    };
 
     let root = temp_root("dataload_chunked");
     write_description(&root, &identity_users_set()).expect("write description tree");
@@ -529,7 +605,11 @@ async fn restore_loads_a_table_stored_as_several_chunk_files() {
         dialect: "tsql".into(),
         tables: vec![entry],
     };
-    std::fs::write(root.join("manifest.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+    std::fs::write(
+        root.join("manifest.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
     let _ = Sha256::new();
 
     let mut sessions = [FakeSession::new()];
@@ -576,7 +656,10 @@ async fn restore_loads_a_table_stored_as_several_chunk_files() {
     assert_eq!(data.failed.len(), 1, "{data:?}");
     assert!(data.failed[0].1.contains("SHA-256"));
     assert!(
-        !sessions[0].calls.iter().any(|(q, _)| q == "BEGIN TRANSACTION"),
+        !sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q == "BEGIN TRANSACTION"),
         "no transaction for a corrupt snapshot"
     );
 }
@@ -588,7 +671,9 @@ async fn restore_loads_a_table_stored_as_several_chunk_files() {
 async fn restore_chunked_failure_commits_prefix_and_reports_it() {
     use sha2::{Digest, Sha256};
     use tsql_util_tool_v2::data::manifest::combined_digest;
-    use tsql_util_tool_v2::data::{DataFile, SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+    use tsql_util_tool_v2::data::{
+        DataFile, SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot,
+    };
 
     let root = temp_root("dataload_chunked_fail");
     write_description(&root, &identity_users_set()).expect("write description tree");
@@ -597,7 +682,11 @@ async fn restore_chunked_failure_commits_prefix_and_reports_it() {
     for (i, rows) in [1500i64, 1000].into_iter().enumerate() {
         let rel = format!("data/dbo.users.part{:05}.parquet", i + 1);
         let sha = write_snapshot_parquet(&root.join(&rel), rows);
-        files.push(DataFile { path: rel, row_count: rows as u64, sha256: sha });
+        files.push(DataFile {
+            path: rel,
+            row_count: rows as u64,
+            sha256: sha,
+        });
     }
     let entry = TableSnapshot {
         table: "dbo.users".into(),
@@ -615,7 +704,11 @@ async fn restore_chunked_failure_commits_prefix_and_reports_it() {
         dialect: "tsql".into(),
         tables: vec![entry],
     };
-    std::fs::write(root.join("manifest.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+    std::fs::write(
+        root.join("manifest.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
     let _ = Sha256::new();
 
     // First run without failure: learn where chunk 2's first INSERT sits.
@@ -634,7 +727,11 @@ async fn restore_chunked_failure_commits_prefix_and_reports_it() {
     };
     // Chunk 1 splits 1000 + 500 rows (2000 then 1000 bound params); chunk
     // 2's single statement is the 3rd INSERT (index 2, 1000 rows).
-    assert_eq!(nth_insert(1).1.len(), 1000, "probe layout: 1000/500 then 1000");
+    assert_eq!(
+        nth_insert(1).1.len(),
+        1000,
+        "probe layout: 1000/500 then 1000"
+    );
     assert_eq!(nth_insert(2).1.len(), 2000);
     // The 1000-row statements share identical SQL text, so locate the 3rd
     // INSERT by enumeration, not by text match.
@@ -680,12 +777,203 @@ async fn restore_chunked_failure_commits_prefix_and_reports_it() {
         .expect("the failing insert was attempted");
     assert!(calls[last_insert..].iter().any(|q| q.contains("ROLLBACK")));
     // The identity bracket still closes after the failure.
-    assert!(calls[last_insert..].iter().any(|q| q.contains("IDENTITY_INSERT") && q.contains("OFF")));
-    // Constraints are NOT re-validated as trusted for the failed table.
     assert!(
-        !calls
+        calls[last_insert..]
+            .iter()
+            .any(|q| q.contains("IDENTITY_INSERT") && q.contains("OFF"))
+    );
+    // The partially loaded table HAD its constraints switched off, so it
+    // is re-verified with WITH CHECK after the failure: the committed
+    // rows are re-scanned, and a violation would be reported for this
+    // table, never hidden.
+    assert!(
+        calls
             .iter()
             .any(|q| q.contains("WITH CHECK CHECK CONSTRAINT ALL")),
-        "a partially loaded table must not be marked trusted"
+        "a table whose load failed must not keep its constraints switched off"
     );
+}
+
+/// A rowversion (`timestamp`) column is never inserted: the server
+/// generates it, and an explicit insert is rejected with error 273.
+#[tokio::test]
+async fn rowversion_column_is_not_inserted() {
+    let root = temp_root("rowversion");
+    write_description(&root, &rowversion_users_set()).expect("write description tree");
+    // The snapshot carries the generated rowversion values, as a real
+    // backup does; the load must simply never expect them.
+    let entry = snapshot_entry_with_ver(&root, "dbo.users", 5);
+    write_manifest(&root, &[entry]);
+
+    let mut sessions = [FakeSession::new()];
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("restore of a table with a rowversion column must succeed");
+
+    let data = report.data.as_ref().expect("data phase must run");
+    assert_eq!(data.failed, Vec::new(), "{data:?}");
+    assert_eq!(data.loaded, vec![("dbo.users".to_string(), 5)]);
+
+    let inserts: Vec<&String> = sessions[0]
+        .calls
+        .iter()
+        .map(|(q, _)| q)
+        .filter(|q| q.contains("INSERT INTO [dbo].[users]"))
+        .collect();
+    assert!(!inserts.is_empty(), "the table must still be loaded");
+    for q in &inserts {
+        assert!(
+            !q.contains("[ver]"),
+            "rowversion column must not be inserted: {q}"
+        );
+        assert!(
+            q.contains("([id], [name])"),
+            "identity stays insertable: {q}"
+        );
+    }
+    // Identity columns stay insertable, so the bracket is still needed.
+    assert!(
+        sessions[0]
+            .calls
+            .iter()
+            .any(|(q, _)| q.contains("SET IDENTITY_INSERT") && q.contains("ON"))
+    );
+}
+
+/// A table whose load fails still gets its constraints re-validated:
+/// `NOCHECK` was applied, so leaving them switched off would be a hidden
+/// hazard; `WITH CHECK` re-scans whatever rows are present.
+#[tokio::test]
+async fn failed_table_constraints_are_revalidated() {
+    let root = temp_root("fail_recheck");
+    write_description(&root, &identity_users_set()).expect("write description tree");
+    let entry = snapshot_entry(&root, "dbo.users", 5);
+    write_manifest(&root, &[entry]);
+
+    // Locate the table's first INSERT with a probe run, then fail it.
+    let mut probe = [FakeSession::new()];
+    restore_descriptions(&mut probe, &root, &opts(false))
+        .await
+        .expect("probe run succeeds");
+    let fail_at = probe[0]
+        .calls
+        .iter()
+        .position(|(q, _)| q.contains("INSERT INTO [dbo].[users]"))
+        .expect("an insert to fail");
+
+    let mut sessions = [FakeSession::new()];
+    sessions[0].fail_at = Some(fail_at);
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("non-strict restore reports the failure");
+    let data = report.data.as_ref().expect("data phase must run");
+    assert_eq!(data.failed.len(), 1, "{data:?}");
+    assert_eq!(data.failed[0].0, "dbo.users");
+
+    let calls: Vec<&String> = sessions[0].calls.iter().map(|(q, _)| q).collect();
+    let insert_at = calls
+        .iter()
+        .position(|q| q.contains("INSERT INTO [dbo].[users]"))
+        .expect("the failing insert was attempted");
+    let recheck_at = calls
+        .iter()
+        .position(|q| q.contains("WITH CHECK CHECK CONSTRAINT ALL"))
+        .expect("the failed table's constraints are re-validated");
+    assert!(recheck_at > insert_at, "re-validation follows the failure");
+    // The failed table rolled back to empty; it is not reported as loaded.
+    assert_eq!(data.loaded, Vec::new());
+}
+
+/// Types and synonyms have no `CREATE OR ALTER` form in T-SQL: the DDL is
+/// guarded by `IF TYPE_ID(...) IS NULL` / `IF OBJECT_ID(..., 'SN') IS NULL`
+/// around a plain `CREATE`, so a restore run issues valid, idempotent DDL.
+#[tokio::test]
+async fn type_and_synonym_ddl_is_valid_tsql() {
+    let root = temp_root("guarded_ddl");
+    let set = DescriptionSet {
+        meta: Some(MetaDescription::default()),
+        tables: vec![TableDescription {
+            schema: "dbo".into(),
+            name: "users".into(),
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    data_type: "int".into(),
+                    nullable: false,
+                    ..Column::default()
+                },
+                Column {
+                    name: "name".into(),
+                    data_type: "nvarchar(50)".into(),
+                    ..Column::default()
+                },
+            ],
+            ..TableDescription::default()
+        }],
+        types: vec![
+            TypeDescription::Alias(AliasTypeDescription {
+                schema: "dbo".into(),
+                name: "code".into(),
+                base_type: "nvarchar(10)".into(),
+                nullable: true,
+            }),
+            TypeDescription::Table(TableTypeDescription {
+                schema: "dbo".into(),
+                name: "code_pair".into(),
+                columns: vec![
+                    Column {
+                        name: "k".into(),
+                        data_type: "int".into(),
+                        nullable: false,
+                        ..Column::default()
+                    },
+                    Column {
+                        name: "v".into(),
+                        data_type: "nvarchar(50)".into(),
+                        ..Column::default()
+                    },
+                ],
+                ..TableTypeDescription::default()
+            }),
+        ],
+        synonyms: vec![SynonymDescription {
+            schema: "dbo".into(),
+            name: "u".into(),
+            target_schema: "dbo".into(),
+            target_name: "users".into(),
+            ..SynonymDescription::default()
+        }],
+        ..DescriptionSet::default()
+    };
+    write_description(&root, &set).expect("write description tree");
+
+    let mut sessions = [FakeSession::new()];
+    let report = restore_descriptions(&mut sessions, &root, &opts(false))
+        .await
+        .expect("restore of types and a synonym must succeed");
+    assert_eq!(report.failed, Vec::new());
+
+    let sqls: Vec<&str> = sessions[0].calls.iter().map(|(q, _)| q.as_str()).collect();
+    for q in &sqls {
+        assert!(!q.contains("CREATE OR ALTER TYPE"), "invalid type DDL: {q}");
+        assert!(
+            !q.contains("CREATE OR ALTER SYNONYM"),
+            "invalid synonym DDL: {q}"
+        );
+    }
+    // Alias type: guarded by TYPE_ID, plain CREATE TYPE ... FROM.
+    assert!(sqls.iter().any(|q| {
+        q.contains("IF TYPE_ID(N'[dbo].[code]') IS NULL")
+            && q.contains("CREATE TYPE [dbo].[code] FROM nvarchar(10) NULL")
+    }));
+    // Table type: same guard, CREATE TYPE ... AS TABLE.
+    assert!(sqls.iter().any(|q| {
+        q.contains("IF TYPE_ID(N'[dbo].[code_pair]') IS NULL")
+            && q.contains("CREATE TYPE [dbo].[code_pair] AS TABLE")
+    }));
+    // Synonym: guarded by OBJECT_ID(..., 'SN'), plain CREATE SYNONYM.
+    assert!(sqls.iter().any(|q| {
+        q.contains("IF OBJECT_ID(N'[dbo].[u]', 'SN') IS NULL")
+            && q.contains("CREATE SYNONYM [dbo].[u] FOR [dbo].[users]")
+    }));
 }

@@ -72,6 +72,68 @@ fn write_gizmo_description(root: &Path) {
     write_file(root, "tables/dbo.Gizmo.toml", &text);
 }
 
+/// `dbo.Gizmo` plus a `Ver` rowversion (`timestamp`) column: the server
+/// generates a new value on every write, so a plan must never stage it.
+const GIZMO_RV_COLS: &[(&str, &str, bool)] = &[
+    ("Id", "int", false),
+    ("Name", "nvarchar", true),
+    ("RecordStatus", "nvarchar", true),
+    ("CreatedBy", "nvarchar", true),
+    ("CreatedOn", "nvarchar", true),
+    ("ModifiedBy", "nvarchar", true),
+    ("ModifiedOn", "nvarchar", true),
+    ("Ver", "rowversion", true),
+];
+
+fn rowversion_gizmo_desc() -> TableDescription {
+    TableDescription {
+        schema: "dbo".to_string(),
+        name: "Gizmo".to_string(),
+        columns: GIZMO_RV_COLS
+            .iter()
+            .map(|(n, t, nullable)| Column {
+                name: n.to_string(),
+                data_type: t.to_string(),
+                nullable: *nullable,
+                ..Column::default()
+            })
+            .collect(),
+        ..TableDescription::default()
+    }
+}
+
+fn write_rowversion_gizmo_description(root: &Path) {
+    let mut text = String::from("schema = \"dbo\"\nname = \"Gizmo\"\n");
+    for (name, dtype, nullable) in GIZMO_RV_COLS {
+        text.push_str(&format!(
+            "\n[[columns]]\nname = \"{name}\"\ndata_type = \"{dtype}\"\nnullable = {nullable}\n"
+        ));
+    }
+    write_file(root, "tables/dbo.Gizmo.toml", &text);
+}
+
+/// One complete Parquet snapshot of the rowversion-flavoured `dbo.Gizmo`
+/// (the legacy CSV carries the generated `Ver` values, as a real backup
+/// does). `rows` are `(Id, Name)` pairs; audit columns are constant.
+fn make_rowversion_snapshot(root: &Path, rows: &[(i64, &str)]) -> TableSnapshot {
+    write_rowversion_gizmo_description(root);
+    let mut csv =
+        String::from("Id,Name,RecordStatus,CreatedBy,CreatedOn,ModifiedBy,ModifiedOn,Ver\n");
+    for (id, name) in rows {
+        csv.push_str(&format!(
+            "{id},{name},A,seed,2026-01-01,seed,2026-01-01,0x00000000000007D1\n"
+        ));
+    }
+    write_file(root, "legacy.csv", &csv);
+    convert_legacy_csv(
+        &root.join("legacy.csv"),
+        &rowversion_gizmo_desc(),
+        root,
+        true,
+    )
+    .unwrap()
+}
+
 /// One complete Parquet snapshot built through the confirmed legacy
 /// conversion. `rows` are `(Id, Name)` pairs; audit columns are constant.
 fn make_complete_snapshot(root: &Path, rows: &[(i64, &str)]) -> TableSnapshot {
@@ -295,5 +357,52 @@ fn modified_on_uses_configured_clock() {
     // No client timestamp is ever baked into the plan.
     for (_, stamp) in stamps {
         assert!(matches!(stamp, Stamp::ServerClock(_) | Stamp::Literal(_)));
+    }
+}
+
+/// A rowversion (`timestamp`) column is never staged: no planned row image
+/// (insert rows, update before-images, update changes) contains it, so the
+/// upsert/stage column set derived from those images excludes it too —
+/// staging it would make the generated UPDATE/INSERT write a column the
+/// server generates itself.
+#[test]
+fn rowversion_is_never_staged() {
+    let before_root = temp_root("rv-before");
+    let after_root = temp_root("rv-after");
+    let before = make_rowversion_snapshot(&before_root, &[(1, "A")]);
+    let after = make_rowversion_snapshot(&after_root, &[(1, "A2"), (3, "C")]);
+    let policy = table_policy(&["Id"], "Latin1_General_CI_AS", None);
+
+    let plan = plan_data_change(
+        Some((&before_root, &before)),
+        (&after_root, &after),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(plan.update_count(), 1);
+    assert_eq!(plan.insert_count(), 1);
+
+    for op in &plan.ops {
+        let mut columns: Vec<&str> = Vec::new();
+        match op {
+            PlannedOp::Insert { row, .. } => {
+                columns.extend(row.values.iter().map(|(c, _)| c.as_str()));
+            }
+            PlannedOp::Update {
+                before_image,
+                changes,
+                ..
+            } => {
+                columns.extend(before_image.values.iter().map(|(c, _)| c.as_str()));
+                columns.extend(changes.iter().map(|(c, _)| c.as_str()));
+            }
+            PlannedOp::SoftDelete { before_image, .. } => {
+                columns.extend(before_image.values.iter().map(|(c, _)| c.as_str()));
+            }
+        }
+        assert!(
+            !columns.contains(&"Ver"),
+            "the rowversion column must never be staged: {columns:?}"
+        );
     }
 }

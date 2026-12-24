@@ -10,9 +10,11 @@
 //!   each file's SHA-256 is verified against the manifest before the
 //!   table's transaction starts, and the streamed row count must match.
 //! - FK ordering is made irrelevant: `NOCHECK CONSTRAINT ALL` before the
-//!   load, `WITH CHECK CHECK CONSTRAINT ALL` after every load, so
-//!   constraints end re-validated and trusted (covering self-referencing
-//!   and cyclic FKs). A re-validation failure is reported for its table.
+//!   load, `WITH CHECK CHECK CONSTRAINT ALL` after every table that had
+//!   `NOCHECK` applied — loaded or failed — so constraints end re-validated
+//!   and trusted and a failed load never leaves them switched off (covering
+//!   self-referencing and cyclic FKs). A re-validation failure is reported
+//!   for its table.
 //! - Single-chunk tables load in ONE transaction on their own worker
 //!   session, so a failure rolls back to empty. A table stored as several
 //!   chunk files commits ONE TRANSACTION PER CHUNK (one transaction for
@@ -24,8 +26,10 @@
 //! - Bounded memory: rows stream in Parquet record batches and are
 //!   inserted as chunks with bound parameters only —
 //!   `max(1, min(1000, 2000 / columns))` rows per statement (SQL Server's
-//!   2100-parameter and 1000-row VALUES limits). No SQL is ever built
-//!   with literal row values.
+//!   2100-parameter and 1000-row VALUES limits). NULL cells are the
+//!   literal `NULL`, never a bound parameter (a typed NVARCHAR NULL would
+//!   be refused for binary columns); no SQL is ever built with literal
+//!   row values.
 //! - Concurrency: up to `sessions.len()` tables load at once, as
 //!   concurrent futures over disjoint `&mut S` from the session slice
 //!   (a shared work index; no `tokio::spawn` of generic sessions).
@@ -39,8 +43,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::data::manifest::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
+use crate::data::plan::is_rowversion;
 use crate::data::snapshot::{TypedValue, open_table_rows, sha256_file};
-use crate::db::{DbSession, DbValue};
+use crate::db::{DbSession, DbValue, values_tuple};
 use crate::description::{TableDescription, read_description};
 use crate::error::ToolError;
 
@@ -78,6 +83,10 @@ struct LoadItem {
 struct LoadOutcome {
     qn: String,
     result: Result<u64, String>,
+    /// Whether `NOCHECK CONSTRAINT ALL` was applied to this table. The
+    /// re-validation phase must cover exactly these tables, loaded or
+    /// failed: a load that fails must not leave its constraints off.
+    nocheck: bool,
 }
 
 /// Read and check a snapshot's `manifest.toml` (format version must be 1).
@@ -156,7 +165,12 @@ pub(crate) async fn load_table_data<S: DbSession>(
         let insert_columns: Vec<String> = desc
             .columns
             .iter()
-            .filter(|c| c.computed.is_none())
+            // Computed and rowversion (`timestamp`) columns are generated
+            // by the server and must never be inserted (error 273);
+            // identity columns stay insertable (IDENTITY_INSERT brackets
+            // them). Snapshot cells match by name, so an excluded column
+            // is simply never expected from the file.
+            .filter(|c| c.computed.is_none() && !is_rowversion(c))
             .map(|c| c.name.clone())
             .collect();
         if insert_columns.is_empty() {
@@ -200,8 +214,10 @@ pub(crate) async fn load_table_data<S: DbSession>(
         ));
     }
     let mut results: HashMap<String, Result<u64, String>> = HashMap::new();
+    let mut nocheck: HashMap<String, bool> = HashMap::new();
     while let Some(batch) = workers.next().await {
         for outcome in batch {
+            nocheck.insert(outcome.qn.clone(), outcome.nocheck);
             results.insert(outcome.qn, outcome.result);
         }
     }
@@ -223,23 +239,32 @@ pub(crate) async fn load_table_data<S: DbSession>(
         }
     }
 
-    // Re-validate constraints (trusted again) for every loaded table. A
-    // re-validation failure is reported for its table, never hidden.
+    // Re-validate constraints (trusted again) for every table that had
+    // NOCHECK applied this run — loaded or failed: a failed load must not
+    // leave its constraints switched off. `WITH CHECK` re-scans the rows
+    // actually present, so a violation is reported for its table, never
+    // hidden and never blindly marked trusted.
     let Some(session) = sessions.first_mut() else {
         return Err(ToolError::Validation(
             "data load requires at least one database session".into(),
         ));
     };
-    for (qn, _) in &loaded {
-        let Some(item) = items.iter().find(|i| i.qn == *qn) else {
+    for entry in &manifest.tables {
+        let Some(item) = items.iter().find(|i| i.qn == entry.table) else {
             continue;
         };
+        if !nocheck.get(&item.qn).copied().unwrap_or(false) {
+            continue;
+        }
         let sql = format!(
             "ALTER TABLE [{}].[{}] WITH CHECK CHECK CONSTRAINT ALL",
             item.schema, item.name
         );
         if let Err(e) = session.execute(&sql, &[]).await {
-            failed.push((qn.clone(), format!("constraint re-validation failed: {e}")));
+            failed.push((
+                item.qn.clone(),
+                format!("constraint re-validation failed: {e}"),
+            ));
         }
     }
 
@@ -290,7 +315,8 @@ async fn load_worker<'a, S: DbSession>(
         };
         let bar = &bars[index];
         bar.start();
-        let result = load_one(session, desc_dir, item, bar).await;
+        let mut nocheck = false;
+        let result = load_one(session, desc_dir, item, bar, &mut nocheck).await;
         match &result {
             Ok(_) => bar.finish(),
             Err(e) => bar.fail(&e.to_string()),
@@ -301,6 +327,7 @@ async fn load_worker<'a, S: DbSession>(
         out.push(LoadOutcome {
             qn: item.qn.clone(),
             result: result.map_err(|e| e.to_string()),
+            nocheck,
         });
     }
     out
@@ -310,11 +337,15 @@ async fn load_worker<'a, S: DbSession>(
 /// first (fail closed before touching the database), then `NOCHECK
 /// CONSTRAINT ALL` and the insert phase. A single-chunk table runs in one
 /// transaction (all-or-nothing); a chunked table commits per chunk file.
+/// `nocheck` is set once the `NOCHECK` statement has been applied, so the
+/// caller re-validates exactly the tables whose constraints were switched
+/// off, whatever the load outcome.
 async fn load_one<S: DbSession>(
     session: &mut S,
     desc_dir: &Path,
     item: &LoadItem,
     bar: &crate::progress::Task,
+    nocheck: &mut bool,
 ) -> Result<u64, ToolError> {
     // Fail closed before touching the database: every data file (one per
     // chunk) must exist under the snapshot root and match its digest.
@@ -337,6 +368,7 @@ async fn load_one<S: DbSession>(
             &[],
         )
         .await?;
+    *nocheck = true;
     if item.identity {
         session
             .execute_batch(&format!("SET IDENTITY_INSERT {table_sql} ON"))
@@ -510,7 +542,7 @@ async fn stream_insert<S: DbSession>(
         chunk.push(params);
         total += 1;
         if chunk.len() >= rows_per_stmt {
-            flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
+            flush_chunk(session, table_sql, &column_list, &chunk).await?;
             bar.inc(chunk.len() as u64);
             chunk.clear();
         }
@@ -522,29 +554,33 @@ async fn stream_insert<S: DbSession>(
         )));
     }
     if !chunk.is_empty() {
-        flush_chunk(session, table_sql, &column_list, ncols, &chunk).await?;
+        flush_chunk(session, table_sql, &column_list, &chunk).await?;
         bar.inc(chunk.len() as u64);
     }
     Ok(total)
 }
 
-/// Execute one multi-row INSERT with bound parameters only.
+/// Execute one multi-row INSERT with bound parameters only. NULL cells are
+/// the literal `NULL` (a bound NULL is a typed NVARCHAR parameter, which
+/// SQL Server refuses to convert to binary); every other cell is one bound
+/// parameter, so the parameter list holds exactly the non-null values, in
+/// row order.
 async fn flush_chunk<S: DbSession>(
     session: &mut S,
     table_sql: &str,
     column_list: &str,
-    ncols: usize,
     chunk: &[Vec<DbValue>],
 ) -> Result<(), ToolError> {
     let mut tuples = Vec::with_capacity(chunk.len());
-    let mut params = Vec::with_capacity(chunk.len() * ncols);
-    for (r, row) in chunk.iter().enumerate() {
-        let placeholders = (0..ncols)
-            .map(|c| format!("@P{}", r * ncols + c + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        tuples.push(format!("({placeholders})"));
-        params.extend(row.iter().cloned());
+    let mut params = Vec::new();
+    let mut next_param = 1usize;
+    for row in chunk {
+        tuples.push(values_tuple(row, &mut next_param));
+        params.extend(
+            row.iter()
+                .filter(|value| !matches!(value, DbValue::Null))
+                .cloned(),
+        );
     }
     let sql = format!(
         "INSERT INTO {table_sql} ({column_list}) VALUES {}",

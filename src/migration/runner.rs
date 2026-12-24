@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 
 use crate::data::bundle::{BundleManifest, BundleRole};
 use crate::data::plan::TablePolicy;
-use crate::db::{DbSession, DbValue};
+use crate::db::{DbSession, DbValue, values_tuple};
 use crate::description::Engine;
 use crate::error::ToolError;
 use crate::migration::MigrationBundle;
@@ -688,14 +688,21 @@ pub(crate) async fn stage_rows(
             let mut params: Vec<DbValue> =
                 Vec::with_capacity((chunk_end - chunk_start) * columns.len());
             let mut tuples = Vec::with_capacity(chunk_end - chunk_start);
+            // NULL cells are the literal `NULL`, never a bound parameter
+            // (a bound NULL is a typed NVARCHAR parameter, which SQL Server
+            // refuses to convert to binary); the parameter list carries
+            // exactly the non-null values, in row order.
+            let mut next_param = 1usize;
             for row in chunk_start..chunk_end {
-                let placeholders: Vec<String> = (0..columns.len())
-                    .map(|c| format!("@P{}", (row - chunk_start) * columns.len() + c + 1))
-                    .collect();
-                tuples.push(format!("({})", placeholders.join(", ")));
-                for column in 0..columns.len() {
-                    params.push(cell_value(batch.column(column), row)?);
-                }
+                let values: Vec<DbValue> = (0..columns.len())
+                    .map(|column| cell_value(batch.column(column), row))
+                    .collect::<Result<_, _>>()?;
+                tuples.push(values_tuple(&values, &mut next_param));
+                params.extend(
+                    values
+                        .into_iter()
+                        .filter(|value| !matches!(value, DbValue::Null)),
+                );
             }
             let sql = format!(
                 "INSERT INTO {stage_table} ({column_list}) VALUES {}",

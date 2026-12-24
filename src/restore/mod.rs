@@ -225,35 +225,58 @@ fn object_schemas(set: &DescriptionSet) -> BTreeSet<String> {
     out
 }
 
+/// `[name]` with any embedded `]` doubled, as T-SQL bracket quoting
+/// requires — also inside the `N'...'` guard literal and the EXEC'd DDL
+/// body, where `[a]b]` must appear as `[a]]b]`.
+fn bracket_name(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+/// `text` made safe inside a T-SQL string literal: every `'` doubled.
+fn literal_text(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// Idempotent guarded DDL for object kinds without `CREATE OR ALTER`
+/// (types and synonyms): `EXEC` the body only when the existence probe
+/// says the object does not exist yet. The body is embedded in a string
+/// literal, so its embedded quotes are doubled.
+fn guarded_ddl(probe: &str, body: &str) -> String {
+    format!("IF {probe} EXEC ('{}');", literal_text(body))
+}
+
 /// Flatten every restorable object with its bucket, dependencies and DDL.
 fn collect_objects(set: &DescriptionSet) -> Vec<RestoreObject> {
     let mut objects: Vec<RestoreObject> = Vec::new();
 
     for ty in &set.types {
         match ty {
-            TypeDescription::Alias(a) => objects.push(RestoreObject {
-                qn: format!("{}.{}", a.schema, a.name),
-                rank: RANK_TYPE_ALIAS,
-                deps: Vec::new(),
-                ddl: format!(
-                    "CREATE OR ALTER TYPE [{}].[{}] FROM {} {};",
-                    a.schema,
-                    a.name,
-                    a.base_type,
-                    if a.nullable { "NULL" } else { "NOT NULL" }
-                ),
-            }),
-            TypeDescription::Table(t) => objects.push(RestoreObject {
-                qn: format!("{}.{}", t.schema, t.name),
-                rank: RANK_TYPE_TABLE,
-                deps: Vec::new(),
-                ddl: format!(
-                    "CREATE OR ALTER TYPE [{}].[{}] AS TABLE (\n{}\n);",
-                    t.schema,
-                    t.name,
-                    column_lines(&t.columns)
-                ),
-            }),
+            TypeDescription::Alias(a) => {
+                let qn = format!("{}.{}", bracket_name(&a.schema), bracket_name(&a.name));
+                // `CREATE OR ALTER TYPE` is not valid T-SQL; guard with
+                // TYPE_ID so a re-run stays idempotent.
+                let nullability = if a.nullable { "NULL" } else { "NOT NULL" };
+                let body = format!("CREATE TYPE {qn} FROM {} {nullability}", a.base_type);
+                objects.push(RestoreObject {
+                    qn: format!("{}.{}", a.schema, a.name),
+                    rank: RANK_TYPE_ALIAS,
+                    deps: Vec::new(),
+                    ddl: guarded_ddl(&format!("TYPE_ID(N'{}') IS NULL", literal_text(&qn)), &body),
+                });
+            }
+            TypeDescription::Table(t) => {
+                let qn = format!("{}.{}", bracket_name(&t.schema), bracket_name(&t.name));
+                // Table types have no `CREATE OR ALTER` form either; the
+                // same TYPE_ID guard keeps a re-run idempotent.
+                let columns = column_lines(&t.columns);
+                let body = format!("CREATE TYPE {qn} AS TABLE (\n{columns}\n)");
+                objects.push(RestoreObject {
+                    qn: format!("{}.{}", t.schema, t.name),
+                    rank: RANK_TYPE_TABLE,
+                    deps: Vec::new(),
+                    ddl: guarded_ddl(&format!("TYPE_ID(N'{}') IS NULL", literal_text(&qn)), &body),
+                });
+            }
         }
     }
 
@@ -273,13 +296,21 @@ fn collect_objects(set: &DescriptionSet) -> Vec<RestoreObject> {
     }
 
     for s in &set.synonyms {
+        let qn = format!("{}.{}", bracket_name(&s.schema), bracket_name(&s.name));
+        let target = format!(
+            "{}.{}",
+            bracket_name(&s.target_schema),
+            bracket_name(&s.target_name)
+        );
         objects.push(RestoreObject {
             qn: format!("{}.{}", s.schema, s.name),
             rank: RANK_SYNONYM,
             deps: s.dependencies_references.clone(),
-            ddl: format!(
-                "CREATE OR ALTER SYNONYM [{}].[{}] FOR [{}].[{}];",
-                s.schema, s.name, s.target_schema, s.target_name
+            // `CREATE OR ALTER SYNONYM` is not valid T-SQL; guard with
+            // OBJECT_ID(..., 'SN') so a re-run stays idempotent.
+            ddl: guarded_ddl(
+                &format!("OBJECT_ID(N'{}', 'SN') IS NULL", literal_text(&qn)),
+                &format!("CREATE SYNONYM {qn} FOR {target}"),
             ),
         });
     }
@@ -510,4 +541,32 @@ fn bracketed(names: &[String]) -> String {
         .map(|n| format!("[{n}]"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_names_double_embedded_closing_brackets() {
+        assert_eq!(bracket_name("plain"), "[plain]");
+        assert_eq!(bracket_name("a]b"), "[a]]b]");
+    }
+
+    #[test]
+    fn guarded_ddl_keeps_the_guard_and_doubles_embedded_quotes() {
+        let ddl = guarded_ddl(
+            "TYPE_ID(N'[dbo].[t]') IS NULL",
+            "CREATE TYPE [dbo].[t] AS TABLE (\n  [v] nvarchar(10) NULL DEFAULT 'x'\n)",
+        );
+        assert!(
+            ddl.starts_with("IF TYPE_ID(N'[dbo].[t]') IS NULL EXEC ('"),
+            "the existence guard fronts the DDL: {ddl}"
+        );
+        assert!(ddl.ends_with("');"));
+        // An embedded string literal is doubled inside the EXEC literal, so
+        // the dynamic SQL sees the original DEFAULT 'x'.
+        assert!(ddl.contains("DEFAULT ''x''"));
+        assert!(!ddl.contains("DEFAULT 'x'"));
+    }
 }

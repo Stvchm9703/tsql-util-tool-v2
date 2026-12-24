@@ -65,6 +65,30 @@ impl DbRow {
     }
 }
 
+/// The parenthesized VALUES tuple text for one row: the literal `NULL` for
+/// [`DbValue::Null`], `@P{n}` (advancing the counter) for every other
+/// value.
+///
+/// NULL must be the literal, not a bound parameter: the session binds NULL
+/// as a typed NVARCHAR parameter, and SQL Server refuses the implicit
+/// NVARCHAR -> binary conversion (error 257). Callers bind exactly the
+/// non-null values, in row order, so the placeholders match the parameter
+/// list.
+pub(crate) fn values_tuple(row: &[DbValue], next_param: &mut usize) -> String {
+    let parts: Vec<String> = row
+        .iter()
+        .map(|value| match value {
+            DbValue::Null => "NULL".to_string(),
+            _ => {
+                let n = *next_param;
+                *next_param += 1;
+                format!("@P{n}")
+            }
+        })
+        .collect();
+    format!("({})", parts.join(", "))
+}
+
 /// Connection settings for SQL Server 2017.
 ///
 /// The password is private; [`fmt::Debug`] redacts it, so connection secrets
@@ -662,6 +686,19 @@ impl DbSession for SqlServerSession {
 mod tests {
     use super::*;
     use tiberius::xml::XmlData;
+
+    #[test]
+    fn null_values_are_literals_not_parameters() {
+        let mut n = 1;
+        assert_eq!(
+            values_tuple(
+                &[DbValue::I64(1), DbValue::Null, DbValue::Text("a".into())],
+                &mut n
+            ),
+            "(@P1, NULL, @P2)"
+        );
+        assert_eq!(n, 3);
+    }
 
     #[test]
     fn decodes_datetime_edges() {

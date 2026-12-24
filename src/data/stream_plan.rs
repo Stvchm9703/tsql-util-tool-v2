@@ -56,7 +56,7 @@ use crate::data::bundle::{
 };
 use crate::data::manifest::{SnapshotFormat, SnapshotMode, TableSnapshot};
 use crate::data::plan::{
-    Collation, Stamp, TablePolicy, emulated_collation, is_mutable, key_token,
+    Collation, Stamp, TablePolicy, emulated_collation, is_mutable, is_rowversion, key_token,
     read_table_description,
 };
 use crate::data::snapshot::{RowStream, TypedRow, TypedValue, open_table_rows};
@@ -256,7 +256,9 @@ impl RowBatchWriter {
         let mut cells = Vec::with_capacity(self.schema.len());
         for (name, dtype) in &self.schema {
             let value = values.iter().find(|(c, _)| c == name).map(|(_, v)| v);
-            if let Some(value) = value && !kind_fits(value, dtype) {
+            if let Some(value) = value
+                && !kind_fits(value, dtype)
+            {
                 return Err(ToolError::Validation(format!(
                     "column {name}: value kind does not match the schema"
                 )));
@@ -274,11 +276,10 @@ impl RowBatchWriter {
         if self.writer.is_none() {
             let schema: SchemaRef = Arc::new(Schema::new(self.fields()));
             let file = File::create(&self.path)?;
-            self.writer = Some(
-                ArrowWriter::try_new(file, schema, None).map_err(|e| {
+            self.writer =
+                Some(ArrowWriter::try_new(file, schema, None).map_err(|e| {
                     ToolError::Validation(format!("parquet writer open failed: {e}"))
-                })?,
-            );
+                })?);
         }
         Ok(())
     }
@@ -486,7 +487,15 @@ impl SortedInput {
     ) -> Result<Self, ToolError> {
         let runs = sorted_runs(root, entry, dir, tag, keys, collation, buffer_rows, on_rows)?;
         let runs = reduce_runs(dir, tag, runs, keys, collation, &entry.table, fan_in)?;
-        Self::from_runs(dir, runs, keys, collation, collation_name, &entry.table, which)
+        Self::from_runs(
+            dir,
+            runs,
+            keys,
+            collation,
+            collation_name,
+            &entry.table,
+            which,
+        )
     }
 
     /// Open already-reduced runs as one merged stream.
@@ -521,10 +530,7 @@ impl SortedInput {
             let head = match stream.next() {
                 None => None,
                 Some(Err(e)) => return Err(e),
-                Some(Ok(row)) => Some((
-                    row_token(&self.table, &row, keys, collation)?,
-                    row,
-                )),
+                Some(Ok(row)) => Some((row_token(&self.table, &row, keys, collation)?, row)),
             };
             self.heads.push(head);
         }
@@ -534,7 +540,11 @@ impl SortedInput {
     /// Next row of the merged stream in token order, or `None` at the
     /// end. A duplicate token (two rows of ONE input equal under the
     /// collation) fails closed.
-    fn next(&mut self, keys: &[String], collation: Collation) -> Result<Option<TypedRow>, ToolError> {
+    fn next(
+        &mut self,
+        keys: &[String],
+        collation: Collation,
+    ) -> Result<Option<TypedRow>, ToolError> {
         let Some((index, token)) = self
             .heads
             .iter()
@@ -587,15 +597,8 @@ fn reduce_runs(
         for group in runs.chunks(fan_in) {
             let name = format!("{tag}_pass{pass}_{:05}.parquet", merged.len() + 1);
             let schema = run_schema(dir, &group[0])?;
-            let mut input = SortedInput::from_runs(
-                dir,
-                group.to_vec(),
-                keys,
-                collation,
-                "",
-                table,
-                "input",
-            )?;
+            let mut input =
+                SortedInput::from_runs(dir, group.to_vec(), keys, collation, "", table, "input")?;
             let mut writer = RowBatchWriter::new(&dir.join(&name), schema);
             while let Some(row) = input.next(keys, collation)? {
                 writer.push(&row.values)?;
@@ -821,11 +824,13 @@ pub fn write_bundle_streaming_with_limits(
 
     // Up-front checks (version format, root, duplicate versions) and the
     // fixed sidecar schemas from the description, so nothing is written
-    // into a doomed bundle.
+    // into a doomed bundle. Rowversion (`timestamp`) columns are never
+    // staged: the server regenerates them and rejects writes to them.
     precheck_new_bundle(root, &meta.version)?;
     let upserts_schema: Vec<(String, DataType)> = desc
         .columns
         .iter()
+        .filter(|c| !is_rowversion(c))
         .map(|c| (c.name.clone(), desc_arrow_type(&c.data_type)))
         .collect();
     let before_schema = upserts_schema.clone();
@@ -1005,7 +1010,13 @@ fn plan_join_and_write(
                 // Both inputs are complete (validated up front), so a
                 // before-only key either soft-deletes or fails closed.
                 let row = before_head.take().expect("checked Some");
-                soft_delete_row(&policy.table, &row, soft_stamps.as_deref(), &mut removed, &mut before_out)?;
+                soft_delete_row(
+                    &policy.table,
+                    &row,
+                    soft_stamps.as_deref(),
+                    &mut removed,
+                    &mut before_out,
+                )?;
                 counts.soft_deletes += 1;
                 before_head = match &mut before_input {
                     Some(input) => input.next(keys, collation)?,
@@ -1114,11 +1125,15 @@ fn changed_columns(
         if keys.iter().any(|k| k == column) {
             continue;
         }
-        let dcol = desc.columns.iter().find(|c| &c.name == column).ok_or_else(|| {
-            ToolError::Validation(format!(
-                "table {table}: column {column} is not in the table description"
-            ))
-        })?;
+        let dcol = desc
+            .columns
+            .iter()
+            .find(|c| &c.name == column)
+            .ok_or_else(|| {
+                ToolError::Validation(format!(
+                    "table {table}: column {column} is not in the table description"
+                ))
+            })?;
         if !is_mutable(dcol) {
             continue;
         }
