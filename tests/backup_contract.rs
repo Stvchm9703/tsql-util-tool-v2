@@ -27,6 +27,9 @@ struct BackupFake {
     /// Suspend once per row, so concurrent workers actually interleave
     /// like they would over real network-backed streams.
     slow: bool,
+    /// Number of `query` calls seen; lets tests assert that the catalog
+    /// was never read.
+    queries: usize,
 }
 
 impl BackupFake {
@@ -38,6 +41,7 @@ impl BackupFake {
             responses,
             streams,
             slow: false,
+            queries: 0,
         }
     }
 }
@@ -50,6 +54,7 @@ impl DbSession for BackupFake {
         Ok(0)
     }
     async fn query(&mut self, sql: &str, _params: &[DbValue]) -> Result<Vec<DbRow>, ToolError> {
+        self.queries += 1;
         for (marker, rows) in &self.responses {
             if sql.contains(marker) {
                 return Ok(rows.clone());
@@ -278,6 +283,78 @@ async fn empty_table_complete_has_valid_manifest() {
     assert_eq!(tables[0]["row_count"].as_integer(), Some(0));
     assert_eq!(tables[0]["sha256"].as_str(), Some(digest.as_str()));
     assert_eq!(parsed["consistency"].as_str(), Some("per-table"));
+}
+
+// ---------------------------------------------------------------------------
+// Backup output safety (existing backups are never damaged).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn existing_backup_folder_is_refused() {
+    // A complete manifest in the destination: the backup must refuse
+    // before anything is created or the catalog is read, and the old
+    // files must stay byte-identical.
+    let dest = scratch("refuse_manifest");
+    let old: &[u8] = b"old manifest bytes\n";
+    std::fs::write(dest.join("manifest.toml"), old).unwrap();
+    let mut sessions = [BackupFake::new(
+        vec![("computed_definition", items_column_rows())],
+        vec![],
+    )];
+    let err = backup_database(&mut sessions, &dest, &opts())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already holds a backup"), "{err}");
+    assert_eq!(sessions[0].queries, 0, "the catalog was never read");
+    assert_eq!(std::fs::read(dest.join("manifest.toml")).unwrap(), old);
+
+    // Data files in `dest/data/`: refused the same way.
+    let dest = scratch("refuse_data");
+    std::fs::create_dir_all(dest.join("data")).unwrap();
+    let old: &[u8] = b"old parquet bytes";
+    std::fs::write(dest.join("data/dbo.items.parquet"), old).unwrap();
+    let mut sessions = [BackupFake::new(
+        vec![("computed_definition", items_column_rows())],
+        vec![],
+    )];
+    let err = backup_database(&mut sessions, &dest, &opts())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already holds a backup"), "{err}");
+    assert_eq!(sessions[0].queries, 0, "the catalog was never read");
+    assert_eq!(
+        std::fs::read(dest.join("data/dbo.items.parquet")).unwrap(),
+        old
+    );
+    assert!(!dest.join("manifest.toml").exists());
+
+    // `skip_data` runs are subject to the same guard.
+    let dest = scratch("refuse_skip_data");
+    let old: &[u8] = b"old manifest bytes\n";
+    std::fs::write(dest.join("manifest.toml"), old).unwrap();
+    let mut options = opts();
+    options.skip_data = true;
+    let mut sessions = [BackupFake::new(
+        vec![("computed_definition", items_column_rows())],
+        vec![],
+    )];
+    let err = backup_database(&mut sessions, &dest, &options)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already holds a backup"), "{err}");
+    assert_eq!(sessions[0].queries, 0, "the catalog was never read");
+    assert_eq!(std::fs::read(dest.join("manifest.toml")).unwrap(), old);
+
+    // An existing but empty destination — even with an empty `data/` —
+    // proceeds as before.
+    let dest = scratch("proceeds_on_empty_data");
+    std::fs::create_dir_all(dest.join("data")).unwrap();
+    let manifest = backup_database(&mut [items_fake(2)], &dest, &opts())
+        .await
+        .unwrap();
+    assert_eq!(manifest.tables[0].table, "dbo.items");
+    assert_eq!(manifest.tables[0].row_count, 2);
+    assert!(dest.join("manifest.toml").exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -528,9 +605,13 @@ async fn large_table_is_split_into_validated_chunk_files() {
     // Reading streams straight across the chunk boundaries, in order.
     assert_eq!(read_items(&dest, entry), vec![1, 2, 3, 4, 5]);
     // No temp file survives.
-    assert!(std::fs::read_dir(dest.join("data"))
-        .unwrap()
-        .all(|e| e.unwrap().path().extension().is_none_or(|x| x != "tmp")));
+    assert!(
+        std::fs::read_dir(dest.join("data")).unwrap().all(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|x| x != "tmp"))
+    );
 }
 
 #[tokio::test]
@@ -542,7 +623,10 @@ async fn exact_multiple_of_chunk_size_has_no_empty_trailing_chunk() {
         .await
         .unwrap();
     let files = manifest.tables[0].data_files();
-    assert_eq!(files.iter().map(|f| f.row_count).collect::<Vec<_>>(), vec![2, 2]);
+    assert_eq!(
+        files.iter().map(|f| f.row_count).collect::<Vec<_>>(),
+        vec![2, 2]
+    );
     assert!(!dest.join("data/dbo.items.part00003.parquet").exists());
 }
 
@@ -597,18 +681,24 @@ async fn chunk_failure_leaves_no_files_and_no_manifest() {
     let leftovers: Vec<_> = std::fs::read_dir(dest.join("data"))
         .map(|d| d.map(|e| e.unwrap().file_name()).collect())
         .unwrap_or_default();
-    assert!(leftovers.is_empty(), "no chunk or temp files: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "no chunk or temp files: {leftovers:?}"
+    );
 }
 
 #[tokio::test]
 async fn plan_backup_sizes_tables_without_writing() {
     let fake = BackupFake::new(
         vec![
-            ("dm_db_partition_stats", vec![row(&[
-                ("schema_name", text("dbo")),
-                ("table_name", text("items")),
-                ("est_rows", int(25)),
-            ])]),
+            (
+                "dm_db_partition_stats",
+                vec![row(&[
+                    ("schema_name", text("dbo")),
+                    ("table_name", text("items")),
+                    ("est_rows", int(25)),
+                ])],
+            ),
             ("computed_definition", items_column_rows()),
         ],
         vec![],

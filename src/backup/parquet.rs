@@ -196,6 +196,10 @@ pub(crate) struct WrittenChunk {
     pub tmp_path: PathBuf,
     /// Validated row count of the chunk.
     pub rows: u64,
+    /// Rows whose text values contained U+FFFD — invalid text the
+    /// driver replaced at decode time (see the session's lossy UTF-16
+    /// decoding). Counted per row, not per occurrence.
+    pub lossy_values: u64,
     /// SHA-256 hex digest of the chunk file.
     pub sha256: String,
 }
@@ -280,6 +284,7 @@ async fn write_chunks<'a>(
         let mut writer: Option<ArrowWriter<File>> = None;
         let mut pending: Vec<Vec<Option<Cell>>> = Vec::new();
         let mut rows_in_chunk: u64 = 0;
+        let mut lossy_in_chunk: u64 = 0;
 
         // Create the writer (and fix the schema) from the kinds seen so far.
         macro_rules! ensure_writer {
@@ -324,9 +329,17 @@ async fn write_chunks<'a>(
                 )));
             }
             let mut cells: Vec<Option<Cell>> = Vec::with_capacity(columns.len());
+            let mut row_lossy = false;
             for (i, value) in row.values.iter().enumerate() {
                 let label = format!("{table_label}.{}", columns[i]);
                 let cell = value_cell(&label, value)?;
+                // Invalid UTF-16 was already replaced by the driver at
+                // decode time; count the row (once, never the value) so
+                // the caller can warn about replaced text without ever
+                // logging a value.
+                if !row_lossy && matches!(&cell, Some(Cell::Text(s)) if s.contains('\u{FFFD}')) {
+                    row_lossy = true;
+                }
                 if let Some(c) = &cell {
                     let k = cell_kind(c);
                     match kinds[i] {
@@ -341,6 +354,9 @@ async fn write_chunks<'a>(
                     }
                 }
                 cells.push(cell);
+            }
+            if row_lossy {
+                lossy_in_chunk += 1;
             }
             pending.push(cells);
             rows_in_chunk += 1;
@@ -392,6 +408,7 @@ async fn write_chunks<'a>(
         chunks.push(WrittenChunk {
             tmp_path,
             rows: rows_in_chunk,
+            lossy_values: lossy_in_chunk,
             sha256,
         });
     }
@@ -433,4 +450,67 @@ fn sha256_file(path: &Path) -> Result<String, ToolError> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream;
+
+    /// Write `rows` of one table through [`write_table_parquet`] into a
+    /// fresh scratch directory; the chunk temp files are removed after.
+    async fn write_rows(columns: &[&str], rows: Vec<DbRow>) -> Vec<WrittenChunk> {
+        let dir = std::env::temp_dir().join(format!("tsql_parquet_lossy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+        let items = rows.into_iter().map(Ok::<DbRow, ToolError>);
+        let mut stream: Pin<Box<dyn Stream<Item = Result<DbRow, ToolError>> + Send>> =
+            Box::pin(stream::iter(items));
+        let chunks = write_table_parquet(
+            "dbo.items",
+            &names,
+            &dir.join("dbo.items"),
+            0,
+            &mut stream,
+            &|_| {},
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        for chunk in &chunks {
+            let _ = std::fs::remove_file(&chunk.tmp_path);
+        }
+        chunks
+    }
+
+    /// One `(id, name)` text row.
+    fn text_row(id: i64, name: &str) -> DbRow {
+        DbRow {
+            columns: vec!["id".into(), "name".into()],
+            values: vec![DbValue::I64(id), DbValue::Text(name.into())],
+        }
+    }
+
+    #[tokio::test]
+    async fn replaced_characters_are_counted() {
+        // One row with a replaced character, one clean row, and one row
+        // whose text carries two replacement characters: rows are
+        // counted, not occurrences.
+        let chunks = write_rows(
+            &["id", "name"],
+            vec![
+                text_row(1, "a\u{FFFD}"),
+                text_row(2, "clean"),
+                text_row(3, "x\u{FFFD}y\u{FFFD}"),
+            ],
+        )
+        .await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].lossy_values, 2);
+
+        // Clean text counts nothing.
+        let clean = write_rows(&["id", "name"], vec![text_row(1, "a"), text_row(2, "b")]).await;
+        assert_eq!(clean[0].lossy_values, 0);
+    }
 }

@@ -169,7 +169,14 @@ async fn build_plan<S: DbSession>(
 /// concurrently: up to `sessions.len()` tables stream at a time, one per
 /// session, each session taking the next pending table from a shared
 /// work queue; a single session reproduces the old sequential dump
-/// exactly. The manifest is written — atomically, after a temp+rename —
+/// exactly. Before anything is created or the catalog is read, a
+/// destination that already holds a backup (a `manifest.toml` or a
+/// non-empty `data/`) is refused, so an existing backup is never
+/// damaged; an existing but empty destination proceeds. Text values
+/// the driver decoded with replacement characters (U+FFFD) are counted
+/// per table and reported through a progress warning that never
+/// includes a value. The manifest is written — atomically, after a
+/// temp+rename —
 /// only after ALL selected tables succeeded, so an interrupted or failed
 /// backup leaves no complete manifest behind. With
 /// [`BackupOptions::emit_sql`] each object's definition is additionally
@@ -185,6 +192,21 @@ pub async fn backup_database<S: DbSession>(
     dest: &Path,
     opts: &BackupOptions,
 ) -> Result<SnapshotManifest, ToolError> {
+    // Refuse a destination that already holds a backup before anything
+    // is created or the catalog is read: a complete manifest or any data
+    // file means writing here could damage an existing backup. An
+    // existing but empty destination (with or without an empty `data/`)
+    // proceeds as before. `skip_data` runs get the same guard.
+    let holds_backup = dest.join("manifest.toml").exists()
+        || fs::read_dir(dest.join("data"))
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+    if holds_backup {
+        return Err(ToolError::Validation(format!(
+            "{} already holds a backup; move it away or choose another destination",
+            dest.display()
+        )));
+    }
     let Some(catalog) = sessions.first_mut() else {
         return Err(ToolError::Validation(
             "backup requires at least one database session".into(),
@@ -306,7 +328,19 @@ pub async fn backup_database<S: DbSession>(
                 )
                 .await;
                 let outcome: Result<TableSnapshot, ToolError> = match dumped {
-                    Ok(chunks) => publish_chunks(dest, task, chunks),
+                    Ok(chunks) => {
+                        // One warning per table whose text was decoded with
+                        // replacement characters: the count is rows, never
+                        // occurrences, and the warning never names a value.
+                        let lossy: u64 = chunks.iter().map(|c| c.lossy_values).sum();
+                        if lossy > 0 {
+                            crate::progress::current().warn(&format!(
+                                "{}: {lossy} value(s) contained invalid text and were replaced",
+                                task.label
+                            ));
+                        }
+                        publish_chunks(dest, task, chunks)
+                    }
                     Err(e) => Err(e),
                 };
                 match &outcome {
@@ -393,6 +427,9 @@ fn publish_chunks(
         } else {
             single_rel_path(&task.base)
         };
+        // Flush the finished chunk to disk before it takes its final
+        // name: the published file must not beat its data to disk.
+        sync_file(&chunk.tmp_path)?;
         fs::rename(&chunk.tmp_path, dest.join(&rel))?;
         files.push(DataFile {
             path: rel,
@@ -441,6 +478,14 @@ fn remove_tmp_files(dest: &Path) {
     }
 }
 
+/// Flush one finished file to stable storage before it is published or
+/// relied on. The file is opened for writing without truncating it:
+/// Windows cannot flush a read-only handle.
+pub(crate) fn sync_file(path: &Path) -> Result<(), ToolError> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+    Ok(())
+}
+
 /// Write `manifest.toml` atomically: content to a temp file, then rename.
 fn write_manifest(dest: &Path, manifest: &SnapshotManifest) -> Result<(), ToolError> {
     /// Serialized manifest document; `consistency` records that tables were
@@ -464,6 +509,9 @@ fn write_manifest(dest: &Path, manifest: &SnapshotManifest) -> Result<(), ToolEr
     let text = toml::to_string(&doc).map_err(|e| ToolError::Toml(e.to_string()))?;
     let tmp = dest.join("manifest.toml.tmp");
     fs::write(&tmp, text)?;
+    // Flush the manifest before it takes its final name: a backup whose
+    // manifest is on disk must have a manifest that survives a crash.
+    sync_file(&tmp)?;
     fs::rename(&tmp, dest.join("manifest.toml"))?;
     Ok(())
 }

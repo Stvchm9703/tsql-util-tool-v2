@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::archive::{self, ArchiveSummary};
-use crate::backup::{BackupOptions, backup_database};
+use crate::backup::{BackupOptions, backup_database, sync_file};
 use crate::data::SnapshotManifest;
 use crate::data::snapshot::sha256_file;
 use crate::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
@@ -214,10 +214,7 @@ async fn restore_from_dir(
     opts: &RestoreOptions,
 ) -> Result<RestoreReport, ToolError> {
     let (mut sessions, database) = sessions_from_env(None, jobs).await?;
-    let ui = crate::progress::session(
-        "Restore",
-        &format!("{} -> {database}", dir.display()),
-    );
+    let ui = crate::progress::session("Restore", &format!("{} -> {database}", dir.display()));
     let report = restore_descriptions(&mut sessions, dir, opts).await?;
     ui.finish();
     print_restore_report(&report);
@@ -270,10 +267,12 @@ fn archive_path_for(output: &Path) -> PathBuf {
 /// Pack the finished backup directory `output` into `archive_path` and
 /// verify the archive by unpacking it into a fresh temp dir and
 /// comparing file count, total bytes and every manifest sha256 against
-/// the unpacked Parquet files. Only after full verification is the
-/// backup directory removed and `archived N files (B bytes) to
-/// <archive>` printed; a packing or verification failure keeps the
-/// directory and removes the partial or unverified archive.
+/// the unpacked Parquet files. Only after full verification — and a
+/// disk flush of the archive — is the backup directory removed and
+/// `archived N files (B bytes) to <archive>` printed; a packing or
+/// verification failure keeps the directory and removes the partial or
+/// unverified archive, and a flush failure aborts with the directory
+/// and the verified archive both still in place.
 fn archive_backup_dir(
     output: &Path,
     manifest: &SnapshotManifest,
@@ -290,8 +289,10 @@ fn archive_backup_dir(
         remove_partial_archive(archive_path);
         return Err(e);
     }
-    // Verified: the archive is the durable copy now, so the directory
-    // is only removed after verification passed.
+    // Verified: flush the archive to stable storage BEFORE the directory
+    // it was packed from is removed — the archive is the durable copy now,
+    // so a sync failure must abort while the directory still exists.
+    sync_file(archive_path)?;
     fs::remove_dir_all(output)?;
     println!(
         "archived {} files ({} bytes) to {}",
