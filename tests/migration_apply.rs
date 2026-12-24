@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::{Stream, stream};
+use tsql_util_tool_v2::data::bundle::{BundleManifest, BundleRole};
 use tsql_util_tool_v2::data::manifest::{SnapshotFormat, SnapshotMode};
 use tsql_util_tool_v2::data::plan::{
     AuditClock, DataPlan, PlannedOp, SnapshotRef, SoftDeletePolicy, Stamp, TablePolicy,
@@ -614,6 +615,38 @@ fn test_plan() -> DataPlan {
     }
 }
 
+/// Insert + update only: the plan removes zero keys, so the bundle
+/// writer publishes the removed-keys sidecar empty — carrying its
+/// synthetic `_row` stub column — and no soft-delete UPDATE is generated.
+fn zero_removed_plan() -> DataPlan {
+    DataPlan {
+        table: "dbo.Gizmo".to_string(),
+        before: Some(snapshot_ref(&"b".repeat(64), 2)),
+        after: snapshot_ref(&"a".repeat(64), 3),
+        ops: vec![
+            // New key: inserted.
+            PlannedOp::Insert {
+                key: vec![TypedValue::Int(30)],
+                row: typed_row(&[
+                    ("Id", TypedValue::Int(30)),
+                    ("Name", TypedValue::Text("gamma".to_string())),
+                    ("RecordStatus", TypedValue::Text("A".to_string())),
+                ]),
+            },
+            // Existing key: Name updated from the before image.
+            PlannedOp::Update {
+                key: vec![TypedValue::Int(10)],
+                before_image: typed_row(&[
+                    ("Id", TypedValue::Int(10)),
+                    ("Name", TypedValue::Text("old-alpha".to_string())),
+                    ("RecordStatus", TypedValue::Text("A".to_string())),
+                ]),
+                changes: vec![("Name".to_string(), TypedValue::Text("alpha".to_string()))],
+            },
+        ],
+    }
+}
+
 fn test_config() -> MigrationConfig {
     MigrationConfig {
         engine: Engine::SqlServer {
@@ -662,6 +695,27 @@ fn bundle_and_config() -> (MigrationBundle, MigrationConfig) {
     let written = write_bundle(&test_plan(), &root, &meta).expect("write_bundle");
     let bundle = read_migration(&written.sql_path).expect("read_migration");
     (bundle, test_config())
+}
+
+/// Bundle written from an arbitrary plan (its own unique temp directory:
+/// tests run in parallel and each builds its own bundle).
+fn bundle_for_plan(plan: &DataPlan) -> MigrationBundle {
+    static PLAN_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PLAN_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("t6p4c-bundle-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let meta = MigrationMeta {
+        version: "20261224_120000".to_string(),
+        author: "migrator".to_string(),
+        engine: Engine::SqlServer {
+            compatibility_level: 140,
+        },
+        kind: MigrationKind::Data,
+        rollback: RollbackKind::Logical,
+    };
+    let written = write_bundle(plan, &root, &meta).expect("write_bundle");
+    read_migration(&written.sql_path).expect("read_migration")
 }
 
 /// One legacy schema-only migration file (no `.data` sidecars) for the
@@ -896,6 +950,114 @@ async fn unrelated_live_row_not_deleted() {
     assert_eq!(
         (history.inserted, history.updated, history.soft_deleted),
         (1, 1, 1)
+    );
+}
+
+/// A bundle whose plan removes zero keys passes preflight against a live
+/// table that has no `_row` column: the empty removed-keys sidecar is
+/// skipped for the live-column check and the apply runs end to end — no
+/// preflight error can name `_row`.
+#[tokio::test]
+async fn zero_removed_keys_bundle_passes_preflight_without_row_column() {
+    let bundle = bundle_for_plan(&zero_removed_plan());
+    let cfg = test_config();
+
+    // Both sides are honest: the bundle carries an empty removed-keys
+    // sidecar (row count zero across its part files), and the live table
+    // has no `_row` column.
+    let data_dir = bundle
+        .sidecars
+        .first()
+        .and_then(|sidecar| sidecar.parent())
+        .expect("sidecar data directory");
+    let manifest: BundleManifest =
+        toml::from_str(&fs::read_to_string(data_dir.join("manifest.toml")).expect("manifest file"))
+            .expect("manifest parses");
+    assert_eq!(manifest.role_row_count(BundleRole::RemovedKeys), 0);
+    let mut session = FakeSession::new(base_model());
+    let live_columns = &session.committed.tables["dbo.Gizmo"].columns;
+    assert!(
+        !live_columns.contains(&"_row".to_string()),
+        "the live table has no _row column"
+    );
+
+    let report: AttemptReport = apply_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("zero-removed-keys bundle applies without a live _row column");
+    assert_eq!(report.phase, "commit");
+    assert_eq!(report.error_category, None);
+    assert_eq!(
+        report.counts,
+        Counts {
+            inserted: 1,
+            updated: 1,
+            soft_deleted: 0
+        }
+    );
+    assert_eq!(session.committed.applied, vec![report.version.clone()]);
+    let gizmo = &session.committed.tables["dbo.Gizmo"];
+    assert_eq!(
+        gizmo.rows[0].get("Name"),
+        Some(&DbValue::Text("alpha".to_string()))
+    );
+    assert!(
+        gizmo
+            .rows
+            .iter()
+            .any(|r| r.get("Id") == Some(&DbValue::I64(30))),
+        "the new key was inserted"
+    );
+}
+
+/// A bundle WITH removed keys keeps the strict live-column check: when
+/// the removed key column is absent from the live table, preflight is
+/// refused with the existing message shape, before any write.
+#[tokio::test]
+async fn removed_keys_with_missing_live_column_still_refused() {
+    let bundle = bundle_for_plan(&test_plan());
+    let cfg = test_config();
+
+    // The live table exists but does not carry the removed key column.
+    let mut model = base_model();
+    let table = model.tables.get_mut("dbo.Gizmo").expect("fixture table");
+    table.columns.retain(|column| column != "Id");
+    table.identity.clear();
+    let mut session = FakeSession::new(model);
+
+    let failure = apply_up(&mut session, &bundle, &cfg).await.unwrap_err();
+    assert_eq!(failure.report.phase, "preflight");
+    assert_eq!(
+        failure.report.error_category,
+        Some("validation".to_string())
+    );
+    match &failure.source {
+        ToolError::Validation(message) => {
+            assert_eq!(message, "table dbo.Gizmo has no column Id");
+        }
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+
+    // Refused before any write: no transaction, no DML, no rows touched.
+    for (sql, _) in &session.calls {
+        let upper = sql.to_ascii_uppercase();
+        assert!(
+            !upper.contains("BEGIN")
+                && !upper.contains("INSERT")
+                && !upper.contains("UPDATE")
+                && !upper.contains("CREATE")
+                && !upper.contains("EXEC"),
+            "preflight must not write, saw: {sql}"
+        );
+    }
+    assert!(session.committed.applied.is_empty());
+    assert!(session.committed.history.is_empty());
+    let gizmo = &session.committed.tables["dbo.Gizmo"];
+    assert!(
+        gizmo
+            .rows
+            .iter()
+            .all(|row| row.get("RecordStatus") == Some(&DbValue::Text("A".to_string()))),
+        "no row was soft-deleted by the refused apply"
     );
 }
 

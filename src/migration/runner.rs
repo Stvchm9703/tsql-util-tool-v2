@@ -412,13 +412,23 @@ async fn preflight(
             _ => {}
         }
     }
-    for column in upsert_columns
-        .iter()
-        .chain(&before_columns)
-        .chain(&removed_columns)
-    {
+    // Upserts and before images always place their column demands on the
+    // live table. A removed-keys sidecar does so only when it holds rows:
+    // the bundle writer publishes an empty one with a synthetic `_row`
+    // stub column so the declared sidecar file exists, no real table
+    // carries that column, and an empty sidecar stages nothing.
+    let removed_keys_hold_rows = manifest.role_row_count(BundleRole::RemovedKeys) > 0;
+    for column in upsert_columns.iter().chain(&before_columns) {
         validate_name("column", column)?;
         if !live_columns.contains(column) {
+            return Err(ToolError::Validation(format!(
+                "table {table} has no column {column}"
+            )));
+        }
+    }
+    for column in &removed_columns {
+        validate_name("column", column)?;
+        if removed_keys_hold_rows && !live_columns.contains(column) {
             return Err(ToolError::Validation(format!(
                 "table {table} has no column {column}"
             )));

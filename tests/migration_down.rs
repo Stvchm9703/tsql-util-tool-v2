@@ -806,8 +806,9 @@ fn logical_model() -> DbModel {
     }
 }
 
-/// Live table for the exact fixture. The `_row` stub column exists because
-/// the bundle writer publishes an empty removed-keys sidecar with it.
+/// Live table for the exact fixture — a real table: no synthetic `_row`
+/// column, because the runner skips the live-column check for the
+/// bundle's empty removed-keys sidecar.
 fn exact_model() -> DbModel {
     DbModel {
         tables: BTreeMap::from([(
@@ -821,7 +822,6 @@ fn exact_model() -> DbModel {
                     "RecordStatus".to_string(),
                     "ModifiedBy".to_string(),
                     "ModifiedOn".to_string(),
-                    "_row".to_string(),
                 ],
                 rows: vec![
                     [
