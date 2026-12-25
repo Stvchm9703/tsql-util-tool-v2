@@ -1,0 +1,117 @@
+---
+id: T7-P1D
+taskNumber: 7
+phase: 1
+minor: "D"
+title: "Typed diff detail"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 1.D — Typed diff detail
+
+## Objective
+
+Keep the definitions the current diff throws away. Produce a deterministic list of change records carrying stable ids, object and parent identity, action, typed before/after detail, dependencies, and line-numbered body hunks for procedures, functions and views. The legacy `SchemaChange` list is a projection of it, so existing `diff` output does not change.
+
+Depends on: none.
+
+---
+
+## Target Files
+
+### Create
+
+- src/diff/detail.rs
+- tests/schema_detail.rs
+
+### Modify
+
+- src/diff/changes.rs (expose the loaded side: `pub(crate) fn load_description_side(dir, strict) -> Result<DescriptionSet, ToolError>` applying today's unreadable-file exclusion)
+- src/diff/mod.rs
+- Cargo.toml (`similar = "2"`)
+
+---
+
+## Required Public APIs
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeAction { Add, Drop, Alter, TypeSwap }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjectDetail {
+    Table(TableDescription), Column(Column), Constraints(Vec<Constraint>),
+    View(ViewDescription), Procedure(ProcedureDescription), Function(FunctionDescription),
+    Index(IndexDescription), Type(TypeDescription), Synonym(SynonymDescription),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunkLine { Context(String), Removed(String), Added(String) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk { pub before_start: usize, pub after_start: usize, pub lines: Vec<HunkLine> }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeRecord {
+    pub id: String,                 // "0001", assigned after sorting
+    pub kind: ObjectKind,
+    pub object: String,             // schema.name (column: schema.table.column)
+    pub parent: Option<String>,     // owning table for columns/constraints/indexes
+    pub action: ChangeAction,
+    pub before: Option<ObjectDetail>,
+    pub after: Option<ObjectDetail>,
+    pub hunks: Vec<Hunk>,           // routines and views only
+    pub depends_on: Vec<String>,    // qualified names, from dependencies_references
+    pub type_swap_dependents: Vec<String>,
+}
+
+impl ChangeRecord { pub fn to_schema_change(&self) -> SchemaChange; }
+
+pub fn diff_sets_detailed(before: &DescriptionSet, after: &DescriptionSet) -> Vec<ChangeRecord>;
+```
+
+---
+
+## Required Behaviors
+
+- Same detection rules as `diff_sets` (constraint auto-name normalization, ordering-insensitive constraints, type swaps). For every existing `tests/schema_changes.rs` fixture: `diff_sets(b, a)` equals the projected detailed list, element for element.
+- Sort: kind name, then object, then action (`Drop`, `Alter`, `Add`, `TypeSwap`); ids `0001`.. assigned after sorting; identical inputs give identical ids.
+- Column `Alter` carries both `Column` values; table constraint `Alter` carries both canonical constraint lists.
+- Hunks: bodies compared after CRLF→LF; 1-based line numbers; 3 context lines; a whitespace-only difference still yields a hunk (bodies are byte-compared today).
+- `diff_sets` and `diff_dirs` signatures and outputs unchanged.
+
+---
+
+## Implementation Constraints
+
+- `similar` is the only new dependency.
+- Do not change `emit_schema_sql` or the `diff` CLI.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/schema_detail.rs`
+- [ ] Implement `detail.rs`, rewire `diff_sets` as a projection or prove equality by test
+- [ ] Run `cargo test --test schema_changes --test schema_detail --test schema_emit`
+- [ ] Verify determinism (run twice, compare)
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- projection_equals_legacy_diff_for_every_fixture
+- column_alter_keeps_before_and_after
+- procedure_change_has_line_numbered_hunk
+- crlf_only_bodies_produce_no_hunk_lines_beyond_normalization
+- ids_are_stable_across_runs
+- type_swap_record_lists_dependents
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(diff): typed change records with before/after detail and body hunks"
+```

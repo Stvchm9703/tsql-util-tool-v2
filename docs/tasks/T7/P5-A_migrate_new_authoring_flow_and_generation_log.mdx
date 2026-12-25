@@ -1,0 +1,118 @@
+---
+id: T7-P5A
+taskNumber: 7
+phase: 5
+minor: "A"
+title: "migrate new authoring flow and generation log"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 5.A — `migrate new` authoring flow and generation log
+
+## Objective
+
+Route `migrate new` through the authoring pipeline: resolve the snapshot pair, write the report and draft first, render, validate, then publish a runnable migration only when the up section is complete. Record every attempt in a local generation log. Return a typed outcome so the CLI and TUI can distinguish published, draft, no-change and blank results.
+
+Depends on: T7-P4A, T7-P3C, T7-P2A.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/authoring/log.rs
+- tests/migration_new.rs
+
+### Modify
+
+- src/usecases/migrate.rs (`NewArgs`, `run_new`)
+- src/cli.rs (`migrate new --blank`; help text for snapshot precedence)
+- src/migration/authoring/mod.rs (wiring)
+- src/tui/mod.rs (adapt the `run_new` call site only; UI changes are T7-P7B)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct NewArgs { /* existing */ pub blank: bool }
+
+pub enum NewOutcome {
+    Published { sql: PathBuf, report: PathBuf, record: PathBuf },
+    Draft { draft: PathBuf, report: PathBuf, record: PathBuf, failures: usize },
+    NoChanges { report: PathBuf, record: PathBuf },
+    Blank { sql: PathBuf },
+}
+
+pub fn run_new(args: NewArgs) -> Result<NewOutcome, ToolError>;
+
+// log.rs
+#[derive(Serialize, Deserialize)]
+pub struct GenerationRecord {
+    pub run_id: String, pub started_at: String, pub finished_at: String, pub duration_ms: u64,
+    pub version: String, pub slug: String, pub mode: String /* error|warn */,
+    pub outcome: String /* published|draft|no_changes|failed */,
+    pub source: String, pub target: String,      // redacted labels or project-relative paths
+    pub artifacts: Vec<String>,                  // project-relative
+    pub changes: usize, pub failures: usize, pub diagnostics: Vec<String>,
+}
+pub fn write_generation_record(project: &Path, rec: &GenerationRecord) -> Result<PathBuf, ToolError>;
+pub fn read_generation_log(project: &Path) -> (Vec<GenerationRecord>, Vec<String> /* unreadable files */);
+```
+
+---
+
+## Required Behaviors
+
+- Input: `--from-source` + `--from-target` (both or neither) win over `[snapshots]`; `--blank` forbids a pair; config pair must be complete (both paths). No pair and no config pair → today's blank scaffold (`Blank`). Missing snapshot directory → error; never connect to a database.
+- Order: validate inputs → `ScopedDiff::load` with `cfg.objects.selector()` → write report + annotation-only draft → `render_changes` → assemble → `validate_assembled` → publish or keep draft → write generation record.
+- No changes: report + record written, no version published (`NoChanges`).
+- Complete up: assemble with rendered SQL, publish atomically as `migrations/<version>_<slug>.sql` (refuse duplicate version), then delete the draft (`Published`). Down written only when `down_complete`, else commented inverse + manual marker (bundle reads as irreversible).
+- Incomplete, policy `warn`: rewrite the draft with rendered SQL and manual markers, warnings on stderr, `Ok(Draft)`.
+- Incomplete, policy `error`: rewrite the draft (SQL up to the failure, skipped ids listed), record `failed`, return `Err(ToolError::Validation)` whose message lists the report and draft paths.
+- Publication, validation, or required artifact/record write failure → `Err`, nothing presented as success.
+- Generation record: `_generation/<run-id>.json`, atomic, never overwritten; labels contain no credentials. `read_generation_log` sorts by `started_at`, returns unreadable file names instead of failing.
+- `discover_migrations` never sees `_drafts/`, `_diff/`, `_generation/` (they are outside `migrations_dir`; test it).
+- CLI prints one line per outcome with paths; exit code non-zero only for `Err`.
+
+---
+
+## Implementation Constraints
+
+- Use `utc_version_now()` and the existing slug rules.
+- Keep the standalone `diff` command unchanged.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_new.rs` (temp projects, synthetic snapshots)
+- [ ] Implement the flow, outcomes, log
+- [ ] Run `cargo test`
+- [ ] Verify every outcome row of the spec's policy table
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- cli_pair_wins_over_config_pair
+- blank_flag_forces_scaffold
+- missing_snapshot_is_error_without_connecting
+- complete_up_is_published_and_draft_removed
+- no_changes_publishes_nothing
+- warn_policy_returns_draft_with_markers
+- error_policy_fails_but_keeps_report_and_draft
+- drafts_are_not_discovered
+- generation_record_written_for_every_outcome
+- generation_record_has_no_credentials
+- unreadable_record_does_not_break_log
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): migrate new writes report and draft first, publishes only complete SQL"
+```

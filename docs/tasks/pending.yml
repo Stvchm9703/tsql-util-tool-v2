@@ -3,3 +3,71 @@ tasks:
     title: "Live verification gate"
     file: docs/tasks/T6/P7-A_live_verification_gate.mdx
     depends_on: [T6-P2A, T6-P3A, T6-P4A, T6-P4B, T6-P5A, T6-P5B, T6-P6A]
+  - id: T7-P1A
+    title: "Object selector"
+    file: docs/tasks/T7/P1-A_object_selector.mdx
+    depends_on: []
+  - id: T7-P1B
+    title: "Description coverage and view field metadata"
+    file: docs/tasks/T7/P1-B_description_coverage_and_view_field_metadata.mdx
+    depends_on: []
+  - id: T7-P1C
+    title: "Database provider boundary"
+    file: docs/tasks/T7/P1-C_database_provider_boundary.mdx
+    depends_on: []
+  - id: T7-P1D
+    title: "Typed diff detail"
+    file: docs/tasks/T7/P1-D_typed_diff_detail.mdx
+    depends_on: []
+  - id: T7-P1E
+    title: "Manual markers and rollback class"
+    file: docs/tasks/T7/P1-E_manual_markers_and_rollback_class.mdx
+    depends_on: []
+  - id: T7-P2A
+    title: "Scoped backup"
+    file: docs/tasks/T7/P2-A_scoped_backup.mdx
+    depends_on: [T7-P1A, T7-P1B, T7-P1C]
+  - id: T7-P2B
+    title: "Migration config sections"
+    file: docs/tasks/T7/P2-B_migration_config_sections.mdx
+    depends_on: [T7-P1A]
+  - id: T7-P2C
+    title: "Target version planner"
+    file: docs/tasks/T7/P2-C_target_version_planner.mdx
+    depends_on: [T7-P1E]
+  - id: T7-P3A
+    title: "Live view fields"
+    file: docs/tasks/T7/P3-A_live_view_fields.mdx
+    depends_on: [T7-P2A, T7-P1D]
+  - id: T7-P3B
+    title: "Diff report and annotated draft"
+    file: docs/tasks/T7/P3-B_diff_report_and_annotated_draft.mdx
+    depends_on: [T7-P2B, T7-P1B, T7-P1D, T7-P2C]
+  - id: T7-P3C
+    title: "Range execution"
+    file: docs/tasks/T7/P3-C_range_execution.mdx
+    depends_on: [T7-P2C]
+  - id: T7-P4A
+    title: "SQL renderer, templates and policy"
+    file: docs/tasks/T7/P4-A_sql_renderer_templates_and_policy.mdx
+    depends_on: [T7-P3B, T7-P1E]
+  - id: T7-P5A
+    title: "migrate new authoring flow and generation log"
+    file: docs/tasks/T7/P5-A_migrate_new_authoring_flow_and_generation_log.mdx
+    depends_on: [T7-P4A, T7-P3C, T7-P2A]
+  - id: T7-P6A
+    title: "Snapshot capture and database profiles"
+    file: docs/tasks/T7/P6-A_snapshot_capture_and_database_profiles.mdx
+    depends_on: [T7-P5A, T7-P3A, T7-P1C]
+  - id: T7-P7A
+    title: "Project README and init template"
+    file: docs/tasks/T7/P7-A_project_readme_and_init_template.mdx
+    depends_on: [T7-P6A]
+  - id: T7-P7B
+    title: "TUI project history and version actions"
+    file: docs/tasks/T7/P7-B_tui_project_history_and_version_actions.mdx
+    depends_on: [T7-P6A, T7-P3C, T7-P5A]
+  - id: T7-P8A
+    title: "T7 acceptance and docs"
+    file: docs/tasks/T7/P8-A_t7_acceptance_and_docs.mdx
+    depends_on: [T7-P7A, T7-P7B, T7-P3A]

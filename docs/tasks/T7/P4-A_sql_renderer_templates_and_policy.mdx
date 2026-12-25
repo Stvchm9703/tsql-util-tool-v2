@@ -1,0 +1,117 @@
+---
+id: T7-P4A
+taskNumber: 7
+phase: 4
+minor: "A"
+title: "SQL renderer, templates and policy"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 4.A — SQL renderer, templates and policy
+
+## Objective
+
+Render executable up and down SQL for each change record, in dependency order and valid SQL Server batches, using project templates where configured. Apply the generation policy: `error` stops at the first failure, `warn` continues with independent changes. Work that cannot be done safely becomes a manual marker, never placeholder DDL. A down section is emitted as SQL only when every change is safely reversible.
+
+Depends on: T7-P3B, T7-P1E.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/authoring/render.rs
+- src/migration/authoring/templates.rs
+- tests/migration_render.rs
+
+### Modify
+
+- src/migration/authoring/mod.rs (module wiring only)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct RenderFailure { pub change_id: String, pub message: String, pub blocked_by: Option<String> }
+
+pub struct RenderOutcome {
+    pub up: BTreeMap<String, String>,     // change id -> SQL (with GO terminators)
+    pub down: BTreeMap<String, String>,   // empty unless down_complete
+    pub down_complete: bool,
+    pub up_complete: bool,                // no failures, no manual markers
+    pub failures: Vec<RenderFailure>,
+    pub skipped: Vec<String>,             // error-mode ids after the first failure
+    pub messages: Vec<String>,            // generation messages from message templates
+}
+
+pub fn render_changes(diff: &ScopedDiff, gen: &GenerationConfig, project: &Path) -> RenderOutcome;
+
+/// Final structural check of an assembled file.
+pub fn validate_assembled(text: &str, expect_complete_up: bool) -> Result<(), ToolError>;
+
+// templates.rs
+pub struct TemplateContext<'a> { pub change: &'a ChangeRecord, pub direction: &'a str,
+    pub before: serde_json::Value, pub after: serde_json::Value, pub quoted: QuotedNames }
+pub fn render_operation_template(project: &Path, path: &Path, ctx: &TemplateContext) -> Result<String, ToolError>;
+pub fn operation_key(change: &ChangeRecord, direction: PlanDirection) -> &'static str; // in TEMPLATE_OPERATIONS
+```
+
+---
+
+## Required Behaviors
+
+- Default renderers (no template):
+  - `alter_column`: `ALTER TABLE [s].[t] ALTER COLUMN [c] <type> NULL|NOT NULL;` (explicit nullability always).
+  - `add_column`: `ALTER TABLE … ADD [c] <type> NULL|NOT NULL [DEFAULT …];` — a NOT NULL add without default on an existing table → manual marker.
+  - `drop_column`, `drop_table`, `drop_index`, `drop_synonym`, module drops: `DROP …`.
+  - `create_/alter_view|procedure|function`: the after body with its leading `CREATE` rewritten to `CREATE OR ALTER`, alone in its batch; a body that does not start with `CREATE <kind>` → failure.
+  - `add_table`, `create_index`, `create_type`, `create_synonym`: reuse restore DDL generation (`restore::table_ddl` and friends); constraint changes and type swaps via existing `diff::emit` paths where they apply.
+- Ordering: drops of dependents first, then types/tables/columns, then modules in dependency rank (reuse `rank_objects`), then indexes. Every module statement is its own `GO` batch.
+- Template present for the operation key: SQL template output replaces the default; message template output appended to `messages` after that operation renders. Template errors are render failures under the policy.
+- Policy `error`: stop at the first failure; remaining ids in `skipped`. Policy `warn`: continue; a change depending (via `depends_on`/parent) on a failed id is a failure with `blocked_by`.
+- Each failure produces a `-- tsql-util:manual <id> <reason>` line in place of its SQL.
+- Down: inverse per change (alter column back; add ↔ drop; module back to before body; created module dropped). Data-losing inverses (re-adding a dropped column/table, narrowing) are not reversible. `down_complete = true` only if every change has a safe inverse; otherwise `down` is empty and the assembler writes the whole inverse as comments plus one manual marker.
+- `validate_assembled`: `split_go_batches` succeeds, `reject_sqlcmd`, exactly one up and one down marker, and when `expect_complete_up` no manual marker in up.
+
+---
+
+## Implementation Constraints
+
+- Templates: reuse the strict MiniJinja setup and the in-project loader from `src/template/render.rs` (extract a shared builder if needed — no behavior change there); template paths must stay inside the project.
+- Templates are trusted project code; snapshot text reaches them only as data.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_render.rs`
+- [ ] Implement renderers, ordering, templates, policy, down completeness, validation
+- [ ] Run `cargo test --test migration_render --test migration_authoring`
+- [ ] Verify policy and dependency-blocking cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- alter_column_states_nullability
+- procedure_change_renders_create_or_alter_in_own_batch
+- not_null_add_without_default_is_manual
+- error_policy_stops_and_lists_skipped
+- warn_policy_continues_and_blocks_dependents
+- sql_template_replaces_default
+- message_template_adds_generation_message
+- template_error_follows_policy
+- dropped_column_makes_down_incomplete
+- fully_reversible_change_set_has_complete_down
+- validate_rejects_manual_marker_in_complete_up
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): render migration SQL with templates and generation policy"
+```

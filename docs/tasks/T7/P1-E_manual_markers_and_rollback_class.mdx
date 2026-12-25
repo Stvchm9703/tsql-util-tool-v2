@@ -1,0 +1,102 @@
+---
+id: T7-P1E
+taskNumber: 7
+phase: 1
+minor: "E"
+title: "Manual markers and rollback class"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 1.E — Manual markers and rollback class
+
+## Objective
+
+Make unfinished work visible to the parser and the runner. A manual-work marker in a published up section is a parse error; a down section that is comment-only or carries a manual marker is not a rollback. Every bundle records its rollback class so planners can refuse irreversible paths before any write.
+
+Today a comment-only down section is `Some(...)`, executes as a no-op and deletes the tracker row — a silent fake rollback. This task closes that.
+
+Depends on: none.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/migration/file.rs
+- src/migration/mod.rs (`MigrationBundle.rollback`)
+- src/data/bundle.rs (construction site)
+- tests/migration_bundle.rs
+- tests/migration_repository.rs, tests/migration_apply.rs, tests/migration_down.rs, tests/live_transactions.rs (struct literal updates only)
+
+---
+
+## Required Public APIs
+
+```rust
+pub const MANUAL_MARKER: &str = "-- tsql-util:manual";
+
+/// Change ids of every `-- tsql-util:manual <id> <reason>` line in `section`.
+pub fn manual_markers(section: &str) -> Vec<String>;
+
+/// True when `section` has no executable content (only comments/blank lines).
+pub(crate) fn is_comment_only(section: &str) -> bool;
+
+pub struct MigrationBundle {
+    // existing fields
+    pub rollback: RollbackKind,
+}
+```
+
+---
+
+## Required Behaviors
+
+- `read_migration`: any manual marker in the up section → `ToolError::Validation("… unresolved manual step 0003 …")` naming the file and ids.
+- Down section empty or comment-only → `down_sql = None`.
+- Legacy files: `rollback = Exact` when `down_sql` is `Some` and has no manual marker; otherwise `Irreversible` and `down_sql = None`.
+- Format-2 bundles: `rollback` from the header (as today in `MigrationMeta`); a manual marker in their down section also forces `Irreversible`.
+- Checksums are unchanged for every existing file (legacy checksum is still SHA-256 of the up section).
+- `write_schema_migration` rejects a manual marker in `up_sql`.
+- Existing schema down with `down_sql = None` already refuses with "schema migration has no down section"; keep that message.
+
+---
+
+## Implementation Constraints
+
+- Block comments `/* … */` count as comments for `is_comment_only`; a `GO` line alone is not executable content.
+- No runner changes in this task.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_bundle.rs`
+- [ ] Implement parser rules and the bundle field; update struct literals
+- [ ] Run `cargo test`
+- [ ] Verify checksum stability on existing fixtures
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- up_manual_marker_is_rejected_with_change_id
+- comment_only_down_is_none
+- down_manual_marker_makes_bundle_irreversible
+- legacy_rollback_class_exact_when_down_present
+- format_two_rollback_class_from_header
+- checksums_unchanged_for_existing_files
+- write_schema_migration_rejects_up_marker
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "fix(migration): manual markers and comment-only downs are not rollbacks"
+```

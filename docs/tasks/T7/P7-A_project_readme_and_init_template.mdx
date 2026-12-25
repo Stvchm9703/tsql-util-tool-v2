@@ -1,0 +1,81 @@
+---
+id: T7-P7A
+taskNumber: 7
+phase: 7
+minor: "A"
+title: "Project README and init template"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 7.A — Project README and init template
+
+## Objective
+
+`migrate init` scaffolds a README that explains the migration workflow and every `migrate.toml` setting, and the config template gains commented examples of the T7 sections. An existing README is never overwritten.
+
+Depends on: T7-P6A.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/readme_template.md
+
+### Modify
+
+- src/usecases/migrate.rs (`run_init`, `INIT_CONFIG_TEMPLATE`)
+- docs/migration-guide.md
+- tests/migration_new.rs (init cases) or a new `tests/migration_init.rs`
+
+---
+
+## Required Public APIs
+
+```rust
+const README_TEMPLATE: &str = include_str!("../migration/readme_template.md");
+```
+
+---
+
+## Required Behaviors
+
+- README sections: purpose; project layout (`migrations/`, `_snap/`, `_diff/`, `_drafts/`, `_generation/`, `_diagnostics/`); snapshot direction (source = before, target = after) with the capture example; `migrate snapshot`, `migrate new` (pair precedence, `--blank`), outcomes Published/Draft/NoChanges; finishing a draft (resolve every `-- tsql-util:manual` in up, review down, move to `migrations/` with the standard name); generation policy `error|warn`; templates (operation keys, context variables, SQL vs message); object selectors (glob, `re:`, excludes win); database profiles and credentials via env var names only; `up`, `down --steps`, apply-through/revert-to semantics and the TUI; history (generation log vs DB history); full annotated `migrate.toml` reference.
+- `INIT_CONFIG_TEMPLATE` keeps today's active keys and adds commented `[objects]`, `[snapshots]`, `[database.source]`, `[database.target]`, `[generation]`, `[generation.templates.alter_column]` examples. The generated config still loads.
+- `run_init` writes `README.md` only when absent — also with `--force` (which still overwrites `migrate.toml`).
+- Every config key documented in the README exists in `config.rs` (test greps the README for `TEMPLATE_OPERATIONS` keys and section names).
+- `docs/migration-guide.md` gains a T7 authoring section pointing to the same workflow.
+
+---
+
+## Implementation Constraints
+
+- Plain Markdown, no generated content at init time (static text).
+
+---
+
+## Steps
+
+- [ ] Create failing tests (README created, preserved with `--force`, config loads, keys documented)
+- [ ] Write README template and config template; update guide
+- [ ] Run `cargo test`
+- [ ] Proof-read against the spec
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- init_writes_readme
+- init_force_keeps_existing_readme
+- init_config_template_loads_with_t7_sections_commented
+- readme_documents_every_template_operation_and_section
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "docs(migrate): scaffold a project README and annotated config on init"
+```

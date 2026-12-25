@@ -1,0 +1,109 @@
+---
+id: T7-P1C
+taskNumber: 7
+phase: 1
+minor: "C"
+title: "Database provider boundary"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 1.C — Database provider boundary
+
+## Objective
+
+Introduce a narrow `DatabaseProvider` trait at the live use-case boundary — connection by role, redacted label, catalog capture and the optional consistent-snapshot capability — and implement it with the existing SQL Server code. `DbSession` stays the query/transaction contract. Behavior of every existing command is unchanged; this is the seam a later PostgreSQL provider plugs into.
+
+Depends on: none.
+
+---
+
+## Target Files
+
+### Create
+
+- src/db/provider.rs
+
+### Modify
+
+- src/db/mod.rs
+- src/usecases/live.rs (`session_from_env`, `sessions_from_env`, snapshot backup path delegate to the provider)
+- src/backup/db_snapshot.rs (exposed through the provider capability; SQL unchanged)
+
+---
+
+## Required Public APIs
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionRole { Default, Source, Target }
+
+#[allow(async_fn_in_trait)]
+pub trait DatabaseProvider: Send + Sync {
+    type Session: DbSession;
+    fn engine(&self) -> Engine;
+    /// `server/database` only; never user, password or full connection string.
+    fn label(&self) -> &str;
+    async fn connect(&self) -> Result<Self::Session, ToolError>;
+    async fn capture_descriptions(&self, session: &mut Self::Session) -> Result<DescriptionSet, ToolError>;
+    /// `None` when the engine has no consistent-snapshot capability.
+    fn snapshot_capability(&self) -> Option<&dyn SnapshotCapability>;
+}
+
+pub struct SqlServerProvider { /* SqlServerConfig + label */ }
+
+impl SqlServerProvider {
+    /// Existing resolution (DATABASE_CONNECTION etc.), optional database override.
+    pub fn from_default_env(db_name: Option<&str>) -> Result<Self, ToolError>;
+    /// Read the connection string from the named variable only. Missing or
+    /// unparsable -> ToolError::Validation naming the variable, not its value.
+    pub fn from_env_var(var: &str) -> Result<Self, ToolError>;
+}
+```
+
+`SnapshotCapability` wraps today's create/drop snapshot functions (exact signature is the implementer's choice; keep `SnapshotGuard` semantics).
+
+---
+
+## Required Behaviors
+
+- `session_from_env` / `sessions_from_env` return the same types and errors as today, implemented through `SqlServerProvider`.
+- `label()` for `server=host,1433;database=FMS;user=sa;password=x` is `host,1433/FMS`.
+- `from_env_var` errors never include the variable's value.
+- `capture_descriptions` calls `extract_descriptions` unchanged (P2A adds selection).
+- A `FakeProvider` in tests proves the trait is implementable without TDS.
+
+---
+
+## Implementation Constraints
+
+- Generics, not `dyn DatabaseProvider` (matches `DbSession` style). `dyn` is allowed only for the capability object.
+- Do not move tracker/runner SQL; it stays SQL Server-specific in T7.
+- No change to CLI flags or output.
+
+---
+
+## Steps
+
+- [ ] Create failing tests (label redaction, env-var errors, fake provider)
+- [ ] Implement `src/db/provider.rs` and delegate from `usecases/live.rs`
+- [ ] Run `cargo test` and `cargo test --test backup_contract`
+- [ ] Verify error text contains no secrets
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- label_omits_credentials
+- from_env_var_missing_names_variable_only
+- from_env_var_invalid_value_is_not_echoed
+- fake_provider_captures_descriptions
+- session_from_env_behavior_unchanged (existing tests stay green)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "refactor(db): database provider boundary with SQL Server implementation"
+```

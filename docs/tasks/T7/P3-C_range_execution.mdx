@@ -1,0 +1,110 @@
+---
+id: T7-P3C
+taskNumber: 7
+phase: 3
+minor: "C"
+title: "Range execution"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 3.C — Range execution
+
+## Objective
+
+Execute a confirmed version plan one migration at a time, stopping — never re-planning — when the tracker changes under it. Provide a read-only preview for the TUI and a runner that re-verifies the plan, checks each step is still next inside the existing execution lock, and reports the committed prefix on failure.
+
+Depends on: T7-P2C.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/usecases/migrate.rs
+- src/migration/runner.rs (in-lock `expected_next` check for schema and data up/down)
+- src/migration/rollback.rs (same check for data down)
+- tests/migration_apply.rs, tests/migration_down.rs, tests/live_transactions.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct VersionPreview {
+    pub project: PathBuf,
+    pub target_label: String,
+    pub plan: Result<VersionPlan, Vec<PlanBlock>>,
+    pub tracker_state: TrackerState,   // Known | FreshTarget | Unavailable(String)
+}
+
+pub enum TrackerState { Known, FreshTarget, Unavailable(String) }
+
+pub struct RangeReport {
+    pub committed: Vec<String>,
+    pub failed: Option<(String, String /* phase */, String /* run_id */)>,
+    pub remaining: Vec<String>,
+}
+
+/// Read-only: never creates tracker or history tables.
+pub async fn preview_to_version(project: &Path, target: VersionTarget) -> Result<VersionPreview, ToolError>;
+/// Re-resolves, refuses if anything changed since `preview`, then runs steps.
+pub async fn run_to_version(preview: &VersionPreview) -> Result<RangeReport, ToolError>;
+
+// runner/rollback internal
+pub(crate) struct ExpectedNext { pub direction: PlanDirection, pub version: String }
+```
+
+---
+
+## Required Behaviors
+
+- Preview: missing tracker table on a reachable target → `FreshTarget` and all files pending; unreachable/permission error → `Unavailable(..)` and the plan is not built (never treat unknown as empty).
+- `run_to_version`: refuse unless the preview plan is `Ok`. Re-read files + tracker; the recomputed plan must equal the preview plan (versions, order, checksums) and `applied_before` must equal the live tracker; otherwise `ToolError::Validation("target changed since preview …")` with no writes.
+- Before each step: live tracker must equal `applied_before` ± the steps this run committed; file checksum must equal the planned one.
+- Inside the lock (after `acquire_applock`): up refuses if any version greater than the step is applied; down refuses unless the step is the greatest applied version. Refusal reports phase `preflight`, rolls back, no DML.
+- Steps use the existing `apply_*_in_project` / `apply_*_down_in_project` functions so per-migration transactions, diagnostics and history are unchanged.
+- On failure: return `RangeReport` with `committed`, `failed`, `remaining`; on success `failed = None`, `remaining` empty.
+- Bulk `run_up` / `run_down` unchanged.
+
+---
+
+## Implementation Constraints
+
+- Session resolution uses the existing `session_from_env(None)` (T7-P6A switches to profiles).
+- Fake-session tests for races (tracker changed between steps; version applied while waiting); live test gated by `live-tests`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests
+- [ ] Implement preview, runner, in-lock check
+- [ ] Run `cargo test`
+- [ ] Verify race and partial-failure paths
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- preview_creates_nothing
+- preview_unavailable_tracker_does_not_plan
+- run_refuses_when_plan_changed_since_preview
+- run_stops_when_tracker_changes_between_steps
+- in_lock_up_refuses_when_later_version_applied
+- in_lock_down_refuses_when_not_newest_applied
+- partial_failure_reports_committed_failed_remaining
+- live: apply_through_then_revert_to (feature live-tests)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): run a confirmed apply-through / revert-to plan step by step"
+```

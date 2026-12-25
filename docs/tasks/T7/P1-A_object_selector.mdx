@@ -1,0 +1,116 @@
+---
+id: T7-P1A
+taskNumber: 7
+phase: 1
+minor: "A"
+title: "Object selector"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 1.A — Object selector
+
+## Objective
+
+Add one include/exclude selector shared by backup and migration authoring. It matches every modelled object kind (tables, views, procedures, functions, types, indexes, synonyms) with case-insensitive globs or `re:` regexes, and filters a `DescriptionSet` while keeping owned parts (columns, constraints, indexes) with their table. Pure code, no database.
+
+Depends on: none.
+
+---
+
+## Target Files
+
+### Create
+
+- src/object_selector.rs
+
+### Modify
+
+- src/table_filter.rs (share the compiled glob/regex matcher; `TableFilter` behavior unchanged)
+- src/lib.rs (`pub mod object_selector;`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct ObjectSelector { /* compiled include + exclude */ }
+
+impl ObjectSelector {
+    /// Empty `include` selects everything; excludes always win.
+    /// Invalid regex -> ToolError::Validation naming the pattern.
+    pub fn new(include: &[String], exclude: &[String]) -> Result<Self, ToolError>;
+    /// `--table-prefix` compatibility: a literal is a case-insensitive
+    /// starts-with test on `name` or `schema.name`; `re:` is a searched regex.
+    /// Empty prefix selects everything.
+    pub fn from_table_prefix(prefix: &str) -> Result<Self, ToolError>;
+    pub fn all() -> Self;
+    pub fn is_all(&self) -> bool;
+    pub fn matches(&self, schema: &str, name: &str) -> bool;
+    /// Index identity `schema.table.index`, plus the owning table rule.
+    pub fn matches_index(&self, schema: &str, table: &str, index: &str) -> bool;
+    /// Trimmed patterns in original spelling, for coverage records.
+    pub fn patterns(&self) -> (&[String], &[String]);
+}
+
+pub struct MissingPrerequisite { pub object: String, pub requires: String }
+
+pub struct SelectedSet {
+    pub set: DescriptionSet,
+    pub missing_prerequisites: Vec<MissingPrerequisite>,
+}
+
+pub fn select_description_set(set: &DescriptionSet, selector: &ObjectSelector) -> SelectedSet;
+```
+
+---
+
+## Required Behaviors
+
+- Patterns: glob (`*` = any run, case-insensitive, whole-string) or `re:` regex (case-insensitive, searched; `^`/`$` anchor). Tested against bare `name` and `schema.name`; indexes also against `schema.table.index`.
+- Include entries are ORed; an object is selected when (include is empty or any include matches) and no exclude matches.
+- A selected table keeps its columns and constraints and all of its indexes unless an exclude matches the index identity. An index whose own identity matches an include is selected even when its table is not (reported as a missing prerequisite on the table).
+- Alias and table types, synonyms, views, procedures, functions are selected by their own `schema.name`.
+- Missing prerequisites come from each selected object's `dependencies_references` (and index → table); they are reported, never added. Sorted, deduplicated.
+- `meta` is copied unchanged.
+- `from_table_prefix("dbo.A")` matches `dbo.Abc` and bare `Abc`-style names exactly as today's `matches_table_prefix` (keep its unit cases green when P2A switches over).
+
+---
+
+## Implementation Constraints
+
+- Reuse the matcher from `table_filter.rs`; do not duplicate glob logic.
+- No new dependency.
+- Do not change `TableFilter`'s public behavior or error text.
+
+---
+
+## Steps
+
+- [ ] Create failing unit tests in `src/object_selector.rs`
+- [ ] Implement selector and set filtering
+- [ ] Run `cargo test object_selector` and `cargo test table_filter`
+- [ ] Verify edge cases (empty patterns, whitespace-only patterns, invalid regex, exclude-wins)
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- include_glob_and_regex_match_bare_and_qualified_names
+- exclude_wins_over_include
+- empty_include_selects_everything
+- invalid_regex_is_validation_error
+- table_prefix_literal_is_anchored_case_insensitive
+- table_prefix_regex_is_searched
+- selected_table_keeps_columns_constraints_and_indexes
+- excluded_index_is_dropped_from_selected_table
+- index_selected_alone_reports_missing_table
+- view_dependency_outside_selection_is_reported_not_added
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(select): object include/exclude selector over every object kind"
+```

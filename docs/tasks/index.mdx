@@ -29,6 +29,18 @@ title: Task Board
 - T6-P5A → T6-P4A — rechecks read the configured tracker table
 - T6-P5B → T6-P3B, T6-P4B — splits queue jobs and extends tests/live_roundtrip.rs
 - T6-P6A → T6-P5B — shares cli.rs, BackupArgs and the manifest consistency field
+- T7-P2A → T7-P1A, T7-P1B, T7-P1C — backup uses the selector, coverage metadata and provider capture
+- T7-P2B → T7-P1A — config compiles object patterns with ObjectSelector
+- T7-P2C → T7-P1E — planner refuses irreversible downs via MigrationBundle.rollback; both edit migration/mod.rs
+- T7-P3A → T7-P2A, T7-P1D — both edit backup/extract.rs; view comparison rule edits diff/changes.rs and detail.rs
+- T7-P3B → T7-P2B, T7-P1B, T7-P1D, T7-P2C — consumes config, coverage and ChangeRecord; serial edit of migration/mod.rs
+- T7-P3C → T7-P2C — runs the planner's VersionPlan
+- T7-P4A → T7-P3B, T7-P1E — renders ScopedDiff records; emits manual markers the parser enforces
+- T7-P5A → T7-P4A, T7-P3C, T7-P2A — wires the renderer; serial edits of usecases/migrate.rs and cli.rs
+- T7-P6A → T7-P5A, T7-P3A, T7-P1C — capture uses scoped extraction with view fields; serial edits of migrate.rs, cli.rs, tui/mod.rs
+- T7-P7A → T7-P6A — README documents the finished commands; serial edit of usecases/migrate.rs
+- T7-P7B → T7-P6A, T7-P3C, T7-P5A — TUI calls preview/run_to_version, NewOutcome and project sessions
+- T7-P8A → T7-P7A, T7-P7B, T7-P3A — runs every T7 live test and the FMS smoke on the finished wave
 
 ## Issues Raised {#issues-raised}
 

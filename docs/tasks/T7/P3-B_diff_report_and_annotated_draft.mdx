@@ -1,0 +1,133 @@
+---
+id: T7-P3B
+taskNumber: 7
+phase: 3
+minor: "B"
+title: "Diff report and annotated draft"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 3.B — Diff report and annotated draft
+
+## Objective
+
+Turn two snapshots into a scoped change list and write the two review artifacts before any SQL is rendered: a Markdown schema-diff report and an annotation-only SQL draft in the user's comment format. Enforce the spec's coverage rules so a scoped snapshot never reports out-of-scope objects as drops, and neutralize snapshot text so comments cannot inject batches or markers.
+
+Depends on: T7-P2B, T7-P1B, T7-P1D, T7-P2C (serial edit of `src/migration/mod.rs`).
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/authoring/mod.rs
+- src/migration/authoring/report.rs
+- src/migration/authoring/draft.rs
+- tests/migration_authoring.rs
+
+### Modify
+
+- src/migration/mod.rs (`pub mod authoring;`)
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct ScopedDiff {
+    pub records: Vec<ChangeRecord>,
+    pub selector_include: Vec<String>,
+    pub selector_exclude: Vec<String>,
+    pub coverage_note: String,           // "verified" | "operator-supplied (legacy snapshot)" ...
+    pub missing_prerequisites: Vec<MissingPrerequisite>,
+}
+
+impl ScopedDiff {
+    pub fn load(before_dir: &Path, after_dir: &Path, selector: &ObjectSelector) -> Result<Self, ToolError>;
+}
+
+pub struct ReportContext { pub version: String, pub slug: String, pub author: String,
+    pub source_label: String, pub target_label: String, pub generated_at: String }
+
+pub struct DraftBlock { pub change_id: String, pub header: Vec<String> /* comment lines */ }
+pub struct DraftSkeleton { pub up: Vec<DraftBlock>, pub down: Vec<DraftBlock> }
+
+pub fn render_report(diff: &ScopedDiff, ctx: &ReportContext) -> String;
+pub fn draft_skeleton(diff: &ScopedDiff) -> DraftSkeleton;
+pub fn assemble_draft(ctx: &ReportContext, sk: &DraftSkeleton,
+    up_sql: &BTreeMap<String, String>, down_sql: &BTreeMap<String, String>) -> String;
+/// Prefix with "---- " and neutralize `GO`, `-- migrate:*`, `:r`, `$(`, manual markers.
+pub fn comment_line(text: &str) -> String;
+
+pub struct ArtifactPaths { pub report: PathBuf, pub draft: PathBuf }
+pub fn write_report_and_draft(project: &Path, ctx: &ReportContext, report: &str, draft: &str)
+    -> Result<ArtifactPaths, ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- Load: strict-input rules as `diff_dirs` (unreadable selected file is never a drop); description versions checked; selection applied to both sides at owning-object level.
+- Coverage: read `meta.coverage` of both sides. Full↔full OK. Full↔scoped: narrow the full side by the scoped side's recorded selector, and require the requested selector to equal that recorded selector or be all. Scoped↔scoped: recorded selectors must be identical. Otherwise `ToolError::Validation` explaining both coverages. Legacy (no coverage): accept, `coverage_note = "operator-supplied"`. Never attempt regex containment proofs.
+- Report `_diff/<version>_<slug>.schema-diff.md`: context header (labels, time, selector, coverage note), summary counts by kind/action, missing prerequisites, then one section per change id with before/after field tables and fenced `diff` hunks for routines.
+- Draft `_drafts/<version>_<slug>.draft.sql`: standard header (version/author/engine/kind/rollback), `-- migrate:up`, blocks in record order, `-- migrate:down`, blocks in reverse order. Block format:
+
+  ```sql
+  -- 0001 [dbo.table1][AccountCode]
+  ---- [source] :
+  ----    name = "AccountCode"
+  ----    data_type = "nvarchar(20)"
+  ----    nullable = false
+  ---- [target] :
+  ----    name = "AccountCode"
+  ----    data_type = "nvarchar(25)"
+  ----    nullable = true
+  -- 0002 [dbo.procedure][usp_r]
+  ---- line 12:
+  ---- - select * from table_a;
+  ---- + select id from table_a;
+  ```
+- `assemble_draft` with empty SQL maps yields an annotation-only draft that `read_migration` parses with an empty up section (comments only).
+- Atomic `.tmp` + rename; refuse if the target file exists.
+- A body line such as `GO`, `-- migrate:down`, `$(x)` inside a hunk appears only as a neutralized comment; `split_go_batches` on the draft yields no batch boundary from it.
+
+---
+
+## Implementation Constraints
+
+- No SQL rendering here (T7-P4A).
+- Output deterministic for identical inputs (except the timestamp passed in `ReportContext`).
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_authoring.rs` with small synthetic snapshot dirs
+- [ ] Implement load/coverage, report, skeleton, assembly, writer
+- [ ] Run `cargo test --test migration_authoring`
+- [ ] Verify injection and coverage edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- scoped_vs_full_does_not_report_out_of_scope_drops
+- mismatched_scoped_coverages_are_refused
+- legacy_snapshots_marked_operator_supplied
+- column_block_matches_user_format
+- procedure_block_has_line_hunk
+- down_blocks_are_reversed
+- comment_line_neutralizes_go_markers_and_sqlcmd
+- annotation_only_draft_parses
+- writer_refuses_existing_artifact
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): scoped diff report and annotated SQL draft"
+```

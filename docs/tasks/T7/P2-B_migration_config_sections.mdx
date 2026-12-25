@@ -1,0 +1,122 @@
+---
+id: T7-P2B
+taskNumber: 7
+phase: 2
+minor: "B"
+title: "Migration config sections"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 2.B — Migration config sections
+
+## Objective
+
+Parse and validate the new `migrate.toml` sections from the spec — object scope, snapshot paths, database connection profiles and generation settings — into `MigrationConfig`. Every section is optional; existing projects load unchanged.
+
+Depends on: T7-P1A.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/migration_config.rs
+
+### Modify
+
+- src/migration/config.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub struct MigrationConfig {
+    // existing fields
+    pub objects: ObjectScopeConfig,
+    pub snapshots: SnapshotPaths,
+    pub databases: DatabaseProfiles,
+    pub generation: GenerationConfig,
+}
+
+pub struct ObjectScopeConfig { pub include: Vec<String>, pub exclude: Vec<String> }
+impl ObjectScopeConfig { pub fn selector(&self) -> Result<ObjectSelector, ToolError>; }
+
+/// Project-relative input, resolved and checked to stay inside the project.
+pub struct SnapshotPaths { pub source: Option<PathBuf>, pub target: Option<PathBuf> }
+
+/// Environment variable NAMES; values are never read here.
+pub struct DatabaseProfiles { pub source: Option<String>, pub target: Option<String> }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnGenerationError { #[default] Error, Warn }
+
+pub struct TemplateBinding { pub sql: Option<PathBuf>, pub message: Option<PathBuf> }
+
+pub struct GenerationConfig {
+    pub on_generation_error: OnGenerationError,
+    pub templates: BTreeMap<String, TemplateBinding>,
+}
+
+pub const TEMPLATE_OPERATIONS: &[&str] = &[
+    "add_table", "drop_table", "add_column", "drop_column", "alter_column",
+    "alter_constraints", "create_view", "alter_view", "drop_view",
+    "create_procedure", "alter_procedure", "drop_procedure",
+    "create_function", "alter_function", "drop_function",
+    "create_index", "alter_index", "drop_index",
+    "create_type", "drop_type", "swap_type",
+    "create_synonym", "alter_synonym", "drop_synonym",
+];
+```
+
+---
+
+## Required Behaviors
+
+- The spec example TOML parses to the expected values.
+- `[objects]` patterns compile via `ObjectSelector::new`; an invalid regex fails config load naming `objects.include` / `objects.exclude`.
+- `[snapshots]` paths are resolved against the project dir; `..` escapes or absolute paths outside the project → `ToolError::PathEscape`. Existence is NOT checked at load (capture may create them).
+- `[database.source|target].connection_env` must match `^[A-Za-z_][A-Za-z0-9_]*$`.
+- `on_generation_error` accepts only `error` | `warn`; default `error`.
+- Template keys outside `TEMPLATE_OPERATIONS` → validation error listing allowed keys. Template paths resolved inside the project; a missing template file is a load error. A binding with neither `sql` nor `message` is an error.
+- Unknown top-level keys keep today's behavior.
+- Existing configs (including `snapshots/fms_migrate/migrate.toml` shape) load with empty/default sections.
+
+---
+
+## Implementation Constraints
+
+- Only `src/migration/config.rs` changes in `src/`; callers keep compiling because new fields have defaults.
+- No environment reads.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_config.rs`
+- [ ] Implement raw serde mirror + validation
+- [ ] Run `cargo test --test migration_config` and full `cargo test`
+- [ ] Verify path-escape and template-key edge cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- spec_example_parses
+- legacy_config_loads_with_defaults
+- invalid_object_regex_names_the_key
+- snapshot_path_escape_is_rejected
+- connection_env_must_be_a_variable_name
+- unknown_template_operation_is_rejected
+- missing_template_file_is_rejected
+- on_generation_error_defaults_to_error
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): objects, snapshots, database and generation config sections"
+```

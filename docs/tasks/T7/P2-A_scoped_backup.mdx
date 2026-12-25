@@ -1,0 +1,107 @@
+---
+id: T7-P2A
+taskNumber: 7
+phase: 2
+minor: "A"
+title: "Scoped backup"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 2.A — Scoped backup
+
+## Objective
+
+Make `backup` capture only the objects the operator selects instead of everything minus exclusions. One selected scope drives descriptions, SQL sidecars, plan-only output, row planning, Parquet files and the manifest, from both the CLI and the TUI. Selection happens before full definitions are converted, so an unsupported object outside the scope cannot fail the backup.
+
+Depends on: T7-P1A, T7-P1B, T7-P1C.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/cli.rs (backup args)
+- src/usecases/live.rs (`BackupArgs`, plan and run paths)
+- src/backup/mod.rs (`BackupOptions`, `select_tables`, `emit_sql_sidecars`, `backup_database`, `plan_backup`; remove `matches_table_prefix`)
+- src/backup/extract.rs (selection-aware extraction)
+- src/db/provider.rs (`capture_descriptions` takes the selector)
+- src/tui/state.rs, src/tui/mod.rs (backup form include field)
+- tests/backup_contract.rs, tests/live_extract.rs
+
+---
+
+## Required Public APIs
+
+```rust
+// cli: backup
+#[arg(long = "include-object", value_name = "PATTERN")] include_object: Vec<String>, // repeatable
+#[arg(long)] table_prefix: Option<String>, // literal or re:
+
+pub struct BackupArgs { /* existing */ pub include_objects: Vec<String> }
+pub struct BackupOptions { /* existing; table_prefix replaced by */ pub selector: ObjectSelector, pub explicit_selection: bool }
+
+pub async fn extract_descriptions_selected(
+    session: &mut impl DbSession,
+    selector: &ObjectSelector,
+) -> Result<(DescriptionSet, Vec<MissingPrerequisite>), ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `--include-object` and `--table-prefix` together → `ToolError::Validation` before connecting. Invalid regex → validation error before connecting or creating output.
+- Neither flag → full schema, exactly as today (no `[coverage]` written).
+- With a selection: `tables/`, `views/`, `procedures/`, `functions/`, `types/`, `indexes/`, `synonyms/`, `sql/` sidecars, plan-only table list, Parquet and manifest contain only selected objects. Coverage written to `meta.toml` from `selector.patterns()`.
+- `--table-prefix` literal keeps today's case-insensitive starts-with semantics but now also scopes schema export. Document the change in the command help.
+- `--exclude-table` remains data-only (schema still exported for excluded tables).
+- Explicit selection that matches no object → error `"no object matches the selection"`; nothing is published (no manifest, no description tree).
+- Extraction: read the name inventory first, decide selection, then validate/convert only selected objects. An unsupported alias type outside the scope does not fail the backup; inside the scope it still fails as today.
+- Missing prerequisites are printed as warnings and returned in the TUI backup result warnings.
+- TUI backup form: new "include objects" field, comma-separated with `split_patterns` semantics; same validation as the CLI.
+
+---
+
+## Implementation Constraints
+
+- Keep `select_sql` and the chunk/split machinery unchanged.
+- The selected set must be computed once and passed everywhere; no second filter path.
+- Live test added but executed in T7-P8A if no disposable server is available.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/backup_contract.rs` and `tests/live_extract.rs` (fake catalog)
+- [ ] Implement CLI/args, selection-aware extraction, backup wiring, TUI field
+- [ ] Run `cargo test`
+- [ ] Verify edge cases (both flags, empty match, regex prefix, excluded index)
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- include_object_scopes_descriptions_sidecars_and_data
+- table_prefix_regex_scopes_all_object_kinds
+- table_prefix_and_include_object_conflict
+- no_selection_exports_full_schema_without_coverage
+- empty_selection_publishes_nothing
+- unsupported_type_outside_scope_does_not_fail
+- exclude_table_stays_data_only
+- coverage_written_for_explicit_selection
+- tui_backup_form_include_field_parses_patterns
+- live: scoped_backup_matches_selection (feature live-tests)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(backup): select objects by include pattern across every object kind"
+```

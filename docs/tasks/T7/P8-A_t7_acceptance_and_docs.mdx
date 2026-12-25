@@ -1,0 +1,78 @@
+---
+id: T7-P8A
+taskNumber: 7
+phase: 8
+minor: "A"
+title: "T7 acceptance and docs"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 8.A — T7 acceptance and docs
+
+## Objective
+
+Close the T7 wave: run every T7 live test against a disposable SQL Server, run the opt-in FMS snapshot smoke test in a temporary project, and update the user documentation. Failures are fixed in the owning task's files with a unit test first.
+
+Depends on: T7-P7A, T7-P7B, T7-P3A.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/t7_fms_smoke.rs (opt-in: skipped unless `TSQL_FMS_SNAPSHOT_DIR` is set)
+
+### Modify
+
+- docs/rust-rewrite-usage.md
+
+---
+
+## Required Public APIs
+
+```rust
+// none
+```
+
+---
+
+## Required Behaviors
+
+- Requires `TSQL_TEST_DATABASE_URL` pointing at a DISPOSABLE SQL Server (2017+, TCP, SQL login). Never the server in `.env`; never FMS SIT/UAT.
+- Run with `--features live-tests -- --test-threads=1`: scoped backup (P2A), view fields (P3A), range execution (P3C), snapshot capture (P6A), plus the existing live suites.
+- FMS smoke: copy nothing into the repo; create a temp project whose `[snapshots]` point at `$TSQL_FMS_SNAPSHOT_DIR/FMS_SIT__*` (source) and `FMS_UAT__*` (target); run `migrate new` in both policies; assert report and draft exist, change counts are non-zero for tables and procedures, no file under `migrations/` contains a manual marker in up, and no credential-like text appears in any artifact. Read-only on the snapshot dir.
+- `docs/rust-rewrite-usage.md`: backup `--include-object`/`--table-prefix re:`, view field metadata, `migrate snapshot`, `migrate new` outcomes and policy, apply-through/revert-to in the TUI.
+- If no disposable server is available, record that in the commit message and leave this task active (same rule as T6-P7A).
+
+---
+
+## Implementation Constraints
+
+- No behavior may be relaxed to make a live test pass.
+- Do not commit anything under `snapshots/`.
+
+---
+
+## Steps
+
+- [ ] Obtain a disposable SQL Server; set TSQL_TEST_DATABASE_URL
+- [ ] Run live suites; fix failures in owning tasks (unit test first)
+- [ ] Run the FMS smoke test with TSQL_FMS_SNAPSHOT_DIR
+- [ ] Update docs/rust-rewrite-usage.md
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- every T7 live test, green
+- fms_snapshot_pair_authoring_smoke (opt-in)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "test: T7 acceptance on a disposable server and FMS smoke"
+```

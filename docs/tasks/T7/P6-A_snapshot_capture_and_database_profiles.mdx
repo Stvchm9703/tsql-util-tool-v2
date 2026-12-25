@@ -1,0 +1,97 @@
+---
+id: T7-P6A
+taskNumber: 7
+phase: 6
+minor: "A"
+title: "Snapshot capture and database profiles"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 6.A — Snapshot capture and database profiles
+
+## Objective
+
+Add explicit schema-only capture into the project's configured snapshot slots, from either configured database profile, and make every project command resolve its database through `[database.target]` when configured (legacy environment fallback only when it is not). Generation stays offline.
+
+Depends on: T7-P5A, T7-P3A, T7-P1C.
+
+---
+
+## Target Files
+
+### Create
+
+- tests/migration_snapshot.rs
+
+### Modify
+
+- src/usecases/migrate.rs (`run_snapshot`, `project_target_session`, use it in up/down/status/load/history/preview_to_version/run_to_version)
+- src/cli.rs (`migrate snapshot --from <source|target> --as <source|target>`)
+- src/usecases/live.rs (shared description-writing helper if needed)
+- src/db/provider.rs (`provider_for_role`)
+- src/tui/mod.rs (status/history/preview call sites switch to the project session helper)
+
+---
+
+## Required Public APIs
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SnapshotSlot { Source, Target }
+
+pub struct SnapshotArgs { pub project: PathBuf, pub from: SnapshotSlot /* db profile */, pub into: SnapshotSlot /* snapshot path */ }
+pub async fn run_snapshot(args: SnapshotArgs) -> Result<PathBuf, ToolError>;
+
+pub(crate) fn provider_for_role(cfg: &MigrationConfig, role: ConnectionRole) -> Result<SqlServerProvider, ToolError>;
+pub(crate) async fn project_target_session(project: &Path, cfg: &MigrationConfig)
+    -> Result<(SqlServerSession, String /* label */), ToolError>;
+```
+
+---
+
+## Required Behaviors
+
+- `migrate snapshot`: profile `[database.<from>]` must be configured (else error naming the section); destination `[snapshots].<into>` must be configured; a non-empty destination is refused; capture applies `[objects]` selection via `extract_descriptions_selected` (with P3A view fields), writes the description tree and `[coverage]` (when selection is explicit). Schema only — no data, no manifest.
+- Preview line before capture: `capturing <label> (database.<from>) into snapshot <into> (<path>) as the <before|after> state`.
+- `project_target_session`: `[database.target]` configured → only that env var; missing/empty/unparsable → error naming the variable, no fallback. Not configured → existing `session_from_env(None)`.
+- `run_up`, `run_down`, `run_status`, `run_load`, `run_history`, `preview_to_version`, `run_to_version`, TUI status/history/preview all use it; their messages show the redacted label.
+- `migrate new` never connects (assert with a provider-construction spy or by unset env).
+- Errors, stdout, stderr contain no credentials.
+
+---
+
+## Implementation Constraints
+
+- Reuse `write_description` and the P2A selection path; no second extractor.
+- Live capture test gated by `live-tests`.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_snapshot.rs` (fake provider / env manipulation guarded per test)
+- [ ] Implement capture, profile resolution, call-site switch
+- [ ] Run `cargo test`
+- [ ] Verify no-fallback and non-empty-destination cases
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- snapshot_requires_configured_profile_and_slot
+- snapshot_refuses_non_empty_destination
+- snapshot_writes_selected_schema_and_coverage
+- configured_target_profile_has_no_fallback
+- unconfigured_target_uses_legacy_env
+- project_commands_report_redacted_label
+- migrate_new_never_connects
+- live: capture_source_into_target_slot (feature live-tests)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): snapshot capture by role and target database profiles"
+```

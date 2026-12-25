@@ -1,0 +1,111 @@
+---
+id: T7-P1B
+taskNumber: 7
+phase: 1
+minor: "B"
+title: "Description coverage and view field metadata"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 1.B — Description coverage and view field metadata
+
+## Objective
+
+Extend the description model, reader and writer with two additive, optional records: the schema coverage of a scoped snapshot (in `meta.toml`) and per-field metadata for view output columns. Old snapshots must load unchanged and new fields must not appear in output when absent.
+
+Depends on: none.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/description/model.rs
+- src/description/read.rs
+- src/description/write.rs
+- tests/description_contract.rs
+
+---
+
+## Required Public APIs
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SchemaCoverage {
+    #[serde(default)] pub include: Vec<String>,
+    #[serde(default)] pub exclude: Vec<String>,
+}
+
+pub struct MetaDescription {
+    // existing fields unchanged
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SchemaCoverage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewColumnsOrigin { Catalog, Parser }
+
+pub struct ViewColumn {
+    // existing fields unchanged
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub data_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub nullable: Option<bool>,
+}
+
+pub struct ViewDescription {
+    // existing fields unchanged
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns_origin: Option<ViewColumnsOrigin>,
+}
+```
+
+---
+
+## Required Behaviors
+
+- `meta.toml` gains a `[coverage]` table only when `coverage` is `Some`; `schema_version` stays 2.
+- View files gain `columns_origin = "catalog"|"parser"` and per-column `ordinal`, `data_type`, `nullable` only when set.
+- Reading `snapshots`-style legacy files (no new keys) yields `None` everywhere; writing them back is byte-identical to today's writer output.
+- Round trip: write → read → equal for a set using every new field.
+- Unknown `columns_origin` value is a TOML/validation error naming the file.
+
+---
+
+## Implementation Constraints
+
+- Keep all `Default` derives; existing struct literals in `src/` and `tests/` must compile with `..Default::default()` or be updated in this task.
+- Do not change the description schema version or `check_description_versions`.
+
+---
+
+## Steps
+
+- [ ] Create failing round-trip and legacy-read tests in `tests/description_contract.rs`
+- [ ] Implement model, reader and writer changes
+- [ ] Run `cargo test --test description_contract` and full `cargo test`
+- [ ] Verify edge cases (empty coverage lists, `nullable = false`)
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- coverage_round_trips_in_meta_toml
+- meta_without_coverage_is_unchanged
+- view_field_metadata_round_trips
+- legacy_view_file_reads_with_none_metadata
+- unknown_columns_origin_is_rejected
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(description): optional schema coverage and view field metadata"
+```

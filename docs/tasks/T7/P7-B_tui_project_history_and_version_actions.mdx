@@ -1,0 +1,97 @@
+---
+id: T7-P7B
+taskNumber: 7
+phase: 7
+minor: "B"
+title: "TUI project history and version actions"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 7.B — TUI project history and version actions
+
+## Objective
+
+When the TUI opens a migration project, show migration files with status, the local generation history and the database execution history, and let the user apply through or revert to the selected version (or revert all) through the existing preview → confirm → progress → result flow. Opening and previewing never write to the database.
+
+Depends on: T7-P6A, T7-P3C, T7-P5A.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/tui/state.rs
+- src/tui/mod.rs
+- src/tui/views.rs
+
+---
+
+## Required Public APIs
+
+```rust
+pub enum ProjectAction { ApplyThrough(String), RevertTo(String), RevertAll }
+
+pub struct ProjectView {
+    pub files: Vec<StatusRow>,                 // with state Applied/Pending/Drifted/Missing/Unknown
+    pub generation: Vec<GenerationRowView>,    // from read_generation_log
+    pub db_history: DbHistoryState,            // Rows(Vec<HistoryRowView>) | FreshTarget | Unavailable(String)
+    pub target_label: Option<String>,
+    pub warnings: Vec<String>,
+}
+```
+
+---
+
+## Required Behaviors
+
+- Opening a project (existing migration menu entry or a new "project" entry): build `ProjectView` read-only. Offline/unreachable: files listed with state `Unknown`, generation history shown, DB pane says unavailable with the reason; never "all pending".
+- DB history read without `ensure_tracking_schema` (missing tables → `FreshTarget`).
+- Keys on the selected file row: apply through, revert to; a separate action reverts all. Disabled (with reason) when the DB state is not `Known`/`FreshTarget`.
+- Preview uses `preview_to_version`: shows target label, direction, ordered steps; any `PlanBlock` is listed and Confirm is unavailable. Empty plan → "already at target".
+- Confirm calls `run_to_version`; a "changed since preview" error returns to the preview with the message. Progress screen per step; result shows committed / failed (phase, run id, diagnostic path) / remaining, then the project view refreshes.
+- `migrate new` result screen shows Published / Draft / NoChanges / Blank with artifact paths (from `NewOutcome`).
+- Esc during preview performs zero writes; existing bulk Up/Down menu actions keep working.
+
+---
+
+## Implementation Constraints
+
+- No SQL or range logic in the TUI; only `usecases::migrate` and `migration::authoring::log` calls.
+- State transitions unit-tested in `state.rs` like the existing migration preview tests; rendering tested with a fixed-size buffer.
+
+---
+
+## Steps
+
+- [ ] Create failing state and render tests
+- [ ] Implement project view, actions, preview/confirm/result wiring
+- [ ] Run `cargo test tui`
+- [ ] Verify offline, fresh target, blocked plan and partial failure screens
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- project_view_offline_shows_unknown_not_pending
+- project_view_fresh_target
+- apply_through_preview_lists_ascending_steps
+- revert_to_preview_keeps_selected
+- blocked_plan_cannot_be_confirmed
+- confirm_changed_since_preview_returns_to_preview
+- partial_failure_result_then_refresh
+- new_result_shows_draft_paths
+- preview_cancel_performs_no_writes
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(tui): project history with apply-through and revert-to actions"
+```

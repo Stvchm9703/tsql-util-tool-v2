@@ -1,0 +1,97 @@
+---
+id: T7-P3A
+taskNumber: 7
+phase: 3
+minor: "A"
+title: "Live view fields"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 3.A — Live view fields
+
+## Objective
+
+During backup, record what each view actually returns — field order, exported name (aliases included), SQL type and nullability — from SQL Server's published view metadata, and keep parser-derived source provenance where it is unambiguous. `SELECT *` views such as FMS `dbo.viewAmountTable` get typed fields. Templates and Prisma consume the verified metadata. No view rows are read.
+
+Depends on: T7-P2A, T7-P1D.
+
+---
+
+## Target Files
+
+### Create
+
+- (none)
+
+### Modify
+
+- src/db/catalog.rs (new `Q_VIEW_COLUMNS`)
+- src/backup/extract.rs (fill view fields)
+- src/template/context.rs (`ViewColumnCtx` gains `ordinal`, `data_type`, `nullable`; `ViewCtx` gains `columns_origin`)
+- src/prisma/emit.rs (`view_to_model` uses verified types)
+- src/diff/changes.rs, src/diff/detail.rs (view comparison rule)
+- tests/live_extract.rs, tests/schema_changes.rs, tests/schema_detail.rs
+
+---
+
+## Required Public APIs
+
+```rust
+/// Output columns of user views, in column order, with type parts and nullability.
+pub(crate) const Q_VIEW_COLUMNS: &str = "SELECT s.name AS schema_name, o.name AS object_name, \
+ c.column_id, c.name AS column_name, TYPE_NAME(c.user_type_id) AS type_name, \
+ c.max_length, c.precision, c.scale, c.is_nullable \
+ FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id \
+ JOIN sys.schemas s ON s.schema_id = o.schema_id \
+ WHERE o.type = 'V' ORDER BY s.name, o.name, c.column_id";
+```
+
+---
+
+## Required Behaviors
+
+- Only selected views are processed (the P2A selection).
+- When the catalog returns rows for a view: `columns` = catalog rows in `column_id` order with `ordinal`, `data_type` (via `column_type_text`), `nullable`; `columns_origin = catalog`. Source provenance copied from the parser result for the same name (case-insensitive) when exactly one parser column has that name; otherwise source fields stay empty.
+- Catalog query fails (permission) or returns no rows for a view that has a body: keep the parser result, `columns_origin = parser`, emit a warning naming the view. Never an empty authoritative list.
+- No `sp_refreshview`, no `SELECT` against any view.
+- Template context exposes the new fields (strict undefined still holds: absent values render as none/empty, documented).
+- Prisma: verified `data_type` mapped through the same function used for table columns; `optional = nullable.unwrap_or(true)`; no `@id`; doc text no longer says "TODO: verify type" for catalog-origin fields.
+- Diff: if either side's `columns_origin` is not `catalog`, compare view columns by `name` sequence only (plus body); if both are `catalog`, compare full field metadata. A legacy-vs-enriched pair with the same names and body is no change.
+
+---
+
+## Implementation Constraints
+
+- Extend `CatalogFake`-style tests for the new query; live test gated by `live-tests`.
+- Keep `resolve_view_provenance` for offline inputs.
+
+---
+
+## Steps
+
+- [ ] Create failing tests (fake catalog: `SELECT *`, alias, join, computed column, metadata unavailable)
+- [ ] Implement query, extraction merge, context, Prisma, diff rule
+- [ ] Run `cargo test`
+- [ ] Add live test for nested view + computed column (run in T7-P8A)
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- select_star_view_gets_catalog_typed_fields
+- alias_and_computed_fields_keep_catalog_names
+- provenance_merged_only_when_unambiguous
+- metadata_unavailable_falls_back_to_parser_with_warning
+- legacy_vs_enriched_view_is_not_a_change
+- two_catalog_views_with_type_change_are_a_change
+- prisma_view_uses_verified_types
+- live: view_fields_from_catalog (feature live-tests)
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(backup): record view output fields from catalog metadata"
+```

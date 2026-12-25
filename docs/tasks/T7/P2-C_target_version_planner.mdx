@@ -1,0 +1,126 @@
+---
+id: T7-P2C
+taskNumber: 7
+phase: 2
+minor: "C"
+title: "Target version planner"
+plan: "docs/superpowers/plans/2026-12-25-t7-scoped-backup-and-migration-authoring.md"
+---
+
+# Task 2.C — Target version planner
+
+## Objective
+
+A pure function that turns migration files, tracker rows and a target ("apply through V", "revert to V", "revert all") into an ordered plan or a list of reasons it is unsafe. Shared by the CLI use case (T7-P3C) and the TUI (T7-P7B); no SQL, no I/O.
+
+Depends on: T7-P1E.
+
+---
+
+## Target Files
+
+### Create
+
+- src/migration/plan.rs
+- tests/migration_plan.rs
+
+### Modify
+
+- src/migration/mod.rs (`pub mod plan;`)
+
+---
+
+## Required Public APIs
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionTarget { Through(String), RevertTo(String), Baseline }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanDirection { Up, Down }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedStep { pub version: String, pub name: String, pub checksum: String, pub sql_path: PathBuf }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionPlan {
+    pub target: VersionTarget,
+    pub direction: PlanDirection,
+    pub steps: Vec<PlannedStep>,          // execution order
+    pub applied_before: Vec<String>,      // tracker versions the plan was built on, ascending
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanBlock {
+    UnknownTarget(String),
+    MissingFile(String),
+    Drifted(String),
+    DuplicateTrackerRow(String),
+    PendingBeforeApplied { pending: String, applied: String },
+    Irreversible(String),
+    TargetNotApplied(String),             // revert-to a version that is pending
+}
+
+pub fn plan_to_version(
+    files: &[MigrationBundle],
+    applied: &[AppliedMigration],
+    target: &VersionTarget,
+) -> Result<VersionPlan, Vec<PlanBlock>>;
+```
+
+---
+
+## Required Behaviors
+
+- `Through(V)`: steps = pending versions ≤ V, ascending, V inclusive when pending. Already applied V → `Ok` with zero steps.
+- `RevertTo(V)`: steps = applied versions > V, descending; V must be applied (else `TargetNotApplied`). `Baseline`: all applied, descending.
+- Direction is `Up` for `Through`, `Down` otherwise.
+- Blocks (all collected, not first-only), considering versions inside the path plus global tracker integrity:
+  - target version unknown among files ∪ tracker → `UnknownTarget`;
+  - applied version in the path with no file → `MissingFile`;
+  - checksum mismatch (reuse `compute_status` rules incl. legacy-up) in the path → `Drifted`;
+  - any duplicate version in `applied` → `DuplicateTrackerRow`;
+  - `Through`: a pending version in the path older than an applied version → `PendingBeforeApplied`;
+  - `Down` path: a bundle with `rollback == Irreversible` → `Irreversible`.
+- Deterministic; versions compared as the `YYYYMMDD_HHMMSS` strings.
+
+---
+
+## Implementation Constraints
+
+- Pure: no filesystem, no DB, no clock.
+- Reuse `MigrationState` logic from `repository.rs` rather than re-deriving checksum rules.
+
+---
+
+## Steps
+
+- [ ] Create failing tests in `tests/migration_plan.rs`
+- [ ] Implement the planner
+- [ ] Run `cargo test --test migration_plan`
+- [ ] Verify every block kind and multi-block collection
+- [ ] Move this task's entry from `active.yml` to `done.yml`
+
+---
+
+## Expected Tests
+
+- through_selected_applies_pending_ascending_inclusive
+- through_already_applied_is_empty_plan
+- revert_to_keeps_selected_applied
+- baseline_reverts_everything_descending
+- revert_to_pending_version_is_blocked
+- missing_file_in_path_blocks
+- drift_in_path_blocks
+- duplicate_tracker_rows_block
+- pending_before_applied_blocks
+- irreversible_down_in_path_blocks
+- all_blocks_are_reported_together
+
+---
+
+## Suggested Commit
+
+```bash
+git commit -m "feat(migrate): pure planner for apply-through and revert-to targets"
+```
