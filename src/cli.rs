@@ -46,8 +46,8 @@ use crate::error::ToolError;
 use crate::restore::RestoreOptions;
 use crate::table_filter;
 use crate::usecases::migrate::{
-    ConvertCsvArgs, DatasyncArgs, DownArgs, HistoryArgs, InitArgs, LoadArgs, NewArgs, StatusArgs,
-    UpArgs,
+    ConvertCsvArgs, DatasyncArgs, DownArgs, HistoryArgs, InitArgs, LoadArgs, NewArgs, NewOutcome,
+    SnapshotArgs, SnapshotSlot, StatusArgs, UpArgs,
 };
 use crate::usecases::parallel::{default_jobs, jobs_value_parser};
 use crate::usecases::{live, migrate, offline};
@@ -151,9 +151,25 @@ enum Command {
         db_name: Option<String>,
 
         /// Dump only tables whose `schema.name` or bare name starts with
-        /// this prefix (descriptions still cover every table).
+        /// this prefix: a case-insensitive literal, or a searched regex
+        /// with the `re:` prefix (re:^dbo\.Log). The selection also
+        /// scopes the schema export — descriptions, SQL sidecars, data
+        /// files and the manifest cover only the selected objects.
+        /// Cannot be combined with --include-object.
         #[arg(long)]
         table_prefix: Option<String>,
+
+        /// Back up only the objects matching these patterns: a
+        /// case-insensitive glob with `*` wildcards (dbo.Log*, *Report)
+        /// or, with the `re:` prefix, a regex (re:^dbo\.(Log|Audit)),
+        /// tested on the bare name and schema.name of every object kind
+        /// (tables, views, procedures, functions, types, indexes,
+        /// synonyms). Repeatable or comma-separated (commas inside (),
+        /// [] or {} do not split). An explicit selection is recorded as
+        /// [coverage] in meta.toml; a selection matching nothing aborts
+        /// with an error. Cannot be combined with --table-prefix.
+        #[arg(long = "include-object", value_name = "PATTERN")]
+        include_object: Vec<String>,
 
         /// Skip the data of tables matching this case-insensitive pattern
         /// (tested on `schema.name` and the bare name): a glob with `*`
@@ -335,17 +351,24 @@ enum MigrateCommand {
         #[arg(short = 'C', long)]
         project: Option<PathBuf>,
 
-        /// Source (before) description dir; requires --from-target.
+        /// Source (before) description dir; requires --from-target;
+        /// wins over the [snapshots] pair in migrate.toml.
         #[arg(long)]
         from_source: Option<PathBuf>,
 
-        /// Target (after) description dir; requires --from-source.
+        /// Target (after) description dir; requires --from-source;
+        /// wins over the [snapshots] pair in migrate.toml.
         #[arg(long)]
         from_target: Option<PathBuf>,
 
         /// Author identity; defaults to migrate.toml default_author.
         #[arg(long)]
         author: Option<String>,
+
+        /// Write an empty scaffold: ignores the [snapshots] pair and
+        /// cannot be combined with --from-source/--from-target.
+        #[arg(long)]
+        blank: bool,
     },
 
     /// Apply every pending migration in version order.
@@ -404,6 +427,22 @@ enum MigrateCommand {
         /// Migration project dir (default: the current directory).
         #[arg(short = 'C', long)]
         project: Option<PathBuf>,
+    },
+
+    /// Capture a database profile's selected schema into a snapshot
+    /// slot (schema only: no data, no manifest).
+    Snapshot {
+        /// Migration project dir (default: the current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Database profile to capture from (`[database.source|target]`).
+        #[arg(long)]
+        from: SnapshotSlot,
+
+        /// Snapshot slot to write into (`[snapshots].source|target`).
+        #[arg(long = "as")]
+        into: SnapshotSlot,
     },
 }
 
@@ -483,6 +522,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
             output,
             db_name,
             table_prefix,
+            include_object,
             exclude_tables,
             skip_data,
             emit_sql,
@@ -497,6 +537,7 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 output,
                 db_name,
                 table_prefix,
+                include_objects: table_filter::split_all(&include_object),
                 exclude_tables: table_filter::split_all(&exclude_tables),
                 skip_data,
                 emit_sql,
@@ -550,13 +591,19 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 from_source,
                 from_target,
                 author,
-            } => migrate::run_new(NewArgs {
-                project: cwd_dir(project)?,
-                name,
-                from_source,
-                from_target,
-                author,
-            }),
+                blank,
+            } => {
+                let outcome = migrate::run_new(NewArgs {
+                    project: cwd_dir(project)?,
+                    name,
+                    from_source,
+                    from_target,
+                    author,
+                    blank,
+                })?;
+                print_new_outcome(&outcome);
+                Ok(())
+            }
             MigrateCommand::Up {
                 project,
                 continue_on_error,
@@ -597,6 +644,19 @@ fn dispatch(command: Command) -> Result<(), ToolError> {
                 tokio_runtime()?.block_on(migrate::run_history(HistoryArgs {
                     project: cwd_dir(project)?,
                 }))?;
+                Ok(())
+            }
+            MigrateCommand::Snapshot {
+                project,
+                from,
+                into,
+            } => {
+                let dest = tokio_runtime()?.block_on(migrate::run_snapshot(SnapshotArgs {
+                    project: cwd_dir(project)?,
+                    from,
+                    into,
+                }))?;
+                println!("snapshot written to {}", dest.display());
                 Ok(())
             }
         },
@@ -648,6 +708,48 @@ fn cwd_dir(project: Option<PathBuf>) -> Result<PathBuf, ToolError> {
         Some(dir) => Ok(dir),
         None => std::env::current_dir()
             .map_err(|e| ToolError::Other(format!("cannot resolve the current directory: {e}"))),
+    }
+}
+
+/// One stdout line per `migrate new` outcome, each naming its artifact
+/// paths; the exit code stays zero for every `Ok` outcome.
+fn print_new_outcome(outcome: &NewOutcome) {
+    match outcome {
+        NewOutcome::Published {
+            sql,
+            report,
+            record,
+        } => {
+            println!(
+                "published {} (report {}, generation log {})",
+                sql.display(),
+                report.display(),
+                record.display()
+            );
+        }
+        NewOutcome::Draft {
+            draft,
+            report,
+            record,
+            failures,
+        } => {
+            println!(
+                "draft {} with {failures} unresolved manual step(s) (report {}, generation log {})",
+                draft.display(),
+                report.display(),
+                record.display()
+            );
+        }
+        NewOutcome::NoChanges { report, record } => {
+            println!(
+                "no schema changes (report {}, generation log {})",
+                report.display(),
+                record.display()
+            );
+        }
+        NewOutcome::Blank { sql } => {
+            println!("created blank scaffold {}", sql.display());
+        }
     }
 }
 

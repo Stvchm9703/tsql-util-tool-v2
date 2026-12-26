@@ -16,7 +16,10 @@
 //! parsed by [`SqlServerConfig::from_connection_string`], whose errors
 //! never echo any part of it, and the session layer never includes
 //! credentials in its error text — so no failure path can leak the
-//! password or the connection string.
+//! password or the connection string. The resolution itself lives behind
+//! the [`DatabaseProvider`] seam ([`SqlServerProvider::from_default_env`]);
+//! `session_from_env` and `sessions_from_env` below are thin delegations
+//! to it.
 //!
 //! Output contract (mirroring the Python tool where its source could be
 //! consulted; see the intentional-differences notes below):
@@ -50,12 +53,13 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::archive::{self, ArchiveSummary};
-use crate::backup::{BackupOptions, SnapshotGuard, backup_database, create_snapshot, sync_file};
+use crate::backup::{BackupOptions, backup_database, sync_file};
 use crate::data::SnapshotManifest;
 use crate::data::snapshot::sha256_file;
-use crate::db::{SqlServerConfig, SqlServerSession, connect_sqlserver};
+use crate::db::{DatabaseProvider, SqlServerConfig, SqlServerProvider, SqlServerSession};
 use crate::description::{DescriptionSet, TypeDescription, read_description};
 use crate::error::ToolError;
+use crate::object_selector::ObjectSelector;
 use crate::restore::{RestoreOptions, RestoreReport, restore_descriptions};
 use crate::table_filter::TableFilter;
 
@@ -67,8 +71,19 @@ pub struct BackupArgs {
     /// Database to back up; overrides the connection string's database.
     pub db_name: Option<String>,
     /// Dump only tables whose `schema.name` or bare name starts with this
-    /// prefix (the description tree still covers every table).
+    /// prefix: a case-insensitive literal, or a searched regex with the
+    /// `re:` prefix. The selection also scopes the schema export —
+    /// descriptions, SQL sidecars, plan, data files and manifest cover
+    /// only the selected objects. Cannot be combined with
+    /// `include_objects`.
     pub table_prefix: Option<String>,
+    /// Back up only the objects matching these patterns (a glob, or a
+    /// searched regex with the `re:` prefix; see
+    /// [`crate::object_selector`]): every object kind is selectable, an
+    /// explicit selection is recorded as `[coverage]` in `meta.toml`,
+    /// and a selection matching nothing aborts. Cannot be combined with
+    /// `table_prefix`.
+    pub include_objects: Vec<String>,
     /// Skip the data of tables matching these glob / `re:` regex patterns
     /// (see [`BackupOptions::exclude_tables`]).
     pub exclude_tables: Vec<String>,
@@ -109,8 +124,10 @@ pub struct BackupArgs {
 /// be cut into is printed too.
 pub async fn run_backup_plan(opts: BackupArgs) -> Result<(), ToolError> {
     TableFilter::new(&opts.exclude_tables)?;
+    // Reject a conflicting or invalid selection before connecting.
+    let selector = backup_selector(&opts)?;
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), 1).await?;
-    let backup_opts = backup_options(&opts, database.clone());
+    let backup_opts = backup_options(&opts, database.clone(), selector);
     let plan = crate::backup::plan_backup(&mut sessions, &backup_opts).await?;
     crate::progress::print_chunk_plan(&format!("Backup plan · {database}"), &plan);
     if backup_opts.split_tables {
@@ -128,10 +145,50 @@ pub async fn run_backup_plan(opts: BackupArgs) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn backup_options(opts: &BackupArgs, db_name: String) -> BackupOptions {
+/// The selection of a `backup` run: `--include-object` patterns win over
+/// `--table-prefix`, and combining both is a [`ToolError::Validation`]
+/// raised before any connection is opened or output created — so is an
+/// invalid pattern. Public because the TUI form applies the same
+/// validation before spawning the run.
+pub fn backup_selector(opts: &BackupArgs) -> Result<ObjectSelector, ToolError> {
+    let prefix = opts
+        .table_prefix
+        .as_deref()
+        .filter(|p| !p.trim().is_empty());
+    if !opts.include_objects.is_empty() {
+        if prefix.is_some() {
+            return Err(ToolError::Validation(
+                "--include-object and --table-prefix cannot be combined; pass one selection"
+                    .into(),
+            ));
+        }
+        return ObjectSelector::new(&opts.include_objects, &[]);
+    }
+    match prefix {
+        Some(prefix) => ObjectSelector::from_table_prefix(prefix),
+        None => Ok(ObjectSelector::all()),
+    }
+}
+
+/// True when the selector carries at least one actual pattern, i.e. the
+/// operator made an explicit selection (coverage and empty-match rules
+/// apply). Whitespace-only input compiles to no pattern and stays
+/// unscoped.
+fn is_explicit(selector: &ObjectSelector) -> bool {
+    let (include, exclude) = selector.patterns();
+    !include.is_empty() || !exclude.is_empty()
+}
+
+fn backup_options(
+    opts: &BackupArgs,
+    db_name: String,
+    selector: ObjectSelector,
+) -> BackupOptions {
+    let explicit_selection = is_explicit(&selector);
     BackupOptions {
         skip_data: opts.skip_data,
-        table_prefix: opts.table_prefix.clone().unwrap_or_default(),
+        selector,
+        explicit_selection,
         exclude_tables: opts.exclude_tables.clone(),
         emit_sql: opts.emit_sql,
         db_name,
@@ -170,6 +227,9 @@ fn backup_options(opts: &BackupArgs, db_name: String) -> BackupOptions {
 /// permission aborts before any backup file is written. Without the
 /// flag nothing changes.
 pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError> {
+    // Reject a conflicting or invalid selection before anything else:
+    // no connection is opened, no output created.
+    let selector = backup_selector(&opts)?;
     // `--archive`: refuse before connecting when `<output>.7z` already
     // exists (pack_dir refuses too, but only after the backup ran, so
     // this check keeps the database out of a doomed run).
@@ -185,12 +245,12 @@ pub async fn run_backup(opts: BackupArgs) -> Result<SnapshotManifest, ToolError>
     // Reject a malformed exclude pattern before touching the database.
     TableFilter::new(&opts.exclude_tables)?;
     if opts.db_snapshot {
-        return run_backup_from_snapshot(opts, archive_path).await;
+        return run_backup_from_snapshot(opts, archive_path, selector).await;
     }
     // `jobs` sessions are opened before any work; if any of them fails
     // to open the command aborts with no partial backup on disk.
     let (mut sessions, database) = sessions_from_env(opts.db_name.as_deref(), opts.jobs).await?;
-    run_backup_with_sessions(&mut sessions, &opts, &database, archive_path).await
+    run_backup_with_sessions(&mut sessions, &opts, &database, archive_path, &selector).await
 }
 
 /// The shared backup run over already-open worker sessions of
@@ -201,8 +261,9 @@ async fn run_backup_with_sessions(
     opts: &BackupArgs,
     database: &str,
     archive_path: Option<PathBuf>,
+    selector: &ObjectSelector,
 ) -> Result<SnapshotManifest, ToolError> {
-    let backup_opts = backup_options(opts, database.to_string());
+    let backup_opts = backup_options(opts, database.to_string(), selector.clone());
     let ui = crate::progress::session(
         "Backup",
         &format!("{database} -> {}", opts.output.display()),
@@ -235,21 +296,29 @@ async fn run_backup_with_sessions(
 async fn run_backup_from_snapshot(
     opts: BackupArgs,
     archive_path: Option<PathBuf>,
+    selector: ObjectSelector,
 ) -> Result<SnapshotManifest, ToolError> {
-    let cfg = connection_config_from_env(opts.db_name.as_deref())?;
-    let database = cfg.database.clone();
-    // Create the snapshot before anything is written: the data-file
-    // query and the CREATE DATABASE statement run on a session into the
-    // source database, and any failure here returns with no backup file
-    // on disk.
-    let mut setup = connect_sqlserver(&cfg).await?;
-    let snapshot = create_snapshot(&mut setup, &database).await?;
-    drop(setup);
+    let provider = SqlServerProvider::from_default_env(opts.db_name.as_deref())?;
+    let database = provider.config().database.clone();
+    let capability = provider.snapshot_capability().ok_or_else(|| {
+        ToolError::Unsupported(
+            "the SQL Server provider does not expose its snapshot capability".into(),
+        )
+    })?;
+    // Create the snapshot before anything is written: the capability's
+    // own session into the source database runs the data-file query and
+    // the CREATE DATABASE statement (see
+    // [`crate::backup::create_snapshot`]), and any failure here returns
+    // with no backup file on disk.
+    let snapshot = capability.create_snapshot(&database).await?;
     // From here the snapshot exists; the guard makes sure it is dropped
     // again whatever happens below — the backup's outcome is captured
-    // and only returned after the drop.
-    let guard = SnapshotGuard::new(cfg.clone(), snapshot.clone());
-    let outcome = snapshot_backup_run(&cfg, &database, &snapshot, &opts, archive_path).await;
+    // and only returned after the drop (see
+    // [`crate::backup::SnapshotGuard::finish`]).
+    let guard = capability.guard(snapshot.clone());
+    let outcome =
+        snapshot_backup_run(provider.config(), &database, &snapshot, &opts, archive_path, &selector)
+            .await;
     guard.finish().await;
     outcome
 }
@@ -265,18 +334,21 @@ async fn snapshot_backup_run(
     snapshot: &str,
     opts: &BackupArgs,
     archive_path: Option<PathBuf>,
+    selector: &ObjectSelector,
 ) -> Result<SnapshotManifest, ToolError> {
     // The worker connections' `Database` field is the snapshot's name,
     // so every read of the run sees the one point in time the snapshot
     // froze; if the snapshot is gone they all fail to open and nothing
-    // is written.
+    // is written. The provider of the retargeted config keeps the
+    // opening itself on the seam.
     let mut snapshot_cfg = cfg.clone();
     snapshot_cfg.database = snapshot.to_string();
+    let provider = SqlServerProvider::from_config(snapshot_cfg);
     let mut sessions = Vec::with_capacity(opts.jobs);
     for _ in 0..opts.jobs {
-        sessions.push(connect_sqlserver(&snapshot_cfg).await?);
+        sessions.push(provider.connect().await?);
     }
-    run_backup_with_sessions(&mut sessions, opts, database, archive_path).await
+    run_backup_with_sessions(&mut sessions, opts, database, archive_path, selector).await
 }
 
 /// Restore the description directory `desc_dir` into the live database
@@ -549,85 +621,18 @@ pub(crate) fn connection_configured() -> bool {
     env::var("DATABASE_CONNECTION").is_ok_and(|value| !value.trim().is_empty())
 }
 
-/// Resolve the SQL Server connection config from `DATABASE_CONNECTION`.
-///
-/// `.env` is loaded best-effort first (a missing or unreadable `.env` is
-/// not an error), so credentials can live in a project `.env` file. A
-/// real exported `DATABASE_CONNECTION` (or one set by `.env` lines
-/// `dotenvy` loaded before a bad line) always wins. If `dotenvy` rejected
-/// the file and the variable is still unset, the nearest `.env` (current
-/// directory, then its ancestors — the same lookup `dotenvy` uses) is
-/// re-read and only `DATABASE_CONNECTION` is extracted with lenient
-/// python-dotenv-like rules ([`dotenv_value_lenient`]). If that also finds
-/// nothing, a static validation error explains that `.env` could not be
-/// parsed; the `dotenvy` error itself is never printed because its
-/// `Display` echoes the raw `.env` line, password included.
-///
-/// The connection string itself is parsed by
-/// [`SqlServerConfig::from_connection_string`], which never echoes any
-/// part of it in its errors.
-///
-/// `db_name`, when given, overrides the connection string's database; a
-/// session built from the returned [`SqlServerConfig`] connects straight
-/// into that database, whose name is the config's `database` field (for
-/// [`BackupOptions::db_name`]).
-pub(crate) fn connection_config_from_env(
-    db_name: Option<&str>,
-) -> Result<SqlServerConfig, ToolError> {
-    // Best effort: a missing or unreadable .env simply falls back to the
-    // environment; only a *parse* failure is remembered. The error value is
-    // deliberately dropped: its Display echoes the raw .env line.
-    let env_parse_failed = matches!(dotenvy::dotenv(), Err(dotenvy::Error::LineParse(..)));
-    let connection = match env::var("DATABASE_CONNECTION") {
-        Ok(value) => value,
-        Err(_) if env_parse_failed => {
-            let lenient = env::current_dir()
-                .ok()
-                .and_then(|cwd| {
-                    cwd.ancestors()
-                        .map(|dir| dir.join(".env"))
-                        .find(|path| path.is_file())
-                })
-                .and_then(|path| fs::read_to_string(path).ok())
-                .and_then(|contents| dotenv_value_lenient(&contents, "DATABASE_CONNECTION"));
-            match lenient {
-                Some(value) => value,
-                None => {
-                    return Err(ToolError::Validation(
-                        "DATABASE_CONNECTION is not set and .env could not be parsed (a value \
-                         contains an unquoted space or other unsupported syntax); wrap the value \
-                         in double quotes, e.g. \
-                         DATABASE_CONNECTION=\"Server=host,1433;User Id=...;Password=...\""
-                            .into(),
-                    ));
-                }
-            }
-        }
-        Err(_) => {
-            return Err(ToolError::Validation(
-                "DATABASE_CONNECTION is not set (export it or add it to .env)".into(),
-            ));
-        }
-    };
-    let mut cfg = SqlServerConfig::from_connection_string(&connection)?;
-    if let Some(name) = db_name.filter(|n| !n.is_empty()) {
-        cfg.database = name.to_string();
-    }
-    Ok(cfg)
-}
-
-/// Connect to SQL Server using `DATABASE_CONNECTION`; see
-/// [`connection_config_from_env`] for the `.env` handling and error
-/// contract (no credential can appear in any error text).
+/// Connect to SQL Server using `DATABASE_CONNECTION`; the resolution is
+/// [`SqlServerProvider::from_default_env`] (same `.env` handling and
+/// error contract — no credential can appear in any error text).
 ///
 /// The second return value is the effective database name (for
 /// [`BackupOptions::db_name`]).
 pub(crate) async fn session_from_env(
     db_name: Option<&str>,
 ) -> Result<(SqlServerSession, String), ToolError> {
-    let cfg = connection_config_from_env(db_name)?;
-    let database = cfg.database.clone();
-    let session = connect_sqlserver(&cfg).await?;
+    let provider = SqlServerProvider::from_default_env(db_name)?;
+    let database = provider.config().database.clone();
+    let session = provider.connect().await?;
     Ok((session, database))
 }
 
@@ -641,50 +646,13 @@ pub(crate) async fn sessions_from_env(
     db_name: Option<&str>,
     count: usize,
 ) -> Result<(Vec<SqlServerSession>, String), ToolError> {
-    let cfg = connection_config_from_env(db_name)?;
-    let database = cfg.database.clone();
+    let provider = SqlServerProvider::from_default_env(db_name)?;
+    let database = provider.config().database.clone();
     let mut sessions = Vec::with_capacity(count);
     for _ in 0..count {
-        sessions.push(connect_sqlserver(&cfg).await?);
+        sessions.push(provider.connect().await?);
     }
     Ok((sessions, database))
-}
-
-/// Extract `key` from `.env` `contents` with lenient, python-dotenv-like
-/// rules (pure; no I/O, no environment mutation).
-///
-/// Every line is trimmed; empty lines and `#` comments are skipped and an
-/// optional leading `export ` is stripped. The line is split at the first
-/// `=` and the trimmed left side must equal `key`. The trimmed value is
-/// returned verbatim between matching `"` or `'` quotes; otherwise it is
-/// cut at the first whitespace-preceded `#` (inline comment) and trimmed.
-/// Unquoted values may contain spaces. The first matching line wins (the
-/// same rule as `dotenvy`). No variable substitution is performed.
-fn dotenv_value_lenient(contents: &str, key: &str) -> Option<String> {
-    for raw in contents.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        if k.trim() != key {
-            continue;
-        }
-        let v = v.trim();
-        let b = v.as_bytes();
-        if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
-            return Some(v[1..v.len() - 1].to_string());
-        }
-        let cut = v
-            .char_indices()
-            .find(|&(i, c)| c == '#' && v[..i].ends_with(char::is_whitespace))
-            .map_or(v.len(), |(i, _)| i);
-        return Some(v[..cut].trim().to_string());
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -759,74 +727,6 @@ fn object_count(set: &DescriptionSet) -> usize {
         + set.indexes.len()
         + set.types.len()
         + set.synonyms.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dotenv_value_lenient;
-
-    const KEY: &str = "DATABASE_CONNECTION";
-
-    fn lenient(contents: &str) -> Option<String> {
-        dotenv_value_lenient(contents, KEY)
-    }
-
-    #[test]
-    fn unquoted_full_connection_string_with_space() {
-        assert_eq!(
-            lenient("DATABASE_CONNECTION=Server=h,1433;User Id=sa;Password=p").as_deref(),
-            Some("Server=h,1433;User Id=sa;Password=p")
-        );
-    }
-
-    #[test]
-    fn unquoted_value_with_space() {
-        assert_eq!(
-            lenient("DATABASE_CONNECTION=User Id=sa").as_deref(),
-            Some("User Id=sa")
-        );
-    }
-
-    #[test]
-    fn double_quoted_value_is_unquoted() {
-        assert_eq!(
-            lenient("DATABASE_CONNECTION=\"User Id=sa;Password=p\"").as_deref(),
-            Some("User Id=sa;Password=p")
-        );
-    }
-
-    #[test]
-    fn export_prefix_and_single_quotes() {
-        assert_eq!(
-            lenient("export DATABASE_CONNECTION='a b'").as_deref(),
-            Some("a b")
-        );
-    }
-
-    #[test]
-    fn comments_and_other_keys_skipped_first_wins() {
-        let contents = "# comment\n\nOTHER=1\n  # DATABASE_CONNECTION=commented\nDATABASE_CONNECTION=first\nDATABASE_CONNECTION=second\n";
-        assert_eq!(lenient(contents).as_deref(), Some("first"));
-    }
-
-    #[test]
-    fn inline_comment_is_cut() {
-        assert_eq!(
-            lenient("DATABASE_CONNECTION=a b # note").as_deref(),
-            Some("a b")
-        );
-        // A `#` not preceded by whitespace is part of the value.
-        assert_eq!(
-            lenient("DATABASE_CONNECTION=Password=p#1").as_deref(),
-            Some("Password=p#1")
-        );
-    }
-
-    #[test]
-    fn missing_key_is_none() {
-        assert_eq!(lenient("OTHER=x\n# DATABASE_CONNECTION=y\n"), None);
-        assert_eq!(lenient(""), None);
-    }
 }
 
 #[cfg(test)]

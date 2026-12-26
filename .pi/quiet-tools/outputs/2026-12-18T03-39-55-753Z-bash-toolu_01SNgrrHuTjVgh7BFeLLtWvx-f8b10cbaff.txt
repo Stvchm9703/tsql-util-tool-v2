@@ -1,0 +1,278 @@
+/usr/bin/grep: Unmatched [, [^, [:, [., or [=
+    /// Plan a keyed data change between two snapshots into a migration
+    /// bundle (SQL + `.data/` sidecars; no MERGE).
+    Datasync {
+        /// Source (before) snapshot directory (`manifest.toml` + data).
+        source: PathBuf,
+
+        /// Target (after) snapshot directory (`manifest.toml` + data).
+        target: PathBuf,
+
+        /// Directory to write the migration bundle(s) into.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Migration project dir holding migrate.toml (default: the
+        /// current directory).
+        #[arg(short = 'C', long)]
+        project: Option<PathBuf>,
+
+        /// Plan only tables whose qualified or bare name starts with
+        /// this prefix.
+        #[arg(long)]
+        table_prefix: Option<String>,
+
+        /// Parallel workers, 1 to max(1, 75% of this machine's logical
+        /// cores); default 4 capped by that max.
+        #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
+        jobs: usize,
+    },
+
+    /// Convert a legacy complete CSV snapshot into validated Parquet.
+    ConvertCsv {
+        /// Legacy complete CSV snapshot file.
+        source_csv: PathBuf,
+
+        /// TOML description of the table.
+        #[arg(long)]
+        table: PathBuf,
+
+        /// Snapshot directory to write the Parquet and manifest into.
+        #[arg(short, long)]
+        dest: PathBuf,
+
+        /// Confirm the source CSV is a COMPLETE snapshot; without it
+        /// nothing is written.
+        #[arg(long)]
+        confirm_complete: bool,
+                    project: cwd_dir(project)?,
+                    schema,
+                }))?;
+                Ok(())
+            }
+            MigrateCommand::History { project } => {
+                tokio_runtime()?.block_on(migrate::run_history(HistoryArgs {
+                    project: cwd_dir(project)?,
+                }))?;
+                Ok(())
+            }
+        },
+        Command::Datasync {
+            source,
+            target,
+            output,
+            project,
+            table_prefix,
+            jobs,
+        } => migrate::run_datasync(DatasyncArgs {
+            source,
+            target,
+            output,
+            project: cwd_dir(project)?,
+            table_prefix,
+            jobs,
+        }),
+        Command::ConvertCsv {
+            source_csv,
+            table,
+            dest,
+            confirm_complete,
+        } => migrate::run_convert_csv(ConvertCsvArgs {
+            source_csv,
+            table,
+            dest,
+            confirm_complete,
+        }),
+        Command::Tui { project } => {
+            // The TUI is a library call (never a subprocess); the runtime
+/// Arguments of [`run_datasync`], as parsed from the `datasync` command.
+#[derive(Debug, Clone)]
+pub struct DatasyncArgs {
+    /// Source (before) snapshot directory (`manifest.toml` + data files).
+    pub source: PathBuf,
+    /// Target (after) snapshot directory (`manifest.toml` + data files).
+    pub target: PathBuf,
+    /// Directory to write the migration bundle(s) into.
+    pub output: PathBuf,
+    /// Migration project directory (holds `migrate.toml`).
+    pub project: PathBuf,
+    /// Plan only tables whose qualified or bare name starts with this
+    /// prefix.
+    pub table_prefix: Option<String>,
+    /// Number of parallel worker threads used to plan and write the
+    /// per-table bundles (clamped to the table count; 1 = sequential).
+    pub jobs: usize,
+}
+
+/// Plan the keyed data change between two validated snapshots and write
+/// it as tool-managed migration bundle(s) (SQL + `.data/` sidecars).
+///
+/// INTENTIONAL DIFFERENCE from the Python tool (collected for the docs
+/// task T4-P5A): the Python `datasync` emitted a single upsert-only
+/// `MERGE` script; this implementation plans with `plan_data_change`
+/// and writes an auditable format-2 bundle via `write_bundle` — staged
+/// UPDATE, INSERT and soft-delete UPDATE executed by the runner with
+/// bound parameters. No `MERGE` statement appears anywhere. Missing
+/// `[[data_tables]]` keys config or a missing target description fails
+/// closed.
+pub fn run_datasync(args: DatasyncArgs) -> Result<(), ToolError> {
+    let (cfg, _files) = load_project(&args.project)?;
+    let author = cfg.default_author.trim().to_string();
+    if author.is_empty() {
+        return Err(ToolError::Validation(
+            "datasync requires an author: set default_author in migrate.toml".into(),
+        ));
+    }
+    let before = validate_snapshot(&args.source)?;
+    let after = validate_snapshot(&args.target)?;
+
+    let selected: Vec<&TableSnapshot> = after
+        .tables
+        .iter()
+        .filter(|entry| prefix_matches(&entry.table, args.table_prefix.as_deref()))
+        .collect();
+    if selected.is_empty() {
+        return Err(ToolError::Validation(format!(
+            "target snapshot {} lists no table matching the selection",
+            args.target.display()
+        )));
+    }
+
+    // Validate every table and stamp its version BEFORE any worker
+    // starts: the version is fixed by the list position (`base +
+    // index`) exactly as in a sequential run, so file names and
+    // versions never depend on thread timing, and a missing keys
+    // config fails before any file is written.
+    let base = unix_secs_now();
+    let jobs: Vec<DatasyncJob> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            // Keys config comes from the validated project config,
+            // never from the snapshot files.
+            let policy = cfg
+                .data_tables
+                .iter()
+                .find(|p| p.table == entry.table)
+                .ok_or_else(|| {
+                    ToolError::Validation(format!(
+                        "table {}: no [[data_tables]] keys config in migrate.toml",
+                        entry.table
+                    ))
+                })?;
+            Ok(DatasyncJob {
+                entry,
+                policy,
+                before_entry: before.tables.iter().find(|t| t.table == entry.table),
+                version: utc_version_from_unix(base + index as u64),
+            })
+        })
+        .collect::<Result<Vec<_>, ToolError>>()?;
+
+    // Scoped worker pool over a shared work index: each worker plans
+    // and writes one table at a time, holding only that table's plan,
+src\usecases\migrate.rs:905:fn prefix_matches(table: &str, prefix: Option<&str>) -> bool {
+src\usecases\migrate.rs-906-    match prefix {
+src\usecases\migrate.rs-907-        None => true,
+src\usecases\migrate.rs-908-        Some(prefix) => {
+src\usecases\migrate.rs-909-            table.starts_with(prefix)
+src\usecases\migrate.rs-910-                || table
+src\usecases\migrate.rs-911-                    .split_once('.')
+src\usecases\migrate.rs-912-                    .is_some_and(|(_, name)| name.starts_with(prefix))
+src\usecases\migrate.rs-913-        }
+src\usecases\migrate.rs-914-    }
+src\usecases\migrate.rs-915-}
+src\usecases\migrate.rs-916-
+src\usecases\migrate.rs-917-fn unix_secs_now() -> u64 {
+src\usecases\migrate.rs-918-    SystemTime::now()
+src\usecases\migrate.rs-919-        .duration_since(UNIX_EPOCH)
+src\usecases\migrate.rs-920-        .map(|duration| duration.as_secs())
+src/restore\mod.rs-41-
+src/restore\mod.rs-42-/// Options of [`restore_descriptions`].
+src/restore\mod.rs-43-#[derive(Debug, Clone, Copy)]
+src/restore\mod.rs:44:pub struct RestoreOptions {
+src/restore\mod.rs-45-    /// Abort at the first failing object instead of collecting failures
+src/restore\mod.rs-46-    /// in the report.
+src/restore\mod.rs-47-    pub strict: bool,
+src/restore\mod.rs-48-    /// Load table data from the backup's Parquet snapshots after the
+src/restore\mod.rs-49-    /// objects are created; `--skip-data` disables the data phase.
+src/restore\mod.rs-50-    pub load_data: bool,
+src/restore\mod.rs-51-}
+src/restore\mod.rs-52-
+src/restore\mod.rs-53-/// One object scheduled for restore.
+src/restore\mod.rs-54-struct RestoreObject {
+src/restore\mod.rs-55-    /// Qualified name `schema.name`.
+src/restore\mod.rs-56-    qn: String,
+src/restore\mod.rs-57-    /// Kind priority bucket (schemas are handled before all buckets).
+src/restore\mod.rs-58-    rank: u8,
+src/restore\mod.rs-59-    /// Dependencies as qualified names; unknown names are ignored.
+src/restore\mod.rs-60-    deps: Vec<String>,
+src/restore\mod.rs-61-    /// DDL text; split into GO batches at execution time.
+src/restore\mod.rs-62-    ddl: String,
+src/restore\mod.rs-63-}
+src/restore\mod.rs-64-
+src/restore\mod.rs-65-/// Kind priority buckets (lower runs first).
+src/restore\mod.rs-66-const RANK_TYPE_ALIAS: u8 = 0;
+src/restore\mod.rs-67-const RANK_TYPE_TABLE: u8 = 1;
+src/restore\mod.rs-68-const RANK_TABLE: u8 = 2;
+src/restore\mod.rs-69-const RANK_SYNONYM: u8 = 3;
+188:    Restore {
+189-        /// Description directory (as produced by `backup` or `parse`) or
+190-        /// a `.7z` backup archive.
+191-        desc_dir: PathBuf,
+192-
+193-        /// Abort at the first failing object instead of collecting
+194-        /// failures.
+195-        #[arg(long)]
+196-        strict: bool,
+197-
+198-        /// Skip loading table data from the backup's Parquet snapshots.
+199-        #[arg(long)]
+200-        skip_data: bool,
+201-
+202-        /// Parallel workers, 1 to max(1, 75% of this machine's logical
+203-        /// cores); default 4 capped by that max. For restore this is
+204-        /// also the number of database connections opened.
+205-        #[arg(short = 'j', long, value_parser = jobs_value_parser, default_value_t = default_jobs())]
+206-        jobs: usize,
+207-    },
+208-
+209-    /// Author and apply auditable migrations (see `migrate --help`).
+210-    Migrate {
+211-        #[command(subcommand)]
+212-        command: MigrateCommand,
+213-    },
+214-
+215-    /// Plan a keyed data change between two snapshots into a migration
+216-    /// bundle (SQL + `.data/` sidecars; no MERGE).
+217-    Datasync {
+218-        /// Source (before) snapshot directory (`manifest.toml` + data).
+--
+462:        Command::Restore {
+463-            desc_dir,
+464-            strict,
+465-            skip_data,
+466-            jobs,
+467-        } => {
+468-            let report = tokio_runtime()?.block_on(live::run_restore(
+469-                &desc_dir,
+470-                jobs,
+471-                &RestoreOptions {
+472-                    strict,
+473-                    load_data: !skip_data,
+474-                },
+475-            ))?;
+476-            if report.failed.is_empty() {
+477-                Ok(())
+478-            } else {
+479-                // Non-strict collected failures: the printed report lists
+480-                // them; the exit code must still report the failure.
+481-                Err(ToolError::Db(format!(
+482-                    "{} object(s) failed to restore",
+483-                    report.failed.len()
+484-                )))
+485-            }
+486-        }
+487-        Command::Migrate { command } => match command {
+488-            MigrateCommand::Init { project, force } => migrate::run_init(InitArgs {
+489-                project: cwd_dir(project)?,

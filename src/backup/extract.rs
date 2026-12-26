@@ -5,6 +5,11 @@
 //! server returned them. An unknown or unsupported column type is an error
 //! naming the object and column, never a guessed type. After extraction the
 //! offline view-provenance resolver records each view column's source.
+//!
+//! Scoped runs ([`extract_descriptions_selected`]) decide the selection from
+//! the object inventory before any definition is validated or converted, so
+//! an unsupported object OUTSIDE the scope cannot fail the backup; inside the
+//! scope it fails exactly as a full run does.
 
 use std::collections::HashMap;
 
@@ -13,32 +18,88 @@ use crate::db::{DbRow, DbSession};
 use crate::description::{
     AliasTypeDescription, Column, Constraint, DescriptionSet, ForeignKeyRef, FunctionDescription,
     Identity, IndexColumn, IndexDescription, MetaDescription, Parameter, ProcedureDescription,
-    SynonymDescription, TableDescription, TableTypeDescription, TypeDescription, ViewDescription,
+    SynonymDescription, TableDescription, TableTypeDescription, TypeDescription, ViewColumn,
+    ViewColumnsOrigin, ViewDescription,
 };
 use crate::error::ToolError;
+use crate::object_selector::{MissingPrerequisite, ObjectSelector, select_description_set};
 
 /// Extract every supported object kind from the live catalog behind
 /// `session`, then run the offline view-provenance resolver.
+///
+/// Unscoped runs are exactly the legacy behavior: every catalog row is
+/// validated and converted, and any unsupported object anywhere in the
+/// database is an error.
 pub async fn extract_descriptions(
     session: &mut impl DbSession,
 ) -> Result<DescriptionSet, ToolError> {
+    extract(session, None).await
+}
+
+/// Extract only the objects `selector` matches, plus the prerequisites the
+/// selection does not cover.
+///
+/// The selection is decided from the catalog inventory BEFORE any
+/// definition is validated or converted: an unsupported alias type, column
+/// type, constraint type or module kind outside the scope is skipped, not an
+/// error; inside the scope it fails as in a full run. The returned set is
+/// the one selected set every consumer uses (descriptions, SQL sidecars,
+/// plan, row data, Parquet files, manifest); `missing_prerequisites` lists
+/// every reference of a selected object the selection does not cover —
+/// reported, never auto-added.
+pub async fn extract_descriptions_selected(
+    session: &mut impl DbSession,
+    selector: &ObjectSelector,
+) -> Result<(DescriptionSet, Vec<MissingPrerequisite>), ToolError> {
+    let set = extract(session, Some(selector)).await?;
+    // The selected set is computed once, here, from the extracted
+    // inventory: idempotent over the pre-filtered rows, and the single
+    // place that derives `missing_prerequisites`.
+    let selected = select_description_set(&set, selector);
+    Ok((selected.set, selected.missing_prerequisites))
+}
+
+/// The shared extraction body. `None` selects everything (the legacy full
+/// run); `Some(selector)` converts only the rows the selector matches.
+async fn extract(
+    session: &mut impl DbSession,
+    selector: Option<&ObjectSelector>,
+) -> Result<DescriptionSet, ToolError> {
+    // An unscoped run converts every row, so any unsupported object fails
+    // exactly as before; a scoped run skips unselected rows before their
+    // definitions are ever validated.
+    let obj_selected = |schema: &str, name: &str| selector.is_none_or(|s| s.matches(schema, name));
+    let idx_selected = |schema: &str, table: &str, index: &str| {
+        selector.is_none_or(|s| s.matches_index(schema, table, index))
+    };
+
     let mut set = DescriptionSet {
         meta: Some(MetaDescription::default()),
         ..DescriptionSet::default()
     };
 
-    // 1. Alias types first: their names validate later column types.
+    // 1. Alias types first: their names validate later column types. A
+    //    supported alias registers its name even when unselected, so a
+    //    selected column typed with it validates as in a full run; an
+    //    unsupported alias outside the scope is skipped entirely.
     let mut alias_names: Vec<String> = Vec::new();
     for row in session.query(cat::Q_TYPES_ALIAS, &[]).await? {
         let schema = req_text(&row, "schema_name")?;
         let name = req_text(&row, "type_name")?;
         let base = req_text(&row, "base_type")?;
+        let selected = obj_selected(&schema, &name);
         if !cat::is_supported_type(&base, &alias_names) {
-            return Err(ToolError::Unsupported(format!(
-                "type {schema}.{name}: unsupported base type {base}"
-            )));
+            if selected {
+                return Err(ToolError::Unsupported(format!(
+                    "type {schema}.{name}: unsupported base type {base}"
+                )));
+            }
+            continue;
         }
         alias_names.push(name.clone());
+        if !selected {
+            continue;
+        }
         set.types.push(TypeDescription::Alias(AliasTypeDescription {
             schema,
             name,
@@ -56,6 +117,9 @@ pub async fn extract_descriptions(
     let rows = session.query(cat::Q_TYPES_TABLE, &[]).await?;
     let mut tt: Vec<TableTypeDescription> = Vec::new();
     group_rows(rows, &["schema_name", "type_name"], |key, rows| {
+        if !obj_selected(&key[0], &key[1]) {
+            return Ok(());
+        }
         tt.push(table_type(&key[0], &key[1], rows, &alias_names)?);
         Ok(())
     })?;
@@ -67,6 +131,9 @@ pub async fn extract_descriptions(
     let rows = session.query(cat::Q_COLUMNS, &[]).await?;
     let mut tables: Vec<TableDescription> = Vec::new();
     group_rows(rows, &["schema_name", "object_name"], |key, rows| {
+        if !obj_selected(&key[0], &key[1]) {
+            return Ok(());
+        }
         let mut t = TableDescription {
             schema: key[0].clone(),
             name: key[1].clone(),
@@ -83,13 +150,17 @@ pub async fn extract_descriptions(
     })?;
     set.tables = tables;
 
-    // 4. Constraints: PRIMARY KEY / UNIQUE, FOREIGN KEY, CHECK.
+    // 4. Constraints: PRIMARY KEY / UNIQUE, FOREIGN KEY, CHECK. Rows of an
+    //    unselected table are skipped before their type is validated.
     let rows = session.query(cat::Q_KEY_CONSTRAINTS, &[]).await?;
     let mut cons: HashMap<(String, String), Vec<Constraint>> = HashMap::new();
     group_rows(
         rows,
         &["schema_name", "object_name", "constraint_name"],
         |key, rows| {
+            if !obj_selected(&key[0], &key[1]) {
+                return Ok(());
+            }
             let ctype = match rows
                 .first()
                 .and_then(|r| cat::row_text(r, "constraint_type"))
@@ -127,6 +198,9 @@ pub async fn extract_descriptions(
             cat::row_text(r, "schema_name").unwrap_or_default(),
             cat::row_text(r, "object_name").unwrap_or_default(),
         );
+        if !obj_selected(&schema, &obj) {
+            continue;
+        }
         let cname = cat::row_text(r, "constraint_name").unwrap_or_default();
         let key = format!("{schema}.{obj}.{cname}");
         let e = fks.entry(key).or_insert_with(|| Constraint {
@@ -168,6 +242,9 @@ pub async fn extract_descriptions(
             cat::row_text(r, "schema_name").unwrap_or_default(),
             cat::row_text(r, "object_name").unwrap_or_default(),
         );
+        if !obj_selected(&schema, &obj) {
+            continue;
+        }
         cons.entry((schema, obj)).or_default().push(Constraint {
             constraint_type: "CHECK".to_string(),
             name: cat::row_text(r, "constraint_name").unwrap_or_default(),
@@ -185,7 +262,8 @@ pub async fn extract_descriptions(
         }
     }
 
-    // 5. Indexes.
+    // 5. Indexes: kept when the owning table is selected (an exclude on the
+    //    index identity wins) or the index itself is selected alone.
     let rows = session.query(cat::Q_INDEXES, &[]).await?;
     let mut idx: HashMap<(String, String, String), IndexDescription> = HashMap::new();
     for r in &rows {
@@ -194,6 +272,9 @@ pub async fn extract_descriptions(
             cat::row_text(r, "object_name").unwrap_or_default(),
             cat::row_text(r, "index_name").unwrap_or_default(),
         );
+        if !idx_selected(&key.0, &key.1, &key.2) {
+            continue;
+        }
         let e = idx.entry(key.clone()).or_insert_with(|| IndexDescription {
             schema: key.0.clone(),
             table: key.1.clone(),
@@ -226,10 +307,15 @@ pub async fn extract_descriptions(
     }
 
     // 6. Module bodies: views, procedures, functions (exact server text).
+    //    An unsupported module kind outside the scope is skipped; inside
+    //    the scope it fails as in a full run.
     let rows = session.query(cat::Q_MODULES, &[]).await?;
     for r in &rows {
         let schema = cat::row_text(r, "schema_name").unwrap_or_default();
         let name = cat::row_text(r, "object_name").unwrap_or_default();
+        if !obj_selected(&schema, &name) {
+            continue;
+        }
         // sys.objects.type is char(2): single-letter kinds arrive as "P ", "V ".
         let kind = cat::row_text(r, "object_kind")
             .unwrap_or_default()
@@ -247,6 +333,7 @@ pub async fn extract_descriptions(
                 body,
                 columns: Vec::new(),
                 dependencies_references: Vec::new(),
+                ..Default::default()
             }),
             "P" => set.procedures.push(ProcedureDescription {
                 schema,
@@ -271,7 +358,8 @@ pub async fn extract_descriptions(
         }
     }
 
-    // 7. Parameters (parameter_id 0 of a scalar function is its return type).
+    // 7. Parameters (parameter_id 0 of a scalar function is its return
+    //    type). Rows of unselected modules simply find no target.
     let rows = session.query(cat::Q_PARAMETERS, &[]).await?;
     for r in &rows {
         let schema = cat::row_text(r, "schema_name").unwrap_or_default();
@@ -321,9 +409,16 @@ pub async fn extract_descriptions(
 
     // 8. Synonyms.
     for r in session.query(cat::Q_SYNONYMS, &[]).await? {
+        let (schema, name) = (
+            cat::row_text(&r, "schema_name").unwrap_or_default(),
+            cat::row_text(&r, "synonym_name").unwrap_or_default(),
+        );
+        if !obj_selected(&schema, &name) {
+            continue;
+        }
         set.synonyms.push(SynonymDescription {
-            schema: cat::row_text(&r, "schema_name").unwrap_or_default(),
-            name: cat::row_text(&r, "synonym_name").unwrap_or_default(),
+            schema,
+            name,
             target_schema: cat::row_text(&r, "target_schema").unwrap_or_default(),
             target_name: cat::row_text(&r, "target_object").unwrap_or_default(),
             dependencies_references: Vec::new(),
@@ -332,6 +427,86 @@ pub async fn extract_descriptions(
 
     // 9. View column provenance (offline resolver from the parsing core).
     crate::sql::parse::resolve_view_provenance(&mut set);
+
+    // 10. View output fields from the server's published view metadata.
+    //     Catalog rows are authoritative for name, order, type and
+    //     nullability (`SELECT *` views get typed fields); parser-derived
+    //     source provenance survives per column when exactly one parser
+    //     column carries the same name. A catalog that cannot be read, or
+    //     has no rows for a view, keeps the parser result with a warning —
+    //     never an empty authoritative list. No view rows are read.
+    let view_rows = match session.query(cat::Q_VIEW_COLUMNS, &[]).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            for v in &mut set.views {
+                v.columns_origin = Some(ViewColumnsOrigin::Parser);
+                crate::progress::current().warn(&format!(
+                    "view {}.{}: catalog column metadata unavailable ({err}); keeping parser columns",
+                    v.schema, v.name
+                ));
+            }
+            return Ok(set);
+        }
+    };
+    let mut view_columns: HashMap<(String, String), Vec<&DbRow>> = HashMap::new();
+    for r in &view_rows {
+        let key = (
+            cat::row_text(r, "schema_name").unwrap_or_default(),
+            cat::row_text(r, "object_name").unwrap_or_default(),
+        );
+        view_columns.entry(key).or_default().push(r);
+    }
+    for v in &mut set.views {
+        // Only selected views are ever in `set.views`; catalog rows naming
+        // any other object are ignored.
+        let Some(rows) = view_columns.get(&(v.schema.clone(), v.name.clone())) else {
+            // No published metadata for this view: keep the parser result.
+            v.columns_origin = Some(ViewColumnsOrigin::Parser);
+            crate::progress::current().warn(&format!(
+                "view {}.{}: no catalog column metadata; keeping parser columns",
+                v.schema, v.name
+            ));
+            continue;
+        };
+        let parser_columns = std::mem::take(&mut v.columns);
+        let mut merged: Vec<ViewColumn> = Vec::new();
+        for r in rows {
+            let name = req_text(r, "column_name")?;
+            let data_type = cat::column_type_text(
+                &req_text(r, "type_name")?,
+                cat::row_i64(r, "max_length"),
+                cat::row_i64(r, "precision"),
+                cat::row_i64(r, "scale"),
+            );
+            // Source provenance is copied from the parser result only when
+            // exactly one parser column carries the same name.
+            let sources: Vec<&ViewColumn> = parser_columns
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case(&name))
+                .collect();
+            let (source_schema, source_object, source_column, source_kind) = match sources[..] {
+                [only] => (
+                    only.source_schema.clone(),
+                    only.source_object.clone(),
+                    only.source_column.clone(),
+                    only.source_kind.clone(),
+                ),
+                _ => (String::new(), String::new(), String::new(), String::new()),
+            };
+            merged.push(ViewColumn {
+                name,
+                source_schema,
+                source_object,
+                source_column,
+                source_kind,
+                ordinal: cat::row_i64(r, "column_id").map(|n| n.max(0) as u32),
+                data_type: Some(data_type),
+                nullable: Some(cat::row_bool(r, "is_nullable").unwrap_or(true)),
+            });
+        }
+        v.columns = merged;
+        v.columns_origin = Some(ViewColumnsOrigin::Catalog);
+    }
 
     Ok(set)
 }

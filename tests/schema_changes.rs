@@ -4,10 +4,13 @@
 
 use std::path::PathBuf;
 
-use tsql_util_tool_v2::diff::{SchemaChange, check_description_versions, diff_dirs};
+use tsql_util_tool_v2::diff::{
+    ObjectKind, SchemaChange, check_description_versions, diff_dirs, diff_sets,
+};
 use tsql_util_tool_v2::{
     Column, DESCRIPTION_SCHEMA_VERSION, DescriptionSet, MetaDescription, ProcedureDescription,
-    TableDescription, TableTypeDescription, TypeDescription, write_description,
+    TableDescription, TableTypeDescription, TypeDescription, ViewColumn, ViewColumnsOrigin,
+    ViewDescription, write_description,
 };
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -186,4 +189,69 @@ fn version_mismatch_blocks_diff() {
 
     assert!(check_description_versions(&v1, &v2).is_err());
     assert!(diff_dirs(&v1, &v2, true).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// View comparison rule (T7-P3A): metadata only when both sides are catalog
+// ---------------------------------------------------------------------------
+
+/// A one-view set: legacy descriptions carry the exported name only,
+/// catalog-verified ones the full field metadata.
+fn view_set(
+    origin: Option<ViewColumnsOrigin>,
+    data_type: Option<&str>,
+    nullable: Option<bool>,
+) -> DescriptionSet {
+    DescriptionSet {
+        meta: Some(v2_meta()),
+        views: vec![ViewDescription {
+            schema: "dbo".to_string(),
+            name: "V1".to_string(),
+            body: "CREATE VIEW dbo.V1 AS SELECT 1 AS Id".to_string(),
+            columns_origin: origin,
+            columns: vec![ViewColumn {
+                name: "Id".to_string(),
+                ordinal: Some(1),
+                data_type: data_type.map(str::to_string),
+                nullable,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn legacy_vs_enriched_view_is_not_a_change() {
+    // Same body and exported names; only the verified metadata differs.
+    let before = view_set(None, None, None);
+    let after = view_set(Some(ViewColumnsOrigin::Catalog), Some("int"), Some(false));
+    let changes = diff_sets(&before, &after).expect("diff succeeds");
+    assert!(
+        changes.is_empty(),
+        "a legacy-vs-enriched pair with the same names and body is no change: {changes:?}"
+    );
+}
+
+#[test]
+fn two_catalog_views_with_type_change_are_a_change() {
+    let before = view_set(Some(ViewColumnsOrigin::Catalog), Some("int"), Some(false));
+    let after = view_set(
+        Some(ViewColumnsOrigin::Catalog),
+        Some("bigint"),
+        Some(false),
+    );
+    let changes = diff_sets(&before, &after).expect("diff succeeds");
+    match changes.as_slice() {
+        [
+            SchemaChange::Replace {
+                kind: ObjectKind::View,
+                qualified_name,
+            },
+        ] => {
+            assert_eq!(qualified_name, "dbo.V1");
+        }
+        other => panic!("expected one view Replace, got {other:?}"),
+    }
 }

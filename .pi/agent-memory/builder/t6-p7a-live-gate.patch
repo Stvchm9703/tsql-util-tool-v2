@@ -1,0 +1,433 @@
+diff --git a/src/data/bundle.rs b/src/data/bundle.rs
+index effec90..14de6f1 100644
+--- a/src/data/bundle.rs
++++ b/src/data/bundle.rs
+@@ -487,10 +487,14 @@ pub(crate) fn render_up_sql(spec: &BundleSpec) -> Result<String, ToolError> {
+     });
+     let predicate = join_predicate(&join_keys, "s", "t");
+ 
+-    // UPDATE of existing keys from the staged after images.
++    // UPDATE of existing keys from the staged after images. The join keys
++    // are matched by the predicate and never SET: SQL Server rejects any
++    // update of an identity key column (error 8102), and a matched key is
++    // already equal on both sides.
+     let set_clause: String = spec
+         .upserts
+         .iter()
++        .filter(|(c, _)| !join_keys.iter().any(|k| k == c))
+         .map(|(c, _)| format!("{c} = s.{c}"))
+         .collect::<Vec<_>>()
+         .join(", ");
+@@ -547,17 +551,24 @@ pub(crate) fn render_down_sql(spec: &BundleSpec) -> Result<String, ToolError> {
+          -- never physically deleted.\n",
+     );
+     if !spec.before.is_empty() {
+-        let predicate = join_predicate(&join_keys, "s", "t");
++        // Before-images restore every non-key column. The join keys are
++        // matched by the predicate and never SET: SQL Server rejects any
++        // update of an identity key column (error 8102), and a matched key
++        // is already equal on both sides.
+         let sets: String = spec
+             .before
+             .iter()
++            .filter(|(c, _)| !join_keys.iter().any(|k| k == c))
+             .map(|(c, _)| format!("{c} = s.{c}"))
+             .collect::<Vec<_>>()
+             .join(", ");
+-        sql.push_str(&format!(
+-            "UPDATE t SET {sets} FROM {table} AS t JOIN #stage_before AS s ON {predicate};\n",
+-            table = spec.table
+-        ));
++        if !sets.is_empty() {
++            let predicate = join_predicate(&join_keys, "s", "t");
++            sql.push_str(&format!(
++                "UPDATE t SET {sets} FROM {table} AS t JOIN #stage_before AS s ON {predicate};\n",
++                table = spec.table
++            ));
++        }
+     }
+     Ok(sql.trim_end().to_string())
+ }
+@@ -982,4 +993,68 @@ mod tests {
+         };
+         assert!(manifest.validate_version().is_err());
+     }
++
++    /// Identity join keys are matched by the predicate and never SET:
++    /// SQL Server rejects updates of identity columns (live error 8102,
++    /// "Cannot update identity column 'Id'"). The INSERT still carries
++    /// the key column — the runner wraps it in `SET IDENTITY_INSERT`.
++    #[test]
++    fn update_never_sets_join_keys() {
++        let keys = vec!["Id".to_string()];
++        let upserts: Vec<(String, DataType)> = vec![
++            ("Id".to_string(), DataType::Int64),
++            ("Name".to_string(), DataType::Utf8),
++            ("RecordStatus".to_string(), DataType::Utf8),
++        ];
++        let removed = vec![("Id".to_string(), DataType::Int64)];
++        let spec = BundleSpec {
++            table: "dbo.LiveGizmo",
++            keys: Some(&keys),
++            upserts: &upserts,
++            removed: &removed,
++            before: &upserts,
++            soft_stamps: None,
++        };
++        let up = render_up_sql(&spec).unwrap();
++        assert!(
++            up.contains(
++                "UPDATE t SET Name = s.Name, RecordStatus = s.RecordStatus \
++                 FROM dbo.LiveGizmo AS t JOIN #stage_upserts AS s ON s.Id = t.Id;"
++            ),
++            "up SQL must SET only non-key columns: {up}"
++        );
++        assert!(!up.contains("Id = s.Id"), "up SQL: {up}");
++        assert!(up.contains("INSERT INTO dbo.LiveGizmo (Id, Name, RecordStatus)"));
++        let down = render_down_sql(&spec).unwrap();
++        assert!(
++            down.contains(
++                "UPDATE t SET Name = s.Name, RecordStatus = s.RecordStatus \
++                 FROM dbo.LiveGizmo AS t JOIN #stage_before AS s ON s.Id = t.Id;"
++            ),
++            "down SQL must SET only non-key columns: {down}"
++        );
++        assert!(!down.contains("Id = s.Id"), "down SQL: {down}");
++    }
++
++    /// Degenerate plan whose keys cover every column: nothing can be SET,
++    /// so no UPDATE statement is rendered at all — an empty `SET` clause
++    /// would be a syntax error.
++    #[test]
++    fn degenerate_all_key_plan_renders_no_update() {
++        let upserts: Vec<(String, DataType)> = vec![
++            ("Id".to_string(), DataType::Int64),
++            ("Name".to_string(), DataType::Utf8),
++        ];
++        let keys: Vec<String> = upserts.iter().map(|(c, _)| c.clone()).collect();
++        let spec = BundleSpec {
++            table: "dbo.T",
++            keys: Some(&keys),
++            upserts: &upserts,
++            removed: &[],
++            before: &upserts,
++            soft_stamps: None,
++        };
++        assert!(!render_up_sql(&spec).unwrap().contains("UPDATE t SET"));
++        assert!(!render_down_sql(&spec).unwrap().contains("UPDATE t SET"));
++    }
+ }
+diff --git a/src/db/catalog.rs b/src/db/catalog.rs
+index e276e58..bffc0e8 100644
+--- a/src/db/catalog.rs
++++ b/src/db/catalog.rs
+@@ -102,6 +102,7 @@ JOIN sys.schemas s ON s.schema_id = o.schema_id \
+ JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+ JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+ WHERE i.type > 0 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 \
++AND o.type = 'U' AND o.is_ms_shipped = 0 \
+ ORDER BY s.name, o.name, i.name, ic.key_ordinal, ic.index_column_id";
+ 
+ /// View, procedure and function bodies from sys.sql_modules.
+@@ -253,3 +254,19 @@ pub(crate) fn column_type_text(
+         _ => base.to_string(),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Only user tables are listed. Internal ms-shipped objects (e.g.
++    /// `sys.filetable_updates_*`, type 'IT', carrying the `FFtUpdateIdx`
++    /// system index) would otherwise reach every description, and restore
++    /// would emit `CREATE INDEX` on a table that cannot exist in the
++    /// target database (live error 1088).
++    #[test]
++    fn indexes_are_listed_for_user_tables_only() {
++        assert!(Q_INDEXES.contains("o.type = 'U'"));
++        assert!(Q_INDEXES.contains("o.is_ms_shipped = 0"));
++    }
++}
+diff --git a/src/migration/rollback.rs b/src/migration/rollback.rs
+index 4594391..aa7c569 100644
+--- a/src/migration/rollback.rs
++++ b/src/migration/rollback.rs
+@@ -212,6 +212,18 @@ async fn run_down(
+                 ),
+             ));
+         };
++        // The up run created #stage_before in this session (its DDL is
++        // taken from the up section) and temp tables live until the
++        // session ends, so clear any leftover first — a bare re-create
++        // fails on the live server with error 2714. A fresh session (the
++        // project runner opens one per run) skips the drop: OBJECT_ID is
++        // NULL and nothing executes.
++        session
++            .execute_batch(
++                "IF OBJECT_ID('tempdb..#stage_before') IS NOT NULL DROP TABLE #stage_before;",
++            )
++            .await
++            .map_err(|source| ("stage".to_string(), source))?;
+         session
+             .execute_batch(ddl)
+             .await
+diff --git a/src/migration/runner.rs b/src/migration/runner.rs
+index 8736561..8550fe8 100644
+--- a/src/migration/runner.rs
++++ b/src/migration/runner.rs
+@@ -1887,4 +1887,207 @@ mod stream_bundle_tests {
+             }
+         }
+     }
++
++    /// Recording session with the live server's temp-table semantics: a
++    /// `CREATE TABLE #t` for a temp table that already exists fails like
++    /// SQL Server does (error 2714), and a `DROP TABLE #t` — also behind
++    /// an `IF OBJECT_ID` guard — removes it again. `SELECT`s answer from
++    /// canned rows: the applock grant, the applied tracker row, the live
++    /// table's column list, and the after-image rows the in-lock re-check
++    /// compares against.
++    struct DownStageFake {
++        calls: Vec<(String, Vec<DbValue>)>,
++        temp: Vec<String>,
++    }
++
++    impl DownStageFake {
++        fn new() -> Self {
++            Self {
++                calls: Vec::new(),
++                temp: Vec::new(),
++            }
++        }
++
++        fn row(columns: &[&str], values: Vec<DbValue>) -> DbRow {
++            DbRow {
++                columns: columns.iter().map(|c| c.to_string()).collect(),
++                values,
++            }
++        }
++    }
++
++    impl DbSession for DownStageFake {
++        async fn begin(&mut self) -> Result<(), ToolError> {
++            Ok(())
++        }
++        async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, ToolError> {
++            self.calls.push((sql.to_string(), params.to_vec()));
++            Ok(0)
++        }
++        async fn execute_batch(&mut self, sql: &str) -> Result<(), ToolError> {
++            let sql = sql.trim();
++            if let Some(rest) = sql.strip_prefix("CREATE TABLE ") {
++                let name = rest.split('(').next().unwrap_or_default().trim();
++                if self.temp.iter().any(|t| t == name) {
++                    return Err(ToolError::Db(format!(
++                        "There is already an object named '{name}' in the database."
++                    )));
++                }
++                self.temp.push(name.to_string());
++            }
++            if let Some((_, rest)) = sql.split_once("DROP TABLE ") {
++                let name = rest.trim_end_matches(';').trim();
++                self.temp.retain(|t| t != name);
++            }
++            self.calls.push((sql.to_string(), Vec::new()));
++            Ok(())
++        }
++        async fn query(
++            &mut self,
++            sql: &str,
++            params: &[DbValue],
++        ) -> Result<Vec<DbRow>, ToolError> {
++            if sql.contains("sp_getapplock") {
++                return Ok(vec![Self::row(&["result"], vec![DbValue::I64(0)])]);
++            }
++            if sql.contains("sys.columns") {
++                // dbo.t with every column the policy's soft delete needs.
++                return Ok([
++                    "Id",
++                    "Name",
++                    "RecordStatus",
++                    "ModifiedBy",
++                    "ModifiedOn",
++                ]
++                .iter()
++                .map(|name| {
++                    Self::row(
++                        &["name", "is_identity"],
++                        vec![DbValue::Text((*name).into()), DbValue::I64(0)],
++                    )
++                })
++                .collect());
++            }
++            if sql.contains("__migrations") {
++                // ensure_applied: the version is applied.
++                return Ok(vec![Self::row(&[""], vec![DbValue::I64(1)])]);
++            }
++            if sql.contains("FROM dbo.t") {
++                // The in-lock re-check: every upsert key holds its after
++                // image in the live table.
++                if let Some(DbValue::I64(k)) = params.first() {
++                    let name = match *k {
++                        1 => "new1",
++                        3 => "ins3",
++                        _ => "",
++                    };
++                    return Ok(vec![Self::row(
++                        &["Id", "Name"],
++                        vec![DbValue::I64(*k), DbValue::Text(name.into())],
++                    )]);
++                }
++            }
++            Ok(Vec::new())
++        }
++        async fn commit(&mut self) -> Result<(), ToolError> {
++            Ok(())
++        }
++        async fn rollback(&mut self) -> Result<(), ToolError> {
++            Ok(())
++        }
++        fn stream_rows<'a>(
++            &'a mut self,
++            _sql: &'a str,
++        ) -> Pin<Box<dyn futures::Stream<Item = Result<DbRow, ToolError>> + Send + 'a>> {
++            Box::pin(futures::stream::empty())
++        }
++    }
++
++    /// The up run leaves its staging temp tables in the session — they
++    /// live until the session ends — so the down run's re-creation of
++    /// `#stage_before` (its DDL comes from the up section) must clear the
++    /// leftover first. On the live server the bare re-create fails with
++    /// error 2714 ("There is already an object named '#stage_before'");
++    /// the fake reproduces exactly that.
++    #[tokio::test]
++    async fn down_recreates_stage_before_after_up_in_one_session() {
++        use crate::migration::{MigrationConfig, apply_down};
++
++        let before_dir = scratch("down-before");
++        let after_dir = scratch("down-after");
++        let out = scratch("down-out");
++        let before_entry = write_snapshot(&before_dir, &[(1, "old1"), (2, "keep"), (5, "gone")]);
++        let after_entry = write_snapshot(&after_dir, &[(1, "new1"), (2, "keep"), (3, "ins3")]);
++        let meta = MigrationMeta {
++            version: "20261218_030404".into(),
++            author: "runner".into(),
++            engine: Engine::SqlServer {
++                compatibility_level: 140,
++            },
++            kind: MigrationKind::Data,
++            rollback: RollbackKind::Logical,
++        };
++        let (bundle, _) = write_bundle_streaming_with_limits(
++            Some((&before_dir, &before_entry)),
++            (&after_dir, &after_entry),
++            &policy(),
++            &out,
++            &meta,
++            &|_| {},
++            limits(),
++        )
++        .expect("streamed bundle");
++
++        let data_dir = bundle.sql_path.with_extension("data");
++        let manifest = read_manifest(&data_dir).unwrap();
++        let mut session = DownStageFake::new();
++
++        // The up direction first: its staging DDL creates all three temp
++        // tables, #stage_before included.
++        let pre = Preflight {
++            table: "dbo.t".into(),
++            manifest: manifest.clone(),
++            data_dir: data_dir.clone(),
++            identity_needed: false,
++            keys: Vec::new(),
++            before_paths: Vec::new(),
++            before_columns: Vec::new(),
++        };
++        stage_bundle(&mut session, &bundle, &pre)
++            .await
++            .expect("up staging");
++        assert!(session.temp.iter().any(|t| t == "#stage_before"));
++
++        // Then the down run on the SAME session: it must clear the
++        // leftover #stage_before before re-creating it.
++        let cfg = MigrationConfig {
++            engine: Engine::SqlServer {
++                compatibility_level: 140,
++            },
++            tracking_schema: "dbo".into(),
++            tracking_table: "__migrations".into(),
++            history_table: "__migration_history".into(),
++            migrations_dir: PathBuf::from("migrations"),
++            data_tables: vec![policy()],
++            soft_delete_defaults: None,
++            default_author: "runner".into(),
++        };
++        apply_down(&mut session, &bundle, &cfg)
++            .await
++            .expect("down after up in one session");
++        assert!(
++            session
++                .calls
++                .iter()
++                .any(|(sql, _)| sql.contains("DROP TABLE #stage_before")),
++            "the down run must clear a leftover #stage_before"
++        );
++        assert!(
++            session
++                .calls
++                .iter()
++                .any(|(sql, _)| sql.starts_with("INSERT INTO #stage_before")),
++            "the down run stages the before images"
++        );
++    }
+ }
+diff --git a/tests/live_roundtrip.rs b/tests/live_roundtrip.rs
+index 6036557..1de4bbd 100644
+--- a/tests/live_roundtrip.rs
++++ b/tests/live_roundtrip.rs
+@@ -342,18 +342,37 @@ async fn except_count(
+ 
+ /// The destination-side object checks: the alias type exists, the synonym
+ /// resolves, and the rowversion column was recreated with its type (its
+-/// values cannot be compared: each database generates its own).
++/// values cannot be compared: each database generates its own). Every
++/// check is a `CASE WHEN`: T-SQL has no boolean select-list expressions,
++/// so a bare `IS NOT NULL` or `= 1` projection fails on the live server
++/// with error 156.
+ fn object_check_sql() -> String {
+     format!(
+-        "SELECT TYPE_ID(N'dbo.{ALIAS_TYPE}') IS NOT NULL AS alias_type_ok, \
+-         OBJECT_ID(N'dbo.{SYNONYM}', 'SN') IS NOT NULL AS synonym_ok, \
+-         (SELECT COUNT(*) FROM sys.columns WHERE object_id = \
++        "SELECT CASE WHEN TYPE_ID(N'dbo.{ALIAS_TYPE}') IS NOT NULL THEN 1 ELSE 0 END AS alias_type_ok, \
++         CASE WHEN OBJECT_ID(N'dbo.{SYNONYM}', 'SN') IS NOT NULL THEN 1 ELSE 0 END AS synonym_ok, \
++         CASE WHEN (SELECT COUNT(*) FROM sys.columns WHERE object_id = \
+          OBJECT_ID(N'dbo.every_type') AND name = N'c_rowversion' AND \
+          TYPE_NAME(system_type_id) IN ('rowversion', 'timestamp')) = 1 \
+-         AS rowversion_ok"
++         THEN 1 ELSE 0 END AS rowversion_ok"
+     )
+ }
+ 
++/// The object-check projection must never regress to bare `IS NOT NULL`
++/// or `= 1` select-list expressions: the live server rejects them with
++/// error 156 ("Incorrect syntax near the keyword 'IS'").
++#[test]
++fn object_check_sql_uses_case_expressions() {
++    let sql = object_check_sql();
++    assert!(sql.contains(&format!(
++        "CASE WHEN TYPE_ID(N'dbo.{ALIAS_TYPE}') IS NOT NULL THEN 1 ELSE 0 END"
++    )));
++    assert!(sql.contains(&format!(
++        "CASE WHEN OBJECT_ID(N'dbo.{SYNONYM}', 'SN') IS NOT NULL THEN 1 ELSE 0 END"
++    )));
++    assert!(!sql.contains(") IS NOT NULL AS"), "bare boolean projection: {sql}");
++    assert!(!sql.contains(") = 1 AS"), "bare comparison projection: {sql}");
++}
++
+ /// DROP DATABASE when it exists, after kicking lingering sessions out
+ /// (`SET SINGLE_USER WITH ROLLBACK IMMEDIATE`), so a connection that is
+ /// closed but not yet processed by the server cannot keep the drop from

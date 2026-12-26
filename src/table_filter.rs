@@ -18,17 +18,66 @@ use crate::error::ToolError;
 /// Prefix that marks a pattern as a regular expression.
 pub const REGEX_PREFIX: &str = "re:";
 
+/// One compiled selection pattern, shared by [`TableFilter`] and
+/// [`crate::object_selector::ObjectSelector`]: a lower-cased glob, a
+/// case-insensitive regex, or (for `--table-prefix` compatibility) a
+/// lower-cased literal prefix.
 #[derive(Debug, Clone)]
-enum Matcher {
+pub(crate) enum Pattern {
     /// Lower-cased glob pattern.
     Glob(String),
     Regex(Regex),
+    /// Lower-cased literal prefix; matches any candidate that starts with it.
+    Prefix(String),
+}
+
+impl Pattern {
+    /// Compile one whitespace-trimmed pattern (`None` when empty after
+    /// trimming): a glob, or a searched case-insensitive regex behind the
+    /// `re:` prefix. `label` names the pattern family in the validation
+    /// error so every caller keeps its own error text.
+    pub(crate) fn compile(raw: &str, label: &str) -> Result<Option<Self>, ToolError> {
+        let pattern = raw.trim();
+        if pattern.is_empty() {
+            return Ok(None);
+        }
+        if let Some(re) = pattern.strip_prefix(REGEX_PREFIX) {
+            let compiled = RegexBuilder::new(re)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| ToolError::Validation(format!("invalid {label} regex '{re}': {e}")))?;
+            Ok(Some(Pattern::Regex(compiled)))
+        } else {
+            Ok(Some(Pattern::Glob(pattern.to_ascii_lowercase())))
+        }
+    }
+
+    /// Compile a `--table-prefix` style pattern: `re:` compiles a searched
+    /// regex, any other literal is an anchored case-insensitive prefix.
+    pub(crate) fn compile_prefix(raw: &str, label: &str) -> Result<Option<Self>, ToolError> {
+        let pattern = raw.trim();
+        if pattern.starts_with(REGEX_PREFIX) {
+            Self::compile(pattern, label)
+        } else {
+            Ok(Some(Pattern::Prefix(pattern.to_ascii_lowercase())))
+        }
+    }
+
+    /// Test one candidate spelling: globs match the whole string, regexes
+    /// are searched, prefixes are anchored starts-with tests.
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        match self {
+            Pattern::Glob(g) => glob_match(g, &text.to_ascii_lowercase()),
+            Pattern::Regex(r) => r.is_match(text),
+            Pattern::Prefix(p) => text.to_ascii_lowercase().starts_with(p),
+        }
+    }
 }
 
 /// Compiled set of exclusion patterns (empty set excludes nothing).
 #[derive(Debug, Clone, Default)]
 pub struct TableFilter {
-    matchers: Vec<Matcher>,
+    matchers: Vec<Pattern>,
 }
 
 impl TableFilter {
@@ -36,20 +85,8 @@ impl TableFilter {
     pub fn new(patterns: &[String]) -> Result<Self, ToolError> {
         let mut matchers = Vec::with_capacity(patterns.len());
         for raw in patterns {
-            let pattern = raw.trim();
-            if pattern.is_empty() {
-                continue;
-            }
-            if let Some(re) = pattern.strip_prefix(REGEX_PREFIX) {
-                let compiled = RegexBuilder::new(re)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| {
-                        ToolError::Validation(format!("invalid exclude-table regex '{re}': {e}"))
-                    })?;
-                matchers.push(Matcher::Regex(compiled));
-            } else {
-                matchers.push(Matcher::Glob(pattern.to_ascii_lowercase()));
+            if let Some(pattern) = Pattern::compile(raw, "exclude-table")? {
+                matchers.push(pattern);
             }
         }
         Ok(Self { matchers })
@@ -66,13 +103,9 @@ impl TableFilter {
             return false;
         }
         let full = format!("{schema}.{name}");
-        self.matchers.iter().any(|m| match m {
-            Matcher::Glob(g) => {
-                glob_match(g, &full.to_ascii_lowercase())
-                    || glob_match(g, &name.to_ascii_lowercase())
-            }
-            Matcher::Regex(r) => r.is_match(&full) || r.is_match(name),
-        })
+        self.matchers
+            .iter()
+            .any(|m| m.matches(&full) || m.matches(name))
     }
 
     /// Like [`Self::is_excluded`] for a `schema.name` string (split at the

@@ -11,7 +11,7 @@
 
 use crate::description::{
     Column, Constraint, DescriptionSet, IndexDescription, TableDescription, TableTypeDescription,
-    ViewDescription,
+    ViewColumnsOrigin, ViewDescription,
 };
 use crate::error::ToolError;
 use crate::prisma::model::{PrismaField, PrismaModel, PrismaSchema};
@@ -516,32 +516,57 @@ fn table_type_to_model(tt: &TableTypeDescription) -> Result<PrismaModel, ToolErr
     })
 }
 
-fn view_to_model(view: &ViewDescription) -> PrismaModel {
+/// Map a view to a Prisma `view` block: catalog-verified fields carry the
+/// mapped scalar type and native attribute, with `?` following nullability;
+/// parser-only fields stay `String` placeholders flagged in their doc. No
+/// `@id` is ever emitted for a view.
+fn view_to_model(view: &ViewDescription) -> Result<PrismaModel, ToolError> {
+    let verified = view.columns_origin == Some(ViewColumnsOrigin::Catalog);
     let mut fields: Vec<PrismaField> = Vec::new();
     for col in &view.columns {
         let (fname, db_name) = ident(&col.name);
-        fields.push(PrismaField {
-            name: fname,
-            db_name,
-            ty: "String".to_string(),
-            optional: true,
-            attrs: Vec::new(),
-            doc: Some("TODO: verify type".to_string()),
-        });
+        if verified && let Some(data_type) = &col.data_type {
+            let (scalar, native) = map_type(data_type).map_err(|_| {
+                ToolError::Unsupported(format!(
+                    "view {}.{}: column `{}` has type `{data_type}`",
+                    view.schema, view.name, col.name
+                ))
+            })?;
+            fields.push(PrismaField {
+                name: fname,
+                db_name,
+                ty: scalar,
+                optional: col.nullable.unwrap_or(true),
+                attrs: native.into_iter().collect(),
+                doc: None,
+            });
+        } else {
+            fields.push(PrismaField {
+                name: fname,
+                db_name,
+                ty: "String".to_string(),
+                optional: true,
+                attrs: Vec::new(),
+                doc: Some("TODO: verify type".to_string()),
+            });
+        }
     }
     let (name, db_name) = ident(&view.name);
-    PrismaModel {
+    Ok(PrismaModel {
         name,
         db_name,
         fields,
         block_attrs: vec![format!("@@schema(\"{}\")", view.schema)],
         schema: view.schema.clone(),
         is_view: true,
-        doc: Some(
+        doc: Some(if verified {
+            "view: field types verified from catalog metadata; add @id/@unique before use"
+                .to_string()
+        } else {
             "view: fields are name-only placeholders; add @id/@unique and real types before use"
-                .to_string(),
-        ),
-    }
+                .to_string()
+        }),
+    })
 }
 
 fn table_types(set: &DescriptionSet) -> Vec<&TableTypeDescription> {
@@ -564,7 +589,10 @@ fn build_prisma_schema(set: &DescriptionSet) -> Result<PrismaSchema, ToolError> 
         models.push(table_type_to_model(tt)?);
     }
 
-    let views: Vec<PrismaModel> = set.views.iter().map(view_to_model).collect();
+    let mut views: Vec<PrismaModel> = Vec::new();
+    for view in &set.views {
+        views.push(view_to_model(view)?);
+    }
     let emit_views = !views.is_empty();
 
     let mut all_schemas: Vec<String> = models

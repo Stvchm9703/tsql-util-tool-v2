@@ -1,0 +1,20 @@
+warning: function `is_known` is never used
+   --> src\prisma\emit.rs:105:4
+    |
+105 | fn is_known(data_type: &str) -> bool {
+    |    ^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `tsql-util-tool-v2` (lib) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 0.93s
+     Running tests\migration_init.rs (target\debug\build\tsql-util-tool-v2/25dd7aaebb1a498c\out\migration_init-25dd7aaebb1a498c.exe)
+
+running 4 tests
+test readme_documents_every_template_operation_and_section ... ok
+test init_config_template_loads_with_t7_sections_commented ... ok
+test init_force_keeps_existing_readme ... ok
+test init_writes_readme ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

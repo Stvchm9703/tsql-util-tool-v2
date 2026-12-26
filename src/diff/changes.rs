@@ -16,7 +16,8 @@ use serde::de::DeserializeOwned;
 use crate::description::{
     AliasTypeDescription, Column, Constraint, DESCRIPTION_SCHEMA_VERSION, DescriptionSet,
     FunctionDescription, IndexDescription, MetaDescription, ProcedureDescription,
-    SynonymDescription, TableDescription, TableTypeDescription, TypeDescription, ViewDescription,
+    SynonymDescription, TableDescription, TableTypeDescription, TypeDescription, ViewColumnsOrigin,
+    ViewDescription,
 };
 use crate::error::ToolError;
 
@@ -135,18 +136,18 @@ pub fn diff_sets(
     Ok(changes)
 }
 
-fn qualified(schema: &str, name: &str) -> String {
+pub(crate) fn qualified(schema: &str, name: &str) -> String {
     format!("{schema}.{name}")
 }
 
-fn type_qn(ty: &TypeDescription) -> String {
+pub(crate) fn type_qn(ty: &TypeDescription) -> String {
     match ty {
         TypeDescription::Alias(a) => qualified(&a.schema, &a.name),
         TypeDescription::Table(t) => qualified(&t.schema, &t.name),
     }
 }
 
-fn index_qn(index: &IndexDescription) -> String {
+pub(crate) fn index_qn(index: &IndexDescription) -> String {
     format!("{}.{}.{}", index.schema, index.table, index.name)
 }
 
@@ -238,7 +239,7 @@ fn is_auto_generated_name(name: &str) -> bool {
 
 /// Constraints normalized for comparison: auto-generated names are blanked,
 /// then the list is sorted so ordering differences are not changes either.
-fn canonical_constraints(constraints: &[Constraint]) -> Vec<Constraint> {
+pub(crate) fn canonical_constraints(constraints: &[Constraint]) -> Vec<Constraint> {
     let mut out: Vec<Constraint> = constraints
         .iter()
         .map(|c| {
@@ -256,6 +257,23 @@ fn canonical_constraints(constraints: &[Constraint]) -> Vec<Constraint> {
             .then_with(|| a.columns.cmp(&b.columns))
     });
     out
+}
+
+/// View comparison rule: full field metadata (name, order, type,
+/// nullability, provenance) is compared only when BOTH sides carry
+/// catalog-verified columns; any other pairing — a legacy parser-only
+/// description against an enriched one — compares the exported name
+/// sequence only, so re-describing the same database after view-field
+/// enrichment never reports a spurious change.
+pub(crate) fn view_columns_compatible(before: &ViewDescription, after: &ViewDescription) -> bool {
+    if before.columns_origin == Some(ViewColumnsOrigin::Catalog)
+        && after.columns_origin == Some(ViewColumnsOrigin::Catalog)
+    {
+        return before.columns == after.columns;
+    }
+    let names =
+        |v: &ViewDescription| -> Vec<String> { v.columns.iter().map(|c| c.name.clone()).collect() };
+    names(before) == names(after)
 }
 
 fn diff_views(before: &DescriptionSet, after: &DescriptionSet, changes: &mut Vec<SchemaChange>) {
@@ -277,7 +295,7 @@ fn diff_views(before: &DescriptionSet, after: &DescriptionSet, changes: &mut Vec
                 qualified_name: name.clone(),
             }),
             Some(av) => {
-                if bv.body != av.body || bv.columns != av.columns {
+                if bv.body != av.body || !view_columns_compatible(bv, av) {
                     changes.push(SchemaChange::Replace {
                         kind: ObjectKind::View,
                         qualified_name: name.clone(),
@@ -500,7 +518,7 @@ fn diff_types(before: &DescriptionSet, after: &DescriptionSet, changes: &mut Vec
 
 /// Alias types compare by `(base_type, nullable)`; table types by their
 /// column list; a change of kind always counts as changed.
-fn type_changed(before: &TypeDescription, after: &TypeDescription) -> bool {
+pub(crate) fn type_changed(before: &TypeDescription, after: &TypeDescription) -> bool {
     match (before, after) {
         (TypeDescription::Alias(b), TypeDescription::Alias(a)) => {
             b.base_type != a.base_type || b.nullable != a.nullable
@@ -512,7 +530,7 @@ fn type_changed(before: &TypeDescription, after: &TypeDescription) -> bool {
 
 /// Qualified names of the procedures and functions (both sides) whose
 /// `dependencies.references` mention `type_qn`, sorted and deduplicated.
-fn dependent_routines(
+pub(crate) fn dependent_routines(
     before: &DescriptionSet,
     after: &DescriptionSet,
     type_qn: &str,
@@ -621,6 +639,15 @@ pub fn diff_dirs(
         &before_side.into_filtered_set(&excluded),
         &after_side.into_filtered_set(&excluded),
     )
+}
+
+/// Load one description directory as a single [`DescriptionSet`], applying
+/// today's unreadable-file exclusion: in non-strict mode an object file that
+/// cannot be loaded is skipped rather than failing the diff. Exposed for the
+/// detailed diff report (T7-P3B).
+#[allow(dead_code)]
+pub(crate) fn load_description_side(dir: &Path, strict: bool) -> Result<DescriptionSet, ToolError> {
+    Ok(load_dir(dir, strict)?.set)
 }
 
 // ---------------------------------------------------------------------------

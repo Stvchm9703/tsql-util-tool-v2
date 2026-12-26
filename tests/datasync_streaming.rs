@@ -15,15 +15,11 @@ use tsql_util_tool_v2::data::bundle::{BundleManifest, BundleRole};
 use tsql_util_tool_v2::data::manifest::{
     SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot,
 };
-use tsql_util_tool_v2::data::plan::{plan_data_change, TablePolicy};
+use tsql_util_tool_v2::data::plan::{TablePolicy, plan_data_change};
 use tsql_util_tool_v2::data::snapshot::{TypedRow, TypedValue, open_table_rows};
-use tsql_util_tool_v2::data::{
-    StreamLimits, write_bundle_streaming_with_limits,
-};
+use tsql_util_tool_v2::data::{StreamLimits, write_bundle_streaming_with_limits};
 use tsql_util_tool_v2::description::Engine;
-use tsql_util_tool_v2::migration::{
-    MigrationKind, MigrationMeta, RollbackKind, read_migration,
-};
+use tsql_util_tool_v2::migration::{MigrationKind, MigrationMeta, RollbackKind, read_migration};
 
 /// Limits that force every bounded path: one row per sorted run, two runs
 /// per merge pass, one row per sidecar part file.
@@ -40,7 +36,10 @@ fn temp_root(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock post-epoch")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("datasync-stream-{tag}-{}-{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "datasync-stream-{tag}-{}-{stamp}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -151,7 +150,11 @@ fn meta(version: &str) -> MigrationMeta {
 }
 
 /// Id -> Name pairs of one sidecar stream, reading every part file.
-fn sidecar_rows(data_dir: &Path, manifest: &BundleManifest, role: BundleRole) -> BTreeMap<i64, String> {
+fn sidecar_rows(
+    data_dir: &Path,
+    manifest: &BundleManifest,
+    role: BundleRole,
+) -> BTreeMap<i64, String> {
     let mut out = BTreeMap::new();
     for file in manifest.files_for_role(role) {
         let entry = TableSnapshot {
@@ -268,8 +271,8 @@ fn streaming_classifies_like_the_in_memory_planner() {
     // Sidecar contents: upserts carry after images (update overlaid),
     // before images carry the pre-change values, removed the deleted key.
     let data_dir = bundle.sql_path.with_extension("data");
-    let manifest: BundleManifest = toml::from_str(&fs::read_to_string(data_dir.join("manifest.toml")).unwrap())
-        .unwrap();
+    let manifest: BundleManifest =
+        toml::from_str(&fs::read_to_string(data_dir.join("manifest.toml")).unwrap()).unwrap();
     let upserts = sidecar_rows(&data_dir, &manifest, BundleRole::Upserts);
     assert_eq!(
         upserts,
@@ -315,7 +318,10 @@ fn streaming_bundle_round_trips_through_the_reader() {
         tiny_limits(),
     )
     .expect("streaming plan");
-    assert_eq!((counts.inserts, counts.updates, counts.soft_deletes), (1, 1, 1));
+    assert_eq!(
+        (counts.inserts, counts.updates, counts.soft_deletes),
+        (1, 1, 1)
+    );
 
     // Chunked sidecars: one part per row at these limits, tagged by role.
     let manifest: BundleManifest = toml::from_str(
@@ -334,7 +340,12 @@ fn streaming_bundle_round_trips_through_the_reader() {
     assert_eq!(read.sidecars.len(), manifest.files.len());
     assert!(read.up_sql.contains("#stage_upserts"));
     assert!(read.up_sql.contains("#stage_removed_keys"));
-    assert!(read.down_sql.as_deref().unwrap_or_default().contains("#stage_before"));
+    assert!(
+        read.down_sql
+            .as_deref()
+            .unwrap_or_default()
+            .contains("#stage_before")
+    );
 }
 
 #[test]
@@ -389,7 +400,11 @@ fn streaming_fails_closed_without_a_soft_delete_policy() {
     assert!(err.to_string().contains("soft-delete policy"), "{err}");
     // Fail-closed cleanup: no bundle, no temp data dir, no sort runs.
     assert!(fs::read_dir(&out).unwrap().next().is_none(), "no output");
-    assert!(!std::env::temp_dir().join("tsql-datasync-sort-20261218_010204_dbo_t").exists());
+    assert!(
+        !std::env::temp_dir()
+            .join("tsql-datasync-sort-20261218_010204_dbo_t")
+            .exists()
+    );
 }
 
 #[test]
@@ -493,13 +508,19 @@ fn streaming_cleans_its_temp_sort_runs_on_success() {
     assert_eq!(counts.inserts, 2);
     // Sort runs removed; the published data directory exists and no
     // `.data.tmp` remains.
-    assert!(!std::env::temp_dir().join("tsql-datasync-sort-20261218_010207_dbo_t").exists());
+    assert!(
+        !std::env::temp_dir()
+            .join("tsql-datasync-sort-20261218_010207_dbo_t")
+            .exists()
+    );
     assert!(bundle.sql_path.with_extension("data").is_dir());
-    assert!(!bundle
-        .sql_path
-        .with_extension("data")
-        .with_extension("data.tmp")
-        .exists());
+    assert!(
+        !bundle
+            .sql_path
+            .with_extension("data")
+            .with_extension("data.tmp")
+            .exists()
+    );
     let names: Vec<String> = fs::read_dir(&out)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

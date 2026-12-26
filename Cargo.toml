@@ -32,6 +32,7 @@ crossterm = "0.29.0"
 sevenz-rust2 = "0.28.0"
 rich_rust = "0.2.4"
 chrono = { version = "0.4", default-features = false }
+similar = "^3"
 
 [dev-dependencies]
 sha2 = "0.11.3"

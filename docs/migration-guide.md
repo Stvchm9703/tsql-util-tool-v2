@@ -143,6 +143,39 @@ When a migration run fails (exit code 1):
 10. [ ] Keep the Python tool installed as fallback until one full production
         cycle has passed without incident.
 
+## 7. Authoring new migrations (snapshot-driven workflow)
+
+New schema migrations are authored from two schema snapshots, not
+hand-written from scratch:
+
+1. `tsql-util migrate init` scaffolds the project: `migrate.toml`,
+   `migrations/`, a `.gitignore` and a `README.md` that documents this
+   same workflow plus every config setting. The README is never
+   overwritten — not even by `migrate init --force` (which only
+   refreshes `migrate.toml`).
+2. Capture the pair with `migrate snapshot --from <source|target> --as
+   <source|target>`: `source` is the **before** state, `target` the
+   **after** state; each profile's connection string is read from the
+   environment variable named by `[database.<slot>].connection_env`.
+3. `migrate new <name>` diffs the `[snapshots]` pair (or explicit
+   `--from-source`/`--from-target`, which win over the pair) and either
+   publishes a complete migration to `migrations/`, or — under
+   `[generation] on_generation_error = "warn"` — writes a draft to
+   `_drafts/` carrying `-- tsql-util:manual <id> <reason>` markers for
+   every change it refuses to invent SQL for. Identical snapshots yield
+   a report and a generation record only (NoChanges).
+4. Finish a draft by resolving every manual marker in the up section,
+   reviewing the down section, then moving the file to `migrations/`
+   under the standard `<version>_<slug>.sql` name.
+5. Audit authoring locally via `_generation/<run-id>.json` (what was
+   rendered, what failed, template messages) — separate from
+   `migrate history`, which reads the database's applied/rollback rows.
+
+Operation-level SQL/message templates (`[generation.templates.<op>]`)
+and object scoping (`[objects]` include/exclude, globs or `re:`
+regexes, excludes win) are documented in the scaffolded README; prefer
+editing a copy of that README over this guide for day-to-day reference.
+
 ## Never list
 
 - Never run against anything but SQL Server 2017 / compatibility level 140.

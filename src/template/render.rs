@@ -144,7 +144,7 @@ pub fn filter_snake_case(s: &str) -> String {
 // Renderer environment
 // ---------------------------------------------------------------------------
 
-fn make_env(template_dir: &Path) -> Environment<'static> {
+pub(crate) fn make_env(template_dir: &Path) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
     let syntax = SyntaxConfig::builder()
@@ -185,7 +185,7 @@ fn make_env(template_dir: &Path) -> Environment<'static> {
 
 /// Map a MiniJinja error to a tool error; missing Jinja features are
 /// `Unsupported` naming the feature, everything else is `Other`.
-fn render_err(e: minijinja::Error) -> ToolError {
+pub(crate) fn render_err(e: minijinja::Error) -> ToolError {
     use minijinja::ErrorKind;
     match e.kind() {
         ErrorKind::UnknownFilter | ErrorKind::UnknownTest | ErrorKind::UnknownFunction => {

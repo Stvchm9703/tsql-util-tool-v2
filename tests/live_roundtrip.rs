@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use tsql_util_tool_v2::backup::{BackupOptions, SnapshotGuard, backup_database, create_snapshot};
+use tsql_util_tool_v2::object_selector::ObjectSelector;
 use tsql_util_tool_v2::data::SnapshotManifest;
 use tsql_util_tool_v2::db::{
     DbSession, DbValue, SqlServerConfig, SqlServerSession, connect_sqlserver,
@@ -345,12 +346,12 @@ async fn except_count(
 /// values cannot be compared: each database generates its own).
 fn object_check_sql() -> String {
     format!(
-        "SELECT TYPE_ID(N'dbo.{ALIAS_TYPE}') IS NOT NULL AS alias_type_ok, \
-         OBJECT_ID(N'dbo.{SYNONYM}', 'SN') IS NOT NULL AS synonym_ok, \
-         (SELECT COUNT(*) FROM sys.columns WHERE object_id = \
+        "SELECT CASE WHEN TYPE_ID(N'dbo.{ALIAS_TYPE}') IS NOT NULL THEN 1 ELSE 0 END AS alias_type_ok, \
+         CASE WHEN OBJECT_ID(N'dbo.{SYNONYM}', 'SN') IS NOT NULL THEN 1 ELSE 0 END AS synonym_ok, \
+         CASE WHEN (SELECT COUNT(*) FROM sys.columns WHERE object_id = \
          OBJECT_ID(N'dbo.every_type') AND name = N'c_rowversion' AND \
          TYPE_NAME(system_type_id) IN ('rowversion', 'timestamp')) = 1 \
-         AS rowversion_ok"
+         THEN 1 ELSE 0 END AS rowversion_ok"
     )
 }
 
@@ -426,7 +427,8 @@ async fn round_trip(src_name: &str, dst_name: &str, backup_dir: &Path) -> Result
     // destination holding a backup is refused).
     let opts = BackupOptions {
         skip_data: false,
-        table_prefix: String::new(),
+        selector: ObjectSelector::all(),
+        explicit_selection: false,
         exclude_tables: Vec::new(),
         emit_sql: false,
         db_name: src_name.to_string(),
@@ -560,7 +562,8 @@ async fn split_round_trip(
     // than one chunk file and is split into key ranges, one job each.
     let opts = BackupOptions {
         skip_data: false,
-        table_prefix: String::new(),
+        selector: ObjectSelector::all(),
+        explicit_selection: false,
         exclude_tables: Vec::new(),
         emit_sql: false,
         db_name: src_name.to_string(),
@@ -723,7 +726,8 @@ async fn snapshot_backup_body(
     let mut snap = [connect_sqlserver(&config_for(snap_name)).await?];
     let opts = BackupOptions {
         skip_data: false,
-        table_prefix: String::new(),
+        selector: ObjectSelector::all(),
+        explicit_selection: false,
         exclude_tables: Vec::new(),
         emit_sql: false,
         db_name: src_name.to_string(),
@@ -768,7 +772,8 @@ async fn failing_snapshot_backup(
     let mut snap = [connect_sqlserver(&config_for(snap_name)).await?];
     let opts = BackupOptions {
         skip_data: false,
-        table_prefix: String::new(),
+        selector: ObjectSelector::all(),
+        explicit_selection: false,
         exclude_tables: Vec::new(),
         emit_sql: false,
         db_name: src_name.to_string(),

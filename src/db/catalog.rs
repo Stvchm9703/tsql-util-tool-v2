@@ -102,6 +102,7 @@ JOIN sys.schemas s ON s.schema_id = o.schema_id \
 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
 WHERE i.type > 0 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 \
+AND o.type = 'U' AND o.is_ms_shipped = 0 \
 ORDER BY s.name, o.name, i.name, ic.key_ordinal, ic.index_column_id";
 
 /// View, procedure and function bodies from sys.sql_modules.
@@ -113,6 +114,14 @@ JOIN sys.objects o ON o.object_id = m.object_id \
 JOIN sys.schemas s ON s.schema_id = o.schema_id \
 WHERE o.type IN ('V','P','FN','IF','TF') \
 ORDER BY s.name, o.name";
+
+/// Output columns of user views, in column order, with type parts and nullability.
+pub(crate) const Q_VIEW_COLUMNS: &str = "SELECT s.name AS schema_name, o.name AS object_name, \
+ c.column_id, c.name AS column_name, TYPE_NAME(c.user_type_id) AS type_name, \
+ c.max_length, c.precision, c.scale, c.is_nullable \
+ FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id \
+ JOIN sys.schemas s ON s.schema_id = o.schema_id \
+ WHERE o.type = 'V' ORDER BY s.name, o.name, c.column_id";
 
 /// Parameters of procedures and functions (parameter_id 0 is a scalar return).
 pub(crate) const Q_PARAMETERS: &str = "\

@@ -8,10 +8,12 @@
 //! staged by the runner with bound parameters. A `.sql` file alone is NOT
 //! runnable in SSMS.
 
+pub mod authoring;
 pub mod config;
 pub mod diagnostics;
 pub mod file;
 pub mod history;
+pub mod plan;
 pub mod repository;
 pub mod rollback;
 pub mod runner;
@@ -22,7 +24,7 @@ pub use config::{
     validate_config_against_description,
 };
 pub use diagnostics::write_diagnostic;
-pub use file::read_migration;
+pub use file::{MANUAL_MARKER, manual_markers, read_migration};
 pub use history::{HistoryEvent, append_history, failure_history_event};
 pub use repository::{
     AppliedMigration, MigrationState, MigrationStatus, compute_status, discover_migrations,
@@ -133,6 +135,11 @@ pub struct MigrationBundle {
     pub up_sql: String,
     /// Down-section SQL, when present and non-empty.
     pub down_sql: Option<String>,
+    /// Reversibility class of this bundle. Format-2 files take it from
+    /// the header (a manual marker in the down section forces
+    /// `Irreversible`); legacy files are `Exact` only when the down
+    /// section has executable content and no manual marker.
+    pub rollback: RollbackKind,
     /// Format-2 bundles: SHA-256 over canonical SQL + manifest + ordered
     /// sidecar digests. Legacy files: SHA-256 of the up section only.
     pub checksum: String,

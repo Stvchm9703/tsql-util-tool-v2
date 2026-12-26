@@ -13,6 +13,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::migration::{MigrationKind, MigrationState, RollbackKind};
 use crate::usecases::live::BackupArgs;
+use crate::usecases::migrate::{NewOutcome, RangeReport, VersionPreview};
 
 // ---------------------------------------------------------------------------
 // events, actions and commands
@@ -44,6 +45,16 @@ pub enum UiEvent {
     MigratePreview(Result<MigrationPreview, String>),
     /// The event loop finished (or cancelled) a migration task.
     MigrateDone(MigrateOutcome),
+    /// The event loop finished building the read-only project
+    /// overview; Ok moves to the project screen. Opening a project
+    /// performs zero database writes.
+    ProjectOpened(Result<ProjectView, String>),
+    /// The event loop resolved the read-only version preview of a
+    /// project action (`preview_to_version`: no writes, no schema
+    /// creation); Ok moves to the plan-review screen.
+    VersionPreviewed(Result<VersionPreview, String>),
+    /// The event loop finished (or cancelled) a version-range run.
+    RangeDone(RangeOutcome),
 }
 
 /// A fully resolved offline command, produced only after the user pressed
@@ -114,6 +125,10 @@ pub enum UiAction {
     /// Spawn the confirmed migration command on the tokio runtime by
     /// calling `usecases::migrate` directly (never a subprocess).
     RunMigrate(MigrateArgs),
+    /// Spawn the confirmed version-range run on the tokio runtime by
+    /// calling `usecases::migrate::run_to_version` directly (never a
+    /// subprocess).
+    RunRange(VersionPreview),
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +193,10 @@ pub enum MigrationAction {
     History,
     Datasync,
     ConvertCsv,
+    /// The read-only project overview with the version actions
+    /// (T7-P7B). Appended last so existing index-based navigation
+    /// tests keep their offsets.
+    Project,
 }
 
 /// The exact migration-menu entries required by the task spec.
@@ -192,6 +211,7 @@ pub const MIGRATION_ACTIONS: &[(MigrationAction, &str)] = &[
     (MigrationAction::History, "history"),
     (MigrationAction::Datasync, "datasync"),
     (MigrationAction::ConvertCsv, "convert-csv"),
+    (MigrationAction::Project, "project"),
 ];
 
 fn migration_prev(selected: usize) -> usize {
@@ -250,7 +270,8 @@ const PRISMA_FIELDS: &[FieldSpec] = &[text("Description directory"), text("Outpu
 const BACKUP_FIELDS: &[FieldSpec] = &[
     text("Output directory"),
     text("Database name (optional; overrides the connection)"),
-    text("Table prefix (optional)"),
+    text("Table prefix (optional; literal or re:<regex>; scopes the export)"),
+    text("Include objects (optional; glob * or re:<regex>; comma-separated)"),
     text("Exclude tables (optional; glob * or re:<regex>; comma-separated)"),
     toggle("Skip data (descriptions only; no manifest)"),
     toggle("Emit SQL sidecars (formatted; original on formatter failure)"),
@@ -298,6 +319,7 @@ const CONVERT_CSV_FIELDS: &[FieldSpec] = &[
     text("Destination snapshot directory"),
     toggle("Confirm the CSV is a complete snapshot (required to write)"),
 ];
+const MIGRATE_PROJECT_FIELDS: &[FieldSpec] = &[text("Project directory")];
 
 /// Which offline command an input form collects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +356,10 @@ pub enum FormKind {
     Datasync,
     /// `convert-csv` through `usecases::migrate::run_convert_csv`.
     ConvertCsv,
+    /// The read-only migration project overview (files, generation
+    /// log, DB history) with the apply-through / revert-to /
+    /// revert-all actions (T7-P7B).
+    MigrateProject,
 }
 
 impl FormKind {
@@ -358,6 +384,7 @@ impl FormKind {
             FormKind::MigrateHistory => "Migrate history",
             FormKind::Datasync => "Datasync",
             FormKind::ConvertCsv => "Convert CSV",
+            FormKind::MigrateProject => "Migrate project",
         }
     }
 
@@ -382,6 +409,7 @@ impl FormKind {
             FormKind::MigrateHistory => MIGRATE_HISTORY_FIELDS,
             FormKind::Datasync => DATASYNC_FIELDS,
             FormKind::ConvertCsv => CONVERT_CSV_FIELDS,
+            FormKind::MigrateProject => MIGRATE_PROJECT_FIELDS,
         }
     }
 
@@ -728,15 +756,81 @@ pub(crate) fn confirm_outcome(preview: &MigrationPreview, typed: &str) -> Confir
     }
 }
 
-/// One row of the migration status screen.
+/// The guarded decision for one version-preview confirmation: the
+/// plan must be an `Ok` with at least one step (an empty plan is
+/// "already at target", a blocked one is listed on the screen), and
+/// the typed acknowledgement must be `yes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RangeConfirm {
+    /// Release the run: the plan is confirmed.
+    Run,
+    /// Confirm is unavailable; the string is the reason.
+    Blocked(String),
+}
+
+pub(crate) fn range_confirm(preview: &VersionPreview, typed: &str) -> RangeConfirm {
+    match &preview.plan {
+        // The tracker could not be read: no plan was built at all.
+        Err(blocks) if blocks.is_empty() => RangeConfirm::Blocked(
+            "unavailable: the tracker state could not be read; no plan was built".to_string(),
+        ),
+        Err(_) => RangeConfirm::Blocked(
+            "unavailable: the target is blocked; resolve the listed blocks first".to_string(),
+        ),
+        Ok(plan) if plan.steps.is_empty() => {
+            RangeConfirm::Blocked("already at target; nothing to run".to_string())
+        }
+        Ok(_) => {
+            if typed.trim().eq_ignore_ascii_case("yes") {
+                RangeConfirm::Run
+            } else {
+                RangeConfirm::Blocked("type `yes` to confirm".to_string())
+            }
+        }
+    }
+}
+
+/// Lifecycle state of one migration file as the TUI screens show it:
+/// the four `compute_status` states plus `Unknown` — the state of
+/// every file while the tracker cannot be read (offline or
+/// unreachable target), which must never read as "pending": nothing
+/// is known about what is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileState {
+    /// Tracker row matches the file checksum.
+    Applied,
+    /// File on disk with no tracker row.
+    Pending,
+    /// Tracker row whose checksum matches no known digest of the file.
+    Drifted,
+    /// Tracker row with no file on disk.
+    Missing,
+    /// The tracker state is unavailable; the lifecycle is unknown.
+    Unknown,
+}
+
+impl From<MigrationState> for FileState {
+    fn from(state: MigrationState) -> Self {
+        match state {
+            MigrationState::Applied => FileState::Applied,
+            MigrationState::Pending => FileState::Pending,
+            MigrationState::Drifted => FileState::Drifted,
+            MigrationState::Missing => FileState::Missing,
+        }
+    }
+}
+
+/// One row of a migration file listing (the status and project
+/// screens).
 #[derive(Debug, Clone)]
 pub struct StatusRow {
     /// UTC timestamp version `YYYYMMDD_HHMMSS`.
     pub version: String,
     /// File slug or tracker name, when known.
     pub name: Option<String>,
-    /// Lifecycle state relative to the live tracker.
-    pub state: MigrationState,
+    /// Lifecycle state relative to the live tracker (`Unknown` while
+    /// the tracker is unavailable).
+    pub state: FileState,
 }
 
 /// What the status screen shows: the same preflight reads as
@@ -794,6 +888,94 @@ pub struct HistoryView {
     pub local_only: Vec<String>,
 }
 
+// ---------------------------------------------------------------------------
+// project view (T7-P7B)
+// ---------------------------------------------------------------------------
+
+/// One row of the project view's local generation log pane, built
+/// from `migration::authoring::log::read_generation_log`.
+#[derive(Debug, Clone)]
+pub struct GenerationRowView {
+    /// Unique run id of one `migrate new` attempt.
+    pub run_id: String,
+    /// `YYYY-MM-DDTHH:MM:SSZ` start of the attempt.
+    pub started_at: String,
+    /// `YYYY-MM-DDTHH:MM:SSZ` end of the attempt.
+    pub finished_at: String,
+    /// `YYYYMMDD_HHMMSS` version stamp of the authored migration.
+    pub version: String,
+    /// Lowercase slug of the authored migration.
+    pub slug: String,
+    /// Generation policy in effect: `error` or `warn`.
+    pub mode: String,
+    /// `published` | `draft` | `no_changes` | `failed`.
+    pub outcome: String,
+    /// Number of changes in the scoped diff.
+    pub changes: usize,
+    /// Number of render failures (manual steps left open).
+    pub failures: usize,
+    /// Project-relative paths of the produced artifacts.
+    pub artifacts: Vec<String>,
+}
+
+/// The DB execution-history pane of the project view, read without
+/// `ensure_tracking_schema`.
+#[derive(Debug, Clone)]
+pub enum DbHistoryState {
+    /// The tracker and history tables were read.
+    Rows(Vec<HistoryRowView>),
+    /// Reachable target with no tracker table yet: nothing is applied,
+    /// so every discovered file is legitimately pending.
+    FreshTarget,
+    /// The target was unreachable or refused the read; the message
+    /// never carries credentials.
+    Unavailable(String),
+}
+
+/// The read-only project overview: migration files with lifecycle
+/// state, the local generation log and the DB execution history.
+/// Opening a project performs zero database writes.
+#[derive(Debug, Clone)]
+pub struct ProjectView {
+    /// One row per discovered file.
+    pub files: Vec<StatusRow>,
+    /// The local `_generation/` records, as `read_generation_log`
+    /// returned them (oldest first).
+    pub generation: Vec<GenerationRowView>,
+    /// The DB execution history pane.
+    pub db_history: DbHistoryState,
+    /// Redacted label of the configured target database, when one
+    /// resolved (never a credential).
+    pub target_label: Option<String>,
+    /// Non-fatal notes (e.g. unreadable generation records).
+    pub warnings: Vec<String>,
+}
+
+/// What the project screen was asked to do with the selected row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectAction {
+    /// Apply every pending migration up to and including the version.
+    ApplyThrough(String),
+    /// Revert every applied migration newer than the version; the
+    /// version itself stays applied.
+    RevertTo(String),
+    /// Revert every applied migration (revert all).
+    RevertAll,
+}
+
+/// Terminal state of a version-range run: cancelled, refused or
+/// complete with the run's report.
+#[derive(Debug, Clone)]
+pub enum RangeOutcome {
+    /// Esc was pressed while the range ran.
+    Cancelled,
+    /// The run refused or failed before producing a report.
+    Failed(String),
+    /// The run finished; the report lists what committed, what failed
+    /// (with the phase and run id) and what was never attempted.
+    Done(RangeReport),
+}
+
 /// Terminal state of a migration task: cancelled, failed or complete.
 #[derive(Debug, Clone)]
 pub enum MigrateOutcome {
@@ -808,6 +990,10 @@ pub enum MigrateOutcome {
     Status(StatusView),
     /// `migrate history` result (rendered by its own screen).
     History(HistoryView),
+    /// `migrate new` result: the typed outcome whose artifacts — the
+    /// published SQL, the kept draft, the diff report, the generation
+    /// record or the blank scaffold — are shown with their paths.
+    New(NewOutcome),
 }
 
 // ---------------------------------------------------------------------------
@@ -888,6 +1074,73 @@ pub enum Screen {
     MigrateStatus { view: StatusView },
     /// `migrate history` output, including orphan local diagnostics.
     MigrateHistory { view: HistoryView },
+    /// The event loop builds the read-only project overview; no keys
+    /// are accepted while it runs.
+    ProjectOpening {
+        /// Migration project directory.
+        project: PathBuf,
+    },
+    /// The read-only project overview: files with lifecycle state, the
+    /// local generation log and the DB execution history. The version
+    /// action keys are disabled (with the reason) while the DB pane
+    /// is unavailable.
+    Project {
+        /// Migration project directory.
+        project: PathBuf,
+        /// The built overview.
+        view: Box<ProjectView>,
+        /// Selected row of the file list.
+        selected: usize,
+        /// Why the last version action was unavailable, when it was.
+        error: Option<String>,
+    },
+    /// The event loop resolves the read-only version preview of a
+    /// project action; no keys are accepted while it runs.
+    ProjectPreviewing {
+        /// Migration project directory.
+        project: PathBuf,
+        /// The requested action.
+        action: ProjectAction,
+    },
+    /// The version-plan review. Confirm is unavailable while the plan
+    /// is blocked or empty; Esc refreshes the project view read-only
+    /// (zero database writes). After a "changed since preview"
+    /// refusal, `stale` holds the message and Enter re-resolves the
+    /// preview instead of running anything.
+    ProjectPreview {
+        /// Migration project directory.
+        project: PathBuf,
+        /// The requested action.
+        action: ProjectAction,
+        /// The resolved read-only preview.
+        preview: Box<VersionPreview>,
+        /// The typed confirmation input.
+        typed: String,
+        /// A changed-since-preview refusal message, when the run came
+        /// back with one.
+        stale: Option<String>,
+        /// Why the last confirm attempt was blocked, when it was.
+        error: Option<String>,
+    },
+    /// A confirmed version-range run executes on the tokio runtime.
+    /// The context is carried along so a changed-since refusal can
+    /// return to the preview screen.
+    ProjectRunning {
+        /// Migration project directory.
+        project: PathBuf,
+        /// The confirmed action.
+        action: ProjectAction,
+        /// The confirmed preview.
+        preview: Box<VersionPreview>,
+    },
+    /// Terminal state of a version-range run; any key refreshes the
+    /// project view (a read-only re-resolve).
+    ProjectResult {
+        /// Migration project directory.
+        project: PathBuf,
+        /// The run's terminal state.
+        outcome: RangeOutcome,
+    },
 }
 
 /// Terminal-independent UI state.
@@ -978,6 +1231,68 @@ impl UiState {
                 }
                 UiAction::None
             }
+            UiEvent::ProjectOpened(outcome) => {
+                let screen = std::mem::replace(&mut self.screen, Screen::Menu { selected: 0 });
+                self.screen = match screen {
+                    Screen::ProjectOpening { project } => match outcome {
+                        Ok(view) => Screen::Project {
+                            project,
+                            view: Box::new(view),
+                            selected: 0,
+                            error: None,
+                        },
+                        Err(message) => Screen::Result { ok: false, message },
+                    },
+                    other => other,
+                };
+                UiAction::None
+            }
+            UiEvent::VersionPreviewed(outcome) => {
+                let screen = std::mem::replace(&mut self.screen, Screen::Menu { selected: 0 });
+                self.screen = match screen {
+                    Screen::ProjectPreviewing { project, action } => match outcome {
+                        Ok(preview) => Screen::ProjectPreview {
+                            project,
+                            action,
+                            preview: Box::new(preview),
+                            typed: String::new(),
+                            stale: None,
+                            error: None,
+                        },
+                        Err(message) => Screen::Result { ok: false, message },
+                    },
+                    other => other,
+                };
+                UiAction::None
+            }
+            UiEvent::RangeDone(outcome) => {
+                let screen = std::mem::replace(&mut self.screen, Screen::Menu { selected: 0 });
+                self.screen = match screen {
+                    Screen::ProjectRunning {
+                        project,
+                        action,
+                        preview,
+                    } => match outcome {
+                        // A changed-since refusal returns to the preview
+                        // with the message; Enter re-resolves it there.
+                        RangeOutcome::Failed(ref message)
+                            if message.starts_with("target changed since preview") =>
+                        {
+                            Screen::ProjectPreview {
+                                project,
+                                action,
+                                preview,
+                                typed: String::new(),
+                                stale: Some(message.clone()),
+                                error: None,
+                            }
+                        }
+                        outcome => Screen::ProjectResult { project, outcome },
+                    },
+                    other => other,
+                };
+                UiAction::None
+            }
             UiEvent::Key(key) => {
                 // Windows reports key presses AND releases; only react to
                 // presses so characters are not doubled.
@@ -1026,6 +1341,31 @@ impl UiState {
     pub(crate) fn take_pending_migrate_preview(&mut self) -> Option<MigrateArgs> {
         match &self.screen {
             Screen::MigrateResolving { args } => Some(args.clone()),
+            _ => None,
+        }
+    }
+
+    /// The project directory whose read-only overview the opening
+    /// screen is waiting for. Called by the event loop, which owns all
+    /// I/O and answers with [`UiEvent::ProjectOpened`]; building the
+    /// overview probes the tracking tables without ever creating
+    /// them, so no database write can happen here.
+    pub(crate) fn take_pending_project(&mut self) -> Option<PathBuf> {
+        match &self.screen {
+            Screen::ProjectOpening { project } => Some(project.clone()),
+            _ => None,
+        }
+    }
+
+    /// The (project, action) whose read-only version preview the
+    /// previewing screen is waiting for. Called by the event loop,
+    /// which answers with [`UiEvent::VersionPreviewed`]; resolving the
+    /// preview is `preview_to_version`, strictly read-only.
+    pub(crate) fn take_pending_version_preview(&mut self) -> Option<(PathBuf, ProjectAction)> {
+        match &self.screen {
+            Screen::ProjectPreviewing { project, action } => {
+                Some((project.clone(), action.clone()))
+            }
             _ => None,
         }
     }
@@ -1148,7 +1488,8 @@ fn step(screen: Screen, key: KeyEvent, base: &Path) -> (Screen, UiAction) {
                     | FormKind::MigrateLoad
                     | FormKind::MigrateHistory
                     | FormKind::Datasync
-                    | FormKind::ConvertCsv => build_migrate(kind, &values, base),
+                    | FormKind::ConvertCsv
+                    | FormKind::MigrateProject => build_migrate(kind, &values, base),
                     _ => build_preview(kind, &values, base).map(|screen| (screen, UiAction::None)),
                 };
                 match built {
@@ -1382,6 +1723,239 @@ fn step(screen: Screen, key: KeyEvent, base: &Path) -> (Screen, UiAction) {
         Screen::MigrateResult { .. }
         | Screen::MigrateStatus { .. }
         | Screen::MigrateHistory { .. } => (Screen::Menu { selected: 0 }, UiAction::None),
+
+        // The event loop builds the read-only overview; keys are
+        // ignored while it runs.
+        Screen::ProjectOpening { project } => (Screen::ProjectOpening { project }, UiAction::None),
+
+        Screen::Project {
+            project,
+            view,
+            selected,
+            error: _error,
+        } => match key.code {
+            KeyCode::Esc => (
+                Screen::MigrationMenu {
+                    selected: MIGRATION_ACTIONS.len() - 1,
+                },
+                UiAction::None,
+            ),
+            KeyCode::Up | KeyCode::Char('k') => {
+                let len = view.files.len();
+                let selected = if len == 0 {
+                    0
+                } else {
+                    (selected + len - 1) % len
+                };
+                (
+                    Screen::Project {
+                        project,
+                        view,
+                        selected,
+                        error: None,
+                    },
+                    UiAction::None,
+                )
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = view.files.len();
+                let selected = if len == 0 { 0 } else { (selected + 1) % len };
+                (
+                    Screen::Project {
+                        project,
+                        view,
+                        selected,
+                        error: None,
+                    },
+                    UiAction::None,
+                )
+            }
+            // The version actions. Row-bound actions need a selected
+            // file; every action is disabled with the reason while the
+            // DB pane is not Rows/FreshTarget.
+            KeyCode::Char('a') | KeyCode::Char('r') | KeyCode::Char('R') => {
+                let action = match key.code {
+                    KeyCode::Char('a') => view
+                        .files
+                        .get(selected)
+                        .map(|row| ProjectAction::ApplyThrough(row.version.clone())),
+                    KeyCode::Char('r') => view
+                        .files
+                        .get(selected)
+                        .map(|row| ProjectAction::RevertTo(row.version.clone())),
+                    _ => Some(ProjectAction::RevertAll),
+                };
+                match action {
+                    None => (
+                        Screen::Project {
+                            project,
+                            view,
+                            selected,
+                            error: Some("no migration file selected".to_string()),
+                        },
+                        UiAction::None,
+                    ),
+                    Some(action) => match &view.db_history {
+                        DbHistoryState::Rows(_) | DbHistoryState::FreshTarget => (
+                            Screen::ProjectPreviewing { project, action },
+                            UiAction::None,
+                        ),
+                        DbHistoryState::Unavailable(reason) => {
+                            let error = Some(format!(
+                                "version actions unavailable: the database state is not \
+                                 readable ({reason})"
+                            ));
+                            (
+                                Screen::Project {
+                                    project,
+                                    view,
+                                    selected,
+                                    error,
+                                },
+                                UiAction::None,
+                            )
+                        }
+                    },
+                }
+            }
+            _ => (
+                Screen::Project {
+                    project,
+                    view,
+                    selected,
+                    error: None,
+                },
+                UiAction::None,
+            ),
+        },
+
+        // The event loop resolves the read-only preview; keys are
+        // ignored while it runs.
+        Screen::ProjectPreviewing { project, action } => (
+            Screen::ProjectPreviewing { project, action },
+            UiAction::None,
+        ),
+
+        // The plan review. Esc refreshes the project view read-only
+        // (zero database writes); only a confirmed `yes` releases the
+        // run, and never while the plan is blocked. After a
+        // changed-since refusal, Enter re-resolves the preview.
+        Screen::ProjectPreview {
+            project,
+            action,
+            preview,
+            mut typed,
+            mut error,
+            stale,
+        } => match key.code {
+            KeyCode::Esc => (Screen::ProjectOpening { project }, UiAction::None),
+            KeyCode::Backspace => {
+                typed.pop();
+                error = None;
+                (
+                    Screen::ProjectPreview {
+                        project,
+                        action,
+                        preview,
+                        typed,
+                        error,
+                        stale,
+                    },
+                    UiAction::None,
+                )
+            }
+            KeyCode::Char(c) => {
+                typed.push(c);
+                error = None;
+                (
+                    Screen::ProjectPreview {
+                        project,
+                        action,
+                        preview,
+                        typed,
+                        error,
+                        stale,
+                    },
+                    UiAction::None,
+                )
+            }
+            KeyCode::Enter => {
+                if stale.is_some() {
+                    // The confirmed plan went stale: re-resolve it
+                    // read-only instead of running anything.
+                    (
+                        Screen::ProjectPreviewing { project, action },
+                        UiAction::None,
+                    )
+                } else {
+                    match range_confirm(&preview, &typed) {
+                        RangeConfirm::Run => (
+                            Screen::ProjectRunning {
+                                project: project.clone(),
+                                action: action.clone(),
+                                preview: Box::new((*preview).clone()),
+                            },
+                            UiAction::RunRange((*preview).clone()),
+                        ),
+                        RangeConfirm::Blocked(reason) => {
+                            error = Some(reason);
+                            (
+                                Screen::ProjectPreview {
+                                    project,
+                                    action,
+                                    preview,
+                                    typed,
+                                    error,
+                                    stale,
+                                },
+                                UiAction::None,
+                            )
+                        }
+                    }
+                }
+            }
+            _ => (
+                Screen::ProjectPreview {
+                    project,
+                    action,
+                    preview,
+                    typed,
+                    error,
+                    stale,
+                },
+                UiAction::None,
+            ),
+        },
+
+        // Esc aborts the running range; the loop answers with a
+        // `RangeDone` event that moves to the result screen.
+        Screen::ProjectRunning {
+            project,
+            action,
+            preview,
+        } => match key.code {
+            KeyCode::Esc => (
+                Screen::ProjectRunning {
+                    project,
+                    action,
+                    preview,
+                },
+                UiAction::CancelLive,
+            ),
+            _ => (
+                Screen::ProjectRunning {
+                    project,
+                    action,
+                    preview,
+                },
+                UiAction::None,
+            ),
+        },
+
+        // Any key refreshes the project view (a read-only re-resolve).
+        Screen::ProjectResult { project, .. } => {
+            (Screen::ProjectOpening { project }, UiAction::None)
+        }
     }
 }
 
@@ -1417,6 +1991,7 @@ fn select_migration_action(selected: usize) -> (Screen, UiAction) {
         MigrationAction::History => open_form(FormKind::MigrateHistory),
         MigrationAction::Datasync => open_form(FormKind::Datasync),
         MigrationAction::ConvertCsv => open_form(FormKind::ConvertCsv),
+        MigrationAction::Project => open_form(FormKind::MigrateProject),
     }
 }
 
@@ -1569,7 +2144,8 @@ fn build_preview(kind: FormKind, values: &[FieldValue], base: &Path) -> Result<S
         | FormKind::MigrateLoad
         | FormKind::MigrateHistory
         | FormKind::Datasync
-        | FormKind::ConvertCsv => {
+        | FormKind::ConvertCsv
+        | FormKind::MigrateProject => {
             unreachable!("live and migration forms do not build an offline preview")
         }
     }
@@ -1622,9 +2198,10 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         output,
         db_name: optional(1),
         table_prefix: optional(2),
-        exclude_tables: parse_excludes(optional(3))?,
-        skip_data: flag(4),
-        emit_sql: flag(5),
+        include_objects: crate::table_filter::split_patterns(optional(3).as_deref().unwrap_or("")),
+        exclude_tables: parse_excludes(optional(4))?,
+        skip_data: flag(5),
+        emit_sql: flag(6),
         // The TUI form has no worker-count input yet; the default
         // worker limit applies (behavior stays sequential for now).
         jobs: crate::usecases::parallel::default_jobs(),
@@ -1639,6 +2216,10 @@ fn build_backup(values: &[FieldValue], base: &Path) -> Result<(Screen, UiAction)
         // (the CLI's `--db-snapshot` backs up from a snapshot).
         db_snapshot: false,
     };
+    // The same selection validation as the CLI (conflicting flags,
+    // invalid regex): the form shows the error instead of the run
+    // failing mid-way.
+    crate::usecases::live::backup_selector(&args).map_err(|e| e.to_string())?;
     Ok((
         Screen::BackupProgress { summary: None },
         UiAction::RunBackup(args),
@@ -1830,6 +2411,10 @@ fn build_migrate(
                     confirm_complete: flag(3),
                 }),
             ))
+        }
+        FormKind::MigrateProject => {
+            let project = resolve(&text(0)?);
+            Ok((Screen::ProjectOpening { project }, UiAction::None))
         }
         _ => unreachable!("non-migration forms never reach build_migrate"),
     }
@@ -2030,7 +2615,7 @@ mod tests {
 
     /// Open the Backup form (menu offset 6) and fill every field; both
     /// toggles are switched on.
-    fn backup_form(output: &str, db_name: &str, prefix: &str) -> UiState {
+    fn backup_form(output: &str, db_name: &str, prefix: &str, include: &str) -> UiState {
         let mut ui = UiState::new(Path::new(BASE));
         for _ in 0..6 {
             ui.handle(press(KeyCode::Down)); // onto "Backup"
@@ -2041,6 +2626,10 @@ mod tests {
         type_text(&mut ui, db_name);
         ui.handle(press(KeyCode::Tab));
         type_text(&mut ui, prefix);
+        ui.handle(press(KeyCode::Tab));
+        if !include.is_empty() {
+            type_text(&mut ui, include);
+        }
         ui.handle(press(KeyCode::Tab));
         type_text(&mut ui, r"dbo.Log*,re:_bk_\d{2,8}$");
         ui.handle(press(KeyCode::Tab));
@@ -2069,17 +2658,56 @@ mod tests {
 
     #[test]
     fn backup_form_starts_run_backup_with_the_collected_options() {
-        let mut ui = backup_form("out", "mydb", "dbo.A");
+        let mut ui = backup_form("out", "mydb", "dbo.A", "");
         let UiAction::RunBackup(args) = ui.handle(press(KeyCode::Enter)) else {
             panic!("expected RunBackup after confirm");
         };
         assert_eq!(args.output, PathBuf::from(r"C:\proj\out"));
         assert_eq!(args.db_name.as_deref(), Some("mydb"));
         assert_eq!(args.table_prefix.as_deref(), Some("dbo.A"));
+        assert!(args.include_objects.is_empty());
         assert_eq!(args.exclude_tables, vec!["dbo.Log*", r"re:_bk_\d{2,8}$"]);
         assert!(args.skip_data);
         assert!(args.emit_sql);
         assert!(matches!(ui.screen(), Screen::BackupProgress { .. }));
+    }
+
+    /// The include field parses comma-separated patterns with the CLI's
+    /// `split_patterns` semantics, and the form applies the CLI's
+    /// selection validation: prefix plus include is refused with the
+    /// same conflict error, an invalid regex never starts a run.
+    #[test]
+    fn tui_backup_form_include_field_parses_patterns() {
+        let mut ui = backup_form("out", "", "", r"dbo.Log*,re:^\d+");
+        let UiAction::RunBackup(args) = ui.handle(press(KeyCode::Enter)) else {
+            panic!("expected RunBackup after confirm");
+        };
+        assert_eq!(args.include_objects, vec!["dbo.Log*", r"re:^\d+"]);
+
+        // A prefix plus an include selection keeps the form open with the
+        // same conflict error the CLI reports before connecting.
+        let mut ui = backup_form("out", "", "dbo.", "dbo.Log*");
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        match ui.screen() {
+            Screen::Form {
+                error: Some(error), ..
+            } => {
+                assert!(error.contains("cannot be combined"), "{error}");
+            }
+            other => panic!("expected a form error, got {other:?}"),
+        }
+
+        // An invalid regex is reported before any run starts.
+        let mut ui = backup_form("out", "", "", r"re:(unclosed");
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        match ui.screen() {
+            Screen::Form {
+                error: Some(error), ..
+            } => {
+                assert!(error.contains("(unclosed"), "{error}");
+            }
+            other => panic!("expected a form error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2098,7 +2726,7 @@ mod tests {
 
     #[test]
     fn backup_progress_escape_cancels_and_the_result_says_cancelled() {
-        let mut ui = backup_form("out", "", "");
+        let mut ui = backup_form("out", "", "", "");
         assert!(matches!(
             ui.handle(press(KeyCode::Enter)),
             UiAction::RunBackup(_)
@@ -2126,7 +2754,7 @@ mod tests {
 
     #[test]
     fn backup_complete_result_carries_manifest_modes_and_warnings() {
-        let mut ui = backup_form("out", "", "");
+        let mut ui = backup_form("out", "", "", "");
         ui.handle(press(KeyCode::Enter)); // RunBackup
         let done = BackupOutcome::Complete(BackupSuccess {
             manifest_path: Some(PathBuf::from(r"C:\proj\out\manifest.toml")),
@@ -2289,7 +2917,7 @@ mod tests {
     #[test]
     fn failed_live_results_show_the_error() {
         // backup
-        let mut ui = backup_form("out", "", "");
+        let mut ui = backup_form("out", "", "", "");
         ui.handle(press(KeyCode::Enter)); // RunBackup
         ui.handle(UiEvent::BackupDone(BackupOutcome::Failed(
             "connection refused".to_string(),
@@ -2313,5 +2941,408 @@ mod tests {
             }
             other => panic!("expected a restore result, got {other:?}"),
         }
+    }
+    // -------------------------------------------------------------------
+    // project view and version actions (T7-P7B)
+    // -------------------------------------------------------------------
+
+    use crate::migration::plan::{
+        PlanBlock, PlanDirection, PlannedStep, VersionPlan, VersionTarget,
+    };
+    use crate::usecases::migrate::TrackerState;
+
+    #[test]
+    fn migration_menu_lists_exactly_the_required_entries() {
+        let labels: Vec<&str> = MIGRATION_ACTIONS.iter().map(|(_, label)| *label).collect();
+        assert_eq!(
+            labels,
+            [
+                "init",
+                "new",
+                "up",
+                "rollback",
+                "down",
+                "status",
+                "load",
+                "history",
+                "datasync",
+                "convert-csv",
+                "project",
+            ]
+        );
+    }
+
+    /// One file row of a project fixture.
+    fn file_row(version: &str, state: FileState) -> StatusRow {
+        StatusRow {
+            version: version.to_string(),
+            name: Some("add_gizmo".to_string()),
+            state,
+        }
+    }
+
+    /// One local generation-log record of a project fixture.
+    fn generation_record() -> GenerationRowView {
+        GenerationRowView {
+            run_id: "run-1".to_string(),
+            started_at: "2026-12-27T10:00:00Z".to_string(),
+            finished_at: "2026-12-27T10:00:01Z".to_string(),
+            version: "20261227_100000".to_string(),
+            slug: "add_gizmo".to_string(),
+            mode: "warn".to_string(),
+            outcome: "published".to_string(),
+            changes: 3,
+            failures: 0,
+            artifacts: vec!["migrations/20261227_100000_add_gizmo.sql".to_string()],
+        }
+    }
+
+    /// A project overview fixture with one generation record.
+    fn project_view(files: Vec<StatusRow>, db: DbHistoryState) -> ProjectView {
+        ProjectView {
+            files,
+            generation: vec![generation_record()],
+            db_history: db,
+            target_label: Some("srv,1433/demo".to_string()),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// One planned step of a preview fixture.
+    fn step(version: &str) -> PlannedStep {
+        PlannedStep {
+            version: version.to_string(),
+            name: "add_gizmo".to_string(),
+            checksum: "cafebabe".to_string(),
+            sql_path: PathBuf::from(BASE)
+                .join("migrations")
+                .join(format!("{version}_add_gizmo.sql")),
+        }
+    }
+
+    /// A resolved read-only preview fixture.
+    fn version_preview(label: &str, plan: Result<VersionPlan, Vec<PlanBlock>>) -> VersionPreview {
+        VersionPreview {
+            project: PathBuf::from(BASE),
+            target_label: label.to_string(),
+            plan,
+            tracker_state: TrackerState::Known,
+        }
+    }
+
+    /// An up plan over `versions`, ascending.
+    fn up_plan(versions: &[&str]) -> VersionPlan {
+        VersionPlan {
+            target: VersionTarget::Through(versions.last().copied().unwrap().to_string()),
+            direction: PlanDirection::Up,
+            steps: versions.iter().map(|v| step(v)).collect(),
+            applied_before: Vec::new(),
+        }
+    }
+
+    /// Drive the UI onto the project screen for `view`: main menu ->
+    /// Migrations -> `project` -> project form -> the loop's overview
+    /// event.
+    fn open_project(view: ProjectView) -> UiState {
+        let mut ui = UiState::new(Path::new(BASE));
+        for _ in 0..9 {
+            ui.handle(press(KeyCode::Down)); // onto "Migrations"
+        }
+        ui.handle(press(KeyCode::Enter));
+        for _ in 0..10 {
+            ui.handle(press(KeyCode::Down)); // onto "project"
+        }
+        ui.handle(press(KeyCode::Enter));
+        type_text(&mut ui, "proj");
+        ui.handle(press(KeyCode::Enter)); // -> the loop builds the overview
+        ui.handle(UiEvent::ProjectOpened(Ok(view)));
+        ui
+    }
+
+    #[test]
+    fn project_view_offline_shows_unknown_not_pending() {
+        let files = vec![
+            file_row("20261216_120000", FileState::Unknown),
+            file_row("20261217_120000", FileState::Unknown),
+        ];
+        let mut ui = open_project(project_view(
+            files,
+            DbHistoryState::Unavailable("no DATABASE_CONNECTION".to_string()),
+        ));
+        match ui.screen() {
+            Screen::Project { view, .. } => {
+                assert_eq!(view.files.len(), 2);
+                // Offline files are Unknown, never "all pending".
+                assert_eq!(view.files[0].state, FileState::Unknown);
+                assert_ne!(view.files[0].state, FileState::Pending);
+                assert_eq!(view.generation.len(), 1); // the log is still shown
+            }
+            other => panic!("expected the project screen, got {other:?}"),
+        }
+        // Version actions are disabled with the reason.
+        assert!(matches!(
+            ui.handle(press(KeyCode::Char('a'))),
+            UiAction::None
+        ));
+        match ui.screen() {
+            Screen::Project {
+                error: Some(error), ..
+            } => assert!(error.contains("version actions unavailable")),
+            other => panic!("expected the project screen with an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_view_fresh_target() {
+        let files = vec![file_row("20261216_120000", FileState::Pending)];
+        let mut ui = open_project(project_view(files, DbHistoryState::FreshTarget));
+        // A fresh target enables the version actions.
+        assert!(matches!(
+            ui.handle(press(KeyCode::Char('a'))),
+            UiAction::None
+        ));
+        match ui.screen() {
+            Screen::ProjectPreviewing { action, .. } => assert_eq!(
+                action,
+                &ProjectAction::ApplyThrough("20261216_120000".to_string())
+            ),
+            other => panic!("expected the previewing screen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_through_preview_lists_ascending_steps() {
+        let files = vec![
+            file_row("20261216_120000", FileState::Pending),
+            file_row("20261217_120000", FileState::Pending),
+        ];
+        let mut ui = open_project(project_view(files, DbHistoryState::FreshTarget));
+        ui.handle(press(KeyCode::Char('a'))); // apply through the selected (older) row
+        ui.handle(UiEvent::VersionPreviewed(Ok(version_preview(
+            "through 20261216_120000",
+            Ok(up_plan(&["20261216_120000", "20261217_120000"])),
+        ))));
+        match ui.screen() {
+            Screen::ProjectPreview { preview, .. } => {
+                assert_eq!(preview.target_label, "through 20261216_120000");
+                let plan = preview.plan.as_ref().expect("an Ok plan");
+                let versions: Vec<&str> = plan.steps.iter().map(|s| s.version.as_str()).collect();
+                assert_eq!(
+                    versions,
+                    ["20261216_120000", "20261217_120000"] // ascending
+                );
+            }
+            other => panic!("expected the plan review, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn revert_to_preview_keeps_selected() {
+        let files = vec![
+            file_row("20261216_120000", FileState::Applied),
+            file_row("20261217_120000", FileState::Applied),
+        ];
+        let mut ui = open_project(project_view(files, DbHistoryState::Rows(Vec::new())));
+        ui.handle(press(KeyCode::Down)); // onto the newer row
+        ui.handle(press(KeyCode::Char('r')));
+        match ui.screen() {
+            Screen::ProjectPreviewing { action, .. } => {
+                // The action targets the SELECTED row, not the first.
+                assert_eq!(
+                    action,
+                    &ProjectAction::RevertTo("20261217_120000".to_string())
+                );
+            }
+            other => panic!("expected the previewing screen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blocked_plan_cannot_be_confirmed() {
+        let files = vec![file_row("20261216_120000", FileState::Applied)];
+        let mut ui = open_project(project_view(files, DbHistoryState::Rows(Vec::new())));
+        ui.handle(press(KeyCode::Char('r')));
+        ui.handle(UiEvent::VersionPreviewed(Ok(version_preview(
+            "revert-to 20261216_120000",
+            Err(vec![PlanBlock::Irreversible("20261216_120000".to_string())]),
+        ))));
+        // Even a typed `yes` cannot confirm a blocked plan.
+        type_text(&mut ui, "yes");
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        match ui.screen() {
+            Screen::ProjectPreview {
+                error: Some(error), ..
+            } => assert!(error.contains("blocked")),
+            other => panic!("expected the blocked plan review, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_changed_since_preview_returns_to_preview() {
+        let files = vec![file_row("20261216_120000", FileState::Pending)];
+        let mut ui = open_project(project_view(files, DbHistoryState::FreshTarget));
+        ui.handle(press(KeyCode::Char('a')));
+        ui.handle(UiEvent::VersionPreviewed(Ok(version_preview(
+            "through 20261216_120000",
+            Ok(up_plan(&["20261216_120000"])),
+        ))));
+        type_text(&mut ui, "yes");
+        let UiAction::RunRange(preview) = ui.handle(press(KeyCode::Enter)) else {
+            panic!("expected RunRange after the confirmation");
+        };
+        assert_eq!(preview.target_label, "through 20261216_120000");
+        assert!(matches!(ui.screen(), Screen::ProjectRunning { .. }));
+        // The run refuses: the target changed since the preview.
+        ui.handle(UiEvent::RangeDone(RangeOutcome::Failed(
+            "target changed since preview: the confirmed plan for through \
+             20261216_120000 no longer matches the live files and tracker"
+                .to_string(),
+        )));
+        match ui.screen() {
+            Screen::ProjectPreview {
+                stale: Some(message),
+                typed,
+                ..
+            } => {
+                assert!(message.starts_with("target changed since preview"));
+                assert!(typed.is_empty()); // the confirmation input was reset
+            }
+            other => panic!("expected the plan review again, got {other:?}"),
+        }
+        // Enter re-resolves the stale preview instead of running.
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        assert!(matches!(
+            ui.screen(),
+            Screen::ProjectPreviewing {
+                action: ProjectAction::ApplyThrough(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn partial_failure_result_then_refresh() {
+        let files = vec![
+            file_row("20261216_120000", FileState::Applied),
+            file_row("20261217_120000", FileState::Applied),
+        ];
+        let mut ui = open_project(project_view(files, DbHistoryState::Rows(Vec::new())));
+        ui.handle(press(KeyCode::Char('R'))); // revert all
+        ui.handle(UiEvent::VersionPreviewed(Ok(version_preview(
+            "baseline",
+            Ok(VersionPlan {
+                target: VersionTarget::Baseline,
+                direction: PlanDirection::Down,
+                steps: vec![step("20261217_120000"), step("20261216_120000")],
+                applied_before: vec!["20261216_120000".to_string(), "20261217_120000".to_string()],
+            }),
+        ))));
+        type_text(&mut ui, "yes");
+        assert!(matches!(
+            ui.handle(press(KeyCode::Enter)),
+            UiAction::RunRange(_)
+        ));
+        ui.handle(UiEvent::RangeDone(RangeOutcome::Done(RangeReport {
+            committed: vec!["20261217_120000".to_string()],
+            failed: Some((
+                "20261216_120000".to_string(),
+                "data".to_string(),
+                "run-9".to_string(),
+            )),
+            remaining: Vec::new(),
+        })));
+        match ui.screen() {
+            Screen::ProjectResult { outcome, .. } => match outcome {
+                RangeOutcome::Done(report) => {
+                    assert_eq!(report.committed, ["20261217_120000".to_string()]);
+                    let (version, phase, run_id) = report.failed.as_ref().unwrap();
+                    assert_eq!(version, "20261216_120000");
+                    assert_eq!(phase, "data");
+                    assert_eq!(run_id, "run-9");
+                }
+                other => panic!("expected a done report, got {other:?}"),
+            },
+            other => panic!("expected the range result, got {other:?}"),
+        }
+        // Any key refreshes the project view read-only.
+        assert!(matches!(ui.handle(press(KeyCode::Enter)), UiAction::None));
+        match ui.screen() {
+            Screen::ProjectOpening { project } => {
+                assert_eq!(*project, PathBuf::from(BASE).join("proj"));
+            }
+            other => panic!("expected the opening screen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_result_shows_draft_paths() {
+        let mut ui = UiState::new(Path::new(BASE));
+        for _ in 0..9 {
+            ui.handle(press(KeyCode::Down)); // onto "Migrations"
+        }
+        ui.handle(press(KeyCode::Enter));
+        ui.handle(press(KeyCode::Down)); // onto "new"
+        ui.handle(press(KeyCode::Enter));
+        type_text(&mut ui, "proj");
+        ui.handle(press(KeyCode::Tab));
+        type_text(&mut ui, "add_gizmo");
+        let UiAction::RunMigrate(args) = ui.handle(press(KeyCode::Enter)) else {
+            panic!("expected RunMigrate from the new form");
+        };
+        assert!(matches!(args, MigrateArgs::New { .. }));
+        assert!(matches!(ui.screen(), Screen::MigrateProgress));
+        // The typed outcome reaches the result screen unchanged.
+        let draft = NewOutcome::Draft {
+            draft: PathBuf::from(r"C:\proj\proj\_drafts\20261227_100000_add_gizmo.draft.sql"),
+            report: PathBuf::from(r"C:\proj\proj\_diff\20261227_100000_add_gizmo.schema-diff.md"),
+            record: PathBuf::from(r"C:\proj\proj\_generation\run-1.json"),
+            failures: 2,
+        };
+        ui.handle(UiEvent::MigrateDone(MigrateOutcome::New(draft)));
+        match ui.screen() {
+            Screen::MigrateResult { outcome } => match outcome {
+                MigrateOutcome::New(NewOutcome::Draft {
+                    draft, failures, ..
+                }) => {
+                    assert_eq!(
+                        draft.file_name().and_then(|name| name.to_str()),
+                        Some("20261227_100000_add_gizmo.draft.sql")
+                    );
+                    assert_eq!(*failures, 2);
+                }
+                other => panic!("expected the new-draft result, got {other:?}"),
+            },
+            other => panic!("expected the migrate result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_cancel_performs_no_writes() {
+        // Control: a CONFIRMED run releases the range action exactly
+        // once (that action is the only would-be database write).
+        let files = vec![file_row("20261216_120000", FileState::Pending)];
+        let mut ui = open_project(project_view(files, DbHistoryState::FreshTarget));
+        ui.handle(press(KeyCode::Char('a')));
+        ui.handle(UiEvent::VersionPreviewed(Ok(version_preview(
+            "through 20261216_120000",
+            Ok(up_plan(&["20261216_120000"])),
+        ))));
+        type_text(&mut ui, "yes");
+        assert!(matches!(
+            ui.handle(press(KeyCode::Enter)),
+            UiAction::RunRange(_)
+        ));
+
+        // Cancelling at the preview never releases it: zero database
+        // writes, and the project view refreshes read-only.
+        let files = vec![file_row("20261216_120000", FileState::Pending)];
+        let mut ui = open_project(project_view(files, DbHistoryState::FreshTarget));
+        ui.handle(press(KeyCode::Char('a')));
+        ui.handle(UiEvent::VersionPreviewed(Ok(version_preview(
+            "through 20261216_120000",
+            Ok(up_plan(&["20261216_120000"])),
+        ))));
+        assert!(matches!(ui.handle(press(KeyCode::Esc)), UiAction::None));
+        assert!(matches!(ui.screen(), Screen::ProjectOpening { .. }));
     }
 }

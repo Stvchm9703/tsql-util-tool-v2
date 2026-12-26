@@ -19,10 +19,14 @@ use tsql_util_tool_v2::db::{
     DbRow, DbSession, DbValue, SqlServerConfig, SqlServerSession, connect_sqlserver,
 };
 use tsql_util_tool_v2::description::Engine;
+use tsql_util_tool_v2::migration::plan::VersionTarget;
 use tsql_util_tool_v2::migration::runner::acquire_applock;
 use tsql_util_tool_v2::migration::{
     MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta, RollbackKind, apply_down,
     apply_up, ensure_tracking_schema, read_migration, write_bundle,
+};
+use tsql_util_tool_v2::usecases::migrate::{
+    TrackerState, preview_to_version_with_session, run_to_version_with_session,
 };
 
 /// Connect one session from `TSQL_TEST_DATABASE_URL`.
@@ -269,6 +273,10 @@ fn live_config() -> MigrationConfig {
         }],
         soft_delete_defaults: None,
         default_author: "migrator".to_string(),
+        objects: Default::default(),
+        snapshots: Default::default(),
+        databases: Default::default(),
+        generation: Default::default(),
     }
 }
 
@@ -371,4 +379,116 @@ async fn migration_applies_refuses_rerun_and_rolls_back() {
     assert_eq!(row_text(&rows, 10, "RecordStatus").as_deref(), Some("A"));
     assert_eq!(row_text(&rows, 20, "Name").as_deref(), Some("beta"));
     assert_eq!(row_text(&rows, 20, "RecordStatus").as_deref(), Some("A"));
+}
+
+/// T7-P3C live contract: a preview on a fresh target creates nothing,
+/// a confirmed through-plan applies its steps one at a time, and a
+/// confirmed revert-to plan rolls the newest step back — each step
+/// through the real per-migration runner with the in-lock
+/// expected-next guard.
+#[tokio::test]
+async fn apply_through_then_revert_to() {
+    let mut s = session().await;
+    for sql in [
+        "IF OBJECT_ID('dbo.__migrations') IS NOT NULL DROP TABLE dbo.__migrations",
+        "IF OBJECT_ID('dbo.__migration_history') IS NOT NULL DROP TABLE dbo.__migration_history",
+        "IF OBJECT_ID('dbo.LiveRangeA') IS NOT NULL DROP TABLE dbo.LiveRangeA",
+        "IF OBJECT_ID('dbo.LiveRangeB') IS NOT NULL DROP TABLE dbo.LiveRangeB",
+    ] {
+        s.execute_batch(sql).await.expect("cleanup");
+    }
+
+    // A two-step schema project.
+    let root = std::env::temp_dir().join(format!("t7p3c-live-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("migrations")).unwrap();
+    fs::write(
+        root.join("migrate.toml"),
+        "tracking_schema = \"dbo\"\ntracking_table = \"__migrations\"\n\
+         history_table = \"__migration_history\"\ndefault_author = \"migrator\"\n\
+         [engine]\nkind = \"sqlserver\"\ndialect = \"tsql\"\ncompatibility_level = 140\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("migrations").join("20261226_010000_live_a.sql"),
+        "-- migrate:up\nCREATE TABLE dbo.LiveRangeA (Id INT NOT NULL);\n\n-- migrate:down\nDROP TABLE dbo.LiveRangeA;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("migrations").join("20261226_020000_live_b.sql"),
+        "-- migrate:up\nCREATE TABLE dbo.LiveRangeB (Id INT NOT NULL);\n\n-- migrate:down\nDROP TABLE dbo.LiveRangeB;\n",
+    )
+    .unwrap();
+
+    // Fresh target: the preview sees no tracker table, plans both steps
+    // and creates nothing.
+    let preview = preview_to_version_with_session(
+        &mut s,
+        &root,
+        VersionTarget::Through("20261226_020000".to_string()),
+    )
+    .await
+    .expect("preview");
+    assert_eq!(preview.tracker_state, TrackerState::FreshTarget);
+    assert_eq!(preview.plan.as_ref().expect("fresh plan").steps.len(), 2);
+
+    let report = run_to_version_with_session(&mut s, &preview)
+        .await
+        .expect("range run");
+    assert_eq!(
+        report.committed,
+        vec!["20261226_010000".to_string(), "20261226_020000".to_string()]
+    );
+    assert!(report.failed.is_none());
+    assert!(report.remaining.is_empty());
+    for table in ["dbo.LiveRangeA", "dbo.LiveRangeB"] {
+        let rows = s
+            .query(
+                "SELECT OBJECT_ID(@P1) AS id",
+                &[DbValue::Text(table.to_string())],
+            )
+            .await
+            .expect("probe");
+        assert!(
+            matches!(rows[0].get("id"), Some(DbValue::I64(_))),
+            "{table} missing after the through run"
+        );
+    }
+
+    // Revert to the first version: one step down, newest first.
+    let revert = preview_to_version_with_session(
+        &mut s,
+        &root,
+        VersionTarget::RevertTo("20261226_010000".to_string()),
+    )
+    .await
+    .expect("revert preview");
+    assert_eq!(revert.tracker_state, TrackerState::Known);
+    let down = run_to_version_with_session(&mut s, &revert)
+        .await
+        .expect("revert run");
+    assert_eq!(down.committed, vec!["20261226_020000".to_string()]);
+    assert!(down.failed.is_none());
+    assert!(down.remaining.is_empty());
+
+    // LiveRangeB is gone, LiveRangeA stays, the tracker holds the base.
+    let probe = s
+        .query(
+            "SELECT OBJECT_ID(@P1) AS id",
+            &[DbValue::Text("dbo.LiveRangeB".to_string())],
+        )
+        .await
+        .expect("probe");
+    assert!(
+        matches!(probe[0].get("id"), Some(DbValue::Null)),
+        "LiveRangeB still exists after the revert"
+    );
+    let tracker = s
+        .query("SELECT version FROM dbo.__migrations ORDER BY version", &[])
+        .await
+        .expect("tracker read");
+    assert_eq!(tracker.len(), 1);
+    assert!(
+        matches!(tracker[0].get("version"), Some(DbValue::Text(t)) if t == "20261226_010000")
+    );
 }

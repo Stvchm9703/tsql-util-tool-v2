@@ -37,10 +37,11 @@ use crate::migration::diagnostics;
 use crate::migration::history::{HistoryEvent, append_history, failure_history_event};
 use crate::migration::repository::legacy_up_checksum;
 use crate::migration::runner::{
-    AttemptReport, Counts, MigrationFailure, READ_BATCH_ROWS, RowLock, acquire_applock,
-    bundle_version, cell_value, ensure_applied, error_category, format_run_id, format_timestamp,
-    open_reader, read_manifest, sidecar_columns, sidecar_paths, split_statements, stage_rows,
-    truncate, unix_now, validate_name, verify_bundle, verify_rows_match,
+    AttemptReport, Counts, ExpectedNext, MigrationFailure, READ_BATCH_ROWS, RowLock,
+    acquire_applock, bundle_version, cell_value, ensure_applied, ensure_expected_next,
+    error_category, format_run_id, format_timestamp, open_reader, read_manifest, sidecar_columns,
+    sidecar_paths, split_statements, stage_rows, truncate, unix_now, validate_name, verify_bundle,
+    verify_rows_match,
 };
 
 /// Reversibility of this bundle's down, derived from the bundle contents
@@ -99,6 +100,15 @@ pub async fn apply_down(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
+    apply_down_checked(session, bundle, cfg, None).await
+}
+
+async fn apply_down_checked(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
     let (secs, nanos) = unix_now();
     let mut ctx = RunContext {
         run_id: format_run_id(secs, nanos),
@@ -114,7 +124,7 @@ pub async fn apply_down(
         Err(source) => return Err(failed(session, ctx, "preflight", source).await),
     }
 
-    match run_down(session, bundle, cfg, &mut ctx).await {
+    match run_down(session, bundle, cfg, &mut ctx, expected).await {
         Ok(()) => Ok(AttemptReport {
             run_id: ctx.run_id,
             version: ctx.version,
@@ -147,7 +157,31 @@ pub async fn apply_down_in_project(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
-    let failure = match apply_down(session, bundle, cfg).await {
+    apply_down_in_project_checked(project, session, bundle, cfg, None).await
+}
+
+/// [`apply_down_in_project`] with the in-lock `expected_next` guard of a
+/// confirmed range run (T7-P3C): once the application lock is held, the
+/// attempt refuses at `preflight` — rolled back, no DML — unless the
+/// planned step is still the greatest applied version.
+pub(crate) async fn apply_down_in_project_expected(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: &ExpectedNext,
+) -> Result<AttemptReport, MigrationFailure> {
+    apply_down_in_project_checked(project, session, bundle, cfg, Some(expected)).await
+}
+
+async fn apply_down_in_project_checked(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_down_checked(session, bundle, cfg, expected).await {
         Ok(report) => return Ok(report),
         Err(failure) => failure,
     };
@@ -170,6 +204,7 @@ async fn run_down(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
     ctx: &mut RunContext,
+    expected: Option<&ExpectedNext>,
 ) -> Result<(), (String, ToolError)> {
     // ---- preflight (no writes; irreversible bundles are refused here) ----
     let plan = preflight_down(session, bundle, cfg, &ctx.version)
@@ -185,6 +220,17 @@ async fn run_down(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock expected-next guard (T7-P3C): a confirmed range run
+    //      refuses unless its step is still the greatest applied
+    //      version — another runner that moved the tracker while this
+    //      one waited is refused before any restore or soft-delete
+    //      DML. Preflight refusal, no DML. ----
+    if let Some(expected) = expected {
+        ensure_expected_next(session, cfg, expected)
+            .await
+            .map_err(|source| ("preflight".to_string(), source))?;
+    }
 
     // ---- in-lock re-check (no writes yet): every row the up migration
     //      wrote must still hold the bundle's upsert image, so a restore
@@ -212,6 +258,17 @@ async fn run_down(
                 ),
             ));
         };
+        session
+            .execute_batch(
+                // A #stage_before left on this session by an earlier
+                // attempt (session temp tables outlive the transaction
+                // rollback) would fail the CREATE TABLE below; drop it
+                // first (T6 gate).
+                "IF OBJECT_ID('tempdb..#stage_before') IS NOT NULL \
+                 DROP TABLE #stage_before;",
+            )
+            .await
+            .map_err(|source| ("stage".to_string(), source))?;
         session
             .execute_batch(ddl)
             .await

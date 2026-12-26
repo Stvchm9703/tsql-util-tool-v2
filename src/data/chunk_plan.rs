@@ -128,12 +128,12 @@ mod tests {
 
     #[test]
     fn paths_and_totals() {
-        assert_eq!(chunk_rel_path("data/dbo.t", 3), "data/dbo.t.part00003.parquet");
-        assert_eq!(single_rel_path("data/dbo.t"), "data/dbo.t.parquet");
-        let plan = ChunkPlan::new(
-            10,
-            vec![("dbo.a".into(), Some(25)), ("dbo.b".into(), None)],
+        assert_eq!(
+            chunk_rel_path("data/dbo.t", 3),
+            "data/dbo.t.part00003.parquet"
         );
+        assert_eq!(single_rel_path("data/dbo.t"), "data/dbo.t.parquet");
+        let plan = ChunkPlan::new(10, vec![("dbo.a".into(), Some(25)), ("dbo.b".into(), None)]);
         assert_eq!(plan.total_rows(), 25);
         assert_eq!(plan.total_chunks(), 3);
         assert!(!plan.fully_estimated());

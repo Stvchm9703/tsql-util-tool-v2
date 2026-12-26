@@ -24,28 +24,33 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::data::bundle::{BundleManifest, BundleRole};
 use crate::data::{SnapshotManifest, SnapshotMode};
-use crate::db::SqlServerConfig;
+use crate::db::{DbSession as _, DbValue, SqlServerConfig};
 use crate::description::{DESCRIPTION_SCHEMA_VERSION, read_description};
 use crate::error::ToolError;
+use crate::migration::authoring::log::read_generation_log;
 use crate::migration::diagnostics::DIAGNOSTICS_DIR;
 use crate::migration::file::parse_migration_filename;
-use crate::migration::repository::{AppliedMigration, read_applied, read_history};
+use crate::migration::plan::VersionTarget;
+use crate::migration::repository::{AppliedMigration, HistoryRow, read_applied, read_history};
 use crate::migration::{
     MigrationBundle, MigrationConfig, MigrationKind, MigrationState, RollbackKind, compute_status,
     discover_migrations, ensure_tracking_schema, read_migration_config,
 };
+use crate::object_selector::{ObjectSelector, select_description_set};
 use crate::restore::{RestoreOptions, RestoreReport};
 use crate::sql::format::format_sql_or_original;
 use crate::usecases::live::{self, BackupArgs, connection_configured, session_from_env};
 use crate::usecases::migrate::{
-    ConvertCsvArgs, DatasyncArgs, DownArgs, InitArgs, LoadArgs, NewArgs, UpArgs, run_convert_csv,
-    run_datasync, run_down, run_init, run_load, run_new, run_up,
+    ConvertCsvArgs, DatasyncArgs, DownArgs, InitArgs, LoadArgs, NewArgs, RangeReport, UpArgs,
+    VersionPreview, preview_to_version, project_target_session, run_convert_csv, run_datasync,
+    run_down, run_init, run_load, run_new, run_to_version, run_up,
 };
 use crate::usecases::offline;
 use crate::usecases::parallel::default_jobs;
 use state::{
-    BackupOutcome, BackupSuccess, ConnectionSummary, HistoryRowView, HistoryView, MigrateArgs,
-    MigrateOutcome, MigrationPreview, MigrationPreviewEntry, OfflineCommand, RestoreArgs,
+    BackupOutcome, BackupSuccess, ConnectionSummary, DbHistoryState, FileState, GenerationRowView,
+    HistoryRowView, HistoryView, MigrateArgs, MigrateOutcome, MigrationPreview,
+    MigrationPreviewEntry, OfflineCommand, ProjectAction, ProjectView, RangeOutcome, RestoreArgs,
     RestoreOutcome, StatusRow, StatusView, UiAction, UiEvent, UiState,
 };
 use tokio::task::JoinHandle;
@@ -113,6 +118,26 @@ async fn event_loop(
             continue; // redraw the confirm (or result) screen before keys
         }
 
+        // A project overview is waiting to be built. Strictly
+        // read-only: the tracking tables are probed, never created, so
+        // opening a project performs zero database writes.
+        if let Some(project) = ui.take_pending_project() {
+            let event = project_view(&project)
+                .await
+                .map_err(|error| error.to_string());
+            ui.handle(UiEvent::ProjectOpened(event));
+            continue; // redraw the project screen before keys
+        }
+
+        // A project action is waiting for its read-only version
+        // preview (`preview_to_version`: no writes, no schema
+        // creation).
+        if let Some((project, action)) = ui.take_pending_version_preview() {
+            let event = resolve_version_preview(&project, &action).await;
+            ui.handle(UiEvent::VersionPreviewed(event));
+            continue; // redraw the plan review before keys
+        }
+
         // Resolve the display-only connection summary before reading any
         // key, so the confirm screen is only ever answered after the
         // target server/database is shown. Parse only: this never opens a
@@ -160,6 +185,9 @@ async fn event_loop(
             }
             UiAction::RunMigrate(args) => {
                 running = Some(LiveTask::spawn_migrate(args));
+            }
+            UiAction::RunRange(preview) => {
+                running = Some(LiveTask::spawn_range(preview));
             }
             UiAction::CancelLive => {
                 if let Some(task) = running.take() {
@@ -253,6 +281,9 @@ enum LiveTask {
         output: PathBuf,
         skip_data: bool,
         emit_sql: bool,
+        /// The run's selection, for the result screen's warnings about
+        /// prerequisites outside an explicit selection.
+        selector: ObjectSelector,
     },
     Restore {
         handle: JoinHandle<()>,
@@ -263,6 +294,12 @@ enum LiveTask {
         handle: JoinHandle<()>,
         rx: Receiver<Result<MigrateOutcome, ToolError>>,
     },
+    /// A confirmed version-range run executed by
+    /// `usecases::migrate::run_to_version`.
+    Range {
+        handle: JoinHandle<()>,
+        rx: Receiver<Result<RangeReport, ToolError>>,
+    },
 }
 
 impl LiveTask {
@@ -270,6 +307,9 @@ impl LiveTask {
         let output = args.output.clone();
         let skip_data = args.skip_data;
         let emit_sql = args.emit_sql;
+        // The form already validated the selection with the same helper;
+        // the fallback only guards a programmatic spawn.
+        let selector = live::backup_selector(&args).unwrap_or_else(|_| ObjectSelector::all());
         let (tx, rx) = mpsc::channel();
         // The use case prints its own summary lines; the TUI shows the
         // returned manifest on the result screen.
@@ -282,6 +322,7 @@ impl LiveTask {
             output,
             skip_data,
             emit_sql,
+            selector,
         }
     }
 
@@ -318,11 +359,20 @@ impl LiveTask {
         LiveTask::Migrate { handle, rx }
     }
 
+    fn spawn_range(preview: VersionPreview) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = tokio::spawn(async move {
+            let _ = tx.send(run_to_version(&preview).await);
+        });
+        LiveTask::Range { handle, rx }
+    }
+
     fn abort(&self) {
         match self {
             LiveTask::Backup { handle, .. }
             | LiveTask::Restore { handle, .. }
-            | LiveTask::Migrate { handle, .. } => handle.abort(),
+            | LiveTask::Migrate { handle, .. }
+            | LiveTask::Range { handle, .. } => handle.abort(),
         }
     }
 
@@ -334,9 +384,12 @@ impl LiveTask {
                 output,
                 skip_data,
                 emit_sql,
+                selector,
                 ..
             } => rx.try_recv().ok().map(|result| {
-                UiEvent::BackupDone(backup_outcome(result, output, *skip_data, *emit_sql))
+                UiEvent::BackupDone(backup_outcome(
+                    result, output, *skip_data, *emit_sql, selector,
+                ))
             }),
             LiveTask::Restore { rx, .. } => rx
                 .try_recv()
@@ -346,6 +399,10 @@ impl LiveTask {
                 .try_recv()
                 .ok()
                 .map(|result| UiEvent::MigrateDone(migrate_outcome(result))),
+            LiveTask::Range { rx, .. } => rx
+                .try_recv()
+                .ok()
+                .map(|result| UiEvent::RangeDone(range_outcome(result))),
         }
     }
 
@@ -363,10 +420,11 @@ impl LiveTask {
                 output,
                 skip_data,
                 emit_sql,
+                selector,
             } => {
                 handle.abort();
                 let outcome = match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(result) => backup_outcome(result, &output, skip_data, emit_sql),
+                    Ok(result) => backup_outcome(result, &output, skip_data, emit_sql, &selector),
                     Err(_) => BackupOutcome::Cancelled,
                 };
                 UiEvent::BackupDone(outcome)
@@ -389,6 +447,17 @@ impl LiveTask {
                 };
                 UiEvent::MigrateDone(outcome)
             }
+            LiveTask::Range { handle, rx } => {
+                handle.abort();
+                // Honest cancel, like the other live tasks: a result
+                // that landed before the abort took effect is
+                // reported as-is; only silence counts as cancelled.
+                let outcome = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(result) => range_outcome(result),
+                    Err(_) => RangeOutcome::Cancelled,
+                };
+                UiEvent::RangeDone(outcome)
+            }
         }
     }
 }
@@ -399,6 +468,7 @@ fn backup_outcome(
     output: &Path,
     skip_data: bool,
     emit_sql: bool,
+    selector: &ObjectSelector,
 ) -> BackupOutcome {
     match result {
         Ok(manifest) => BackupOutcome::Complete(BackupSuccess {
@@ -408,14 +478,44 @@ fn backup_outcome(
                 .iter()
                 .map(|t| (t.table.clone(), mode_label(&t.mode), t.row_count))
                 .collect(),
-            warnings: if emit_sql {
-                formatter_fallback_warnings(output).unwrap_or_default()
-            } else {
-                Vec::new()
-            },
+            warnings: backup_warnings(output, emit_sql, selector),
         }),
         Err(error) => BackupOutcome::Failed(error.to_string()),
     }
+}
+
+/// The warnings of a finished backup run: prerequisites outside an
+/// explicit selection — recomputed from the published tree, the same
+/// report the run itself printed through its progress warnings — plus
+/// the formatter fallbacks when SQL sidecars were written.
+fn backup_warnings(output: &Path, emit_sql: bool, selector: &ObjectSelector) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let (include, exclude) = selector.patterns();
+    if !include.is_empty() || !exclude.is_empty() {
+        warnings.extend(missing_prerequisite_warnings(output, selector));
+    }
+    if emit_sql {
+        warnings.extend(formatter_fallback_warnings(output).unwrap_or_default());
+    }
+    warnings
+}
+
+/// Prerequisites of the selection the published tree does not cover,
+/// derived with the run's own `select_description_set` report.
+fn missing_prerequisite_warnings(output: &Path, selector: &ObjectSelector) -> Vec<String> {
+    let Ok(set) = read_description(output) else {
+        return Vec::new();
+    };
+    select_description_set(&set, selector)
+        .missing_prerequisites
+        .iter()
+        .map(|m| {
+            format!(
+                "{} requires {} (outside the selection)",
+                m.object, m.requires
+            )
+        })
+        .collect()
 }
 
 /// Translate a finished restore result into the result-screen outcome.
@@ -434,6 +534,15 @@ fn migrate_outcome(result: Result<MigrateOutcome, ToolError>) -> MigrateOutcome 
     match result {
         Ok(outcome) => outcome,
         Err(error) => MigrateOutcome::Failed(error.to_string()),
+    }
+}
+
+/// Translate a finished version-range run into the result-screen
+/// outcome.
+fn range_outcome(result: Result<RangeReport, ToolError>) -> RangeOutcome {
+    match result {
+        Ok(report) => RangeOutcome::Done(report),
+        Err(error) => RangeOutcome::Failed(error.to_string()),
     }
 }
 
@@ -468,12 +577,10 @@ async fn run_migrate(args: MigrateArgs) -> Result<MigrateOutcome, ToolError> {
             author,
             from_source,
             from_target,
+            // The TUI form has no blank toggle yet (T7-P7B owns the UI).
+            blank: false,
         })
-        .map(|()| {
-            MigrateOutcome::Done(
-                "created the migration file; author the down section by hand".into(),
-            )
-        }),
+        .map(MigrateOutcome::New),
         MigrateArgs::Up {
             project,
             continue_on_error,
@@ -568,7 +675,7 @@ async fn resolve_migrate_preview_inner(args: MigrateArgs) -> Result<MigrationPre
     }
     let cfg = read_migration_config(&project)?;
     let files = discover_migrations(&project.join(&cfg.migrations_dir))?;
-    let (applied, tracker_note) = tracker_rows(&cfg).await;
+    let (applied, tracker_note) = tracker_rows(&project, &cfg).await;
     let mut warnings = tracker_note.into_iter().collect::<Vec<_>>();
 
     let entries = match &args {
@@ -636,36 +743,65 @@ async fn resolve_migrate_preview_inner(args: MigrateArgs) -> Result<MigrationPre
 /// Read the applied tracker rows WITHOUT creating anything: a missing
 /// tracking table (or no configured database) is a preview warning, not
 /// an error — the confirmed run creates the table exactly like the CLI.
-async fn tracker_rows(cfg: &MigrationConfig) -> (Vec<AppliedMigration>, Option<String>) {
-    if !connection_configured() {
-        return (
-            Vec::new(),
-            Some(
-                "no DATABASE_CONNECTION; tracker state unavailable (the confirmed run \
-                 needs it)"
-                    .to_string(),
-            ),
-        );
-    }
-    match session_from_env(None).await {
-        Ok((mut session, _)) => match read_applied(&mut session, cfg).await {
-            Ok(rows) => (rows, None),
-            Err(_) => (
-                Vec::new(),
-                Some(
-                    "tracker table not present yet; it will be created by the confirmed \
-                     run"
-                    .to_string(),
+/// A configured `[database.target]` is honored with no fallback; its
+/// failures are preview warnings, never credentials.
+async fn tracker_rows(
+    project: &Path,
+    cfg: &MigrationConfig,
+) -> (Vec<AppliedMigration>, Option<String>) {
+    match cfg.databases.target.as_deref() {
+        Some(_) => match project_target_session(project, cfg).await {
+            Ok((mut session, _)) => match read_applied(&mut session, cfg).await {
+                Ok(rows) => (rows, None),
+                Err(_) => (
+                    Vec::new(),
+                    Some(
+                        "tracker table not present yet; it will be created by the confirmed \
+                         run"
+                        .to_string(),
+                    ),
                 ),
+            },
+            Err(error) => (
+                Vec::new(),
+                Some(format!(
+                    "tracker state unavailable: {error}; the confirmed run will fail if \
+                     the database is unreachable"
+                )),
             ),
         },
-        Err(error) => (
-            Vec::new(),
-            Some(format!(
-                "tracker state unavailable: {error}; the confirmed run will fail if \
-                 the database is unreachable"
-            )),
-        ),
+        None => {
+            if !connection_configured() {
+                return (
+                    Vec::new(),
+                    Some(
+                        "no DATABASE_CONNECTION; tracker state unavailable (the confirmed \
+                         run needs it)"
+                            .to_string(),
+                    ),
+                );
+            }
+            match session_from_env(None).await {
+                Ok((mut session, _)) => match read_applied(&mut session, cfg).await {
+                    Ok(rows) => (rows, None),
+                    Err(_) => (
+                        Vec::new(),
+                        Some(
+                            "tracker table not present yet; it will be created by the \
+                             confirmed run"
+                                .to_string(),
+                        ),
+                    ),
+                },
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!(
+                        "tracker state unavailable: {error}; the confirmed run will fail \
+                         if the database is unreachable"
+                    )),
+                ),
+            }
+        }
     }
 }
 
@@ -779,19 +915,25 @@ fn bundle_counts(bundle: &MigrationBundle, direction: PreviewDirection) -> Optio
 async fn status_view(project: &Path) -> Result<StatusView, ToolError> {
     let cfg = read_migration_config(project)?;
     let files = discover_migrations(&project.join(&cfg.migrations_dir))?;
-    let (applied, note) = if connection_configured() {
-        let (mut session, _) = session_from_env(None).await?;
-        ensure_tracking_schema(&mut session, &cfg).await?;
-        (read_applied(&mut session, &cfg).await?, None)
-    } else {
-        (
+    let (applied, note) = match cfg.databases.target.as_deref() {
+        Some(_) => {
+            let (mut session, _) = project_target_session(project, &cfg).await?;
+            ensure_tracking_schema(&mut session, &cfg).await?;
+            (read_applied(&mut session, &cfg).await?, None)
+        }
+        None if !connection_configured() => (
             Vec::new(),
             Some(
                 "no DATABASE_CONNECTION; listing migration files without tracker \
                  state"
                     .to_string(),
             ),
-        )
+        ),
+        None => {
+            let (mut session, _) = session_from_env(None).await?;
+            ensure_tracking_schema(&mut session, &cfg).await?;
+            (read_applied(&mut session, &cfg).await?, None)
+        }
     };
     let statuses = compute_status(&files, &applied);
     let mut rows = Vec::new();
@@ -809,7 +951,7 @@ async fn status_view(project: &Path) -> Result<StatusView, ToolError> {
         rows.push(StatusRow {
             version: status.version,
             name: status.name,
-            state: status.state,
+            state: status.state.into(),
         });
     }
     Ok(StatusView {
@@ -828,32 +970,13 @@ async fn status_view(project: &Path) -> Result<StatusView, ToolError> {
 /// its history insert stays visible locally.
 async fn history_view(project: &Path) -> Result<HistoryView, ToolError> {
     let cfg = read_migration_config(project)?;
-    let (mut session, _) = session_from_env(None).await?;
+    let (mut session, _) = project_target_session(project, &cfg).await?;
     ensure_tracking_schema(&mut session, &cfg).await?;
     let rows = read_history(&mut session, &cfg).await?;
+    let mut view = HistoryView::default();
+    view.rows = history_row_views(project, &rows);
 
     let diagnostics_dir = project.join(DIAGNOSTICS_DIR);
-    let mut view = HistoryView::default();
-    for row in &rows {
-        let diagnostic = (row.outcome == "failed")
-            .then(|| {
-                let path = diagnostics_dir.join(format!("{}.json", row.run_id));
-                path.exists().then(|| path.display().to_string())
-            })
-            .flatten();
-        view.rows.push(HistoryRowView {
-            run_id: row.run_id.clone(),
-            version: row.version.clone(),
-            direction: row.direction.clone(),
-            outcome: row.outcome.clone(),
-            author: row.author.clone(),
-            finished_at: row.finished_at.clone(),
-            inserted: row.inserted,
-            updated: row.updated,
-            soft_deleted: row.soft_deleted,
-            diagnostic,
-        });
-    }
     if let Ok(entries) = std::fs::read_dir(&diagnostics_dir) {
         for entry in entries.flatten() {
             if let Some(run_id) = entry
@@ -869,6 +992,213 @@ async fn history_view(project: &Path) -> Result<HistoryView, ToolError> {
     }
     view.local_only.sort();
     Ok(view)
+}
+
+// ---------------------------------------------------------------------------
+// project view (T7-P7B)
+// ---------------------------------------------------------------------------
+
+/// The `HistoryRowView` mapping shared by the history screen and the
+/// project overview's DB pane: one view row per DB row, plus the
+/// local diagnostic file of every failed run that has one.
+fn history_row_views(project: &Path, rows: &[HistoryRow]) -> Vec<HistoryRowView> {
+    let diagnostics_dir = project.join(DIAGNOSTICS_DIR);
+    rows.iter()
+        .map(|row| {
+            let diagnostic = (row.outcome == "failed")
+                .then(|| {
+                    let path = diagnostics_dir.join(format!("{}.json", row.run_id));
+                    path.exists().then(|| path.display().to_string())
+                })
+                .flatten();
+            HistoryRowView {
+                run_id: row.run_id.clone(),
+                version: row.version.clone(),
+                direction: row.direction.clone(),
+                outcome: row.outcome.clone(),
+                author: row.author.clone(),
+                finished_at: row.finished_at.clone(),
+                inserted: row.inserted,
+                updated: row.updated,
+                soft_deleted: row.soft_deleted,
+                diagnostic,
+            }
+        })
+        .collect()
+}
+
+/// Build the read-only project overview: files with lifecycle state,
+/// the local generation log and the DB execution history. STRICTLY
+/// read-only: the tracking tables are probed with `OBJECT_ID`, never
+/// created (a reachable target without them is a fresh target), so
+/// opening a project performs zero database writes - and an
+/// unreachable target never reads as "all pending" (every file stays
+/// `Unknown`).
+async fn project_view(project: &Path) -> Result<ProjectView, ToolError> {
+    let cfg = read_migration_config(project)?;
+    let files = discover_migrations(&project.join(&cfg.migrations_dir))?;
+    let (records, unreadable) = read_generation_log(project);
+    let generation = records
+        .iter()
+        .map(|rec| GenerationRowView {
+            run_id: rec.run_id.clone(),
+            started_at: rec.started_at.clone(),
+            finished_at: rec.finished_at.clone(),
+            version: rec.version.clone(),
+            slug: rec.slug.clone(),
+            mode: rec.mode.clone(),
+            outcome: rec.outcome.clone(),
+            changes: rec.changes,
+            failures: rec.failures,
+            artifacts: rec.artifacts.clone(),
+        })
+        .collect();
+    let warnings: Vec<String> = unreadable
+        .iter()
+        .map(|name| format!("unreadable generation record: {name}"))
+        .collect();
+
+    // The DB pane, read-only: probe first (never ensure), so a fresh
+    // target stays fresh and an unreachable one reports the reason.
+    let (mut session, label) = match project_target_session(project, &cfg).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            return Ok(offline_project_view(
+                &files,
+                generation,
+                warnings,
+                None,
+                error.to_string(),
+            ));
+        }
+    };
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    let exists = match session
+        .query(
+            "SELECT OBJECT_ID(@P1) AS tracker_id",
+            &[DbValue::Text(tracking)],
+        )
+        .await
+    {
+        Ok(rows) => rows
+            .first()
+            .and_then(|row| row.get("tracker_id"))
+            .is_some_and(|value| !matches!(value, DbValue::Null)),
+        Err(error) => {
+            return Ok(offline_project_view(
+                &files,
+                generation,
+                warnings,
+                Some(label),
+                error.to_string(),
+            ));
+        }
+    };
+    if !exists {
+        // Fresh target: reachable, nothing applied - every discovered
+        // file is legitimately pending.
+        return Ok(ProjectView {
+            files: tracked_rows(&files, &[]),
+            generation,
+            db_history: DbHistoryState::FreshTarget,
+            target_label: Some(label),
+            warnings,
+        });
+    }
+    match read_applied(&mut session, &cfg).await {
+        Ok(applied) => {
+            let files = tracked_rows(&files, &applied);
+            let db_history = match read_history(&mut session, &cfg).await {
+                Ok(rows) => DbHistoryState::Rows(history_row_views(project, &rows)),
+                Err(error) => DbHistoryState::Unavailable(error.to_string()),
+            };
+            Ok(ProjectView {
+                files,
+                generation,
+                db_history,
+                target_label: Some(label),
+                warnings,
+            })
+        }
+        Err(error) => Ok(offline_project_view(
+            &files,
+            generation,
+            warnings,
+            Some(label),
+            error.to_string(),
+        )),
+    }
+}
+
+/// The project view of a target whose DB state could not be read:
+/// every file `Unknown` (never pending), the DB pane unavailable with
+/// the reason.
+fn offline_project_view(
+    files: &[MigrationBundle],
+    generation: Vec<GenerationRowView>,
+    warnings: Vec<String>,
+    target_label: Option<String>,
+    reason: String,
+) -> ProjectView {
+    ProjectView {
+        files: file_rows(files, FileState::Unknown),
+        generation,
+        db_history: DbHistoryState::Unavailable(reason),
+        target_label,
+        warnings,
+    }
+}
+
+/// Status rows from `compute_status`, mapped onto the TUI's
+/// `FileState`.
+fn tracked_rows(files: &[MigrationBundle], applied: &[AppliedMigration]) -> Vec<StatusRow> {
+    compute_status(files, applied)
+        .into_iter()
+        .map(|status| StatusRow {
+            version: status.version,
+            name: status.name,
+            state: status.state.into(),
+        })
+        .collect()
+}
+
+/// File rows with one fixed state: every file `Unknown` while the
+/// tracker cannot be read (an offline target must never read as "all
+/// pending").
+fn file_rows(files: &[MigrationBundle], state: FileState) -> Vec<StatusRow> {
+    files
+        .iter()
+        .filter_map(|bundle| {
+            bundle
+                .sql_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(parse_migration_filename)
+                .map(|(version, slug)| StatusRow {
+                    version,
+                    name: Some(slug),
+                    state,
+                })
+        })
+        .collect()
+}
+
+/// Resolve the read-only version preview of one project action: the
+/// same `preview_to_version` the CLI uses (the tracker is probed
+/// read-only; no writes, no schema creation). `RevertAll` plans the
+/// baseline target.
+async fn resolve_version_preview(
+    project: &Path,
+    action: &ProjectAction,
+) -> Result<VersionPreview, String> {
+    let target = match action {
+        ProjectAction::ApplyThrough(version) => VersionTarget::Through(version.clone()),
+        ProjectAction::RevertTo(version) => VersionTarget::RevertTo(version.clone()),
+        ProjectAction::RevertAll => VersionTarget::Baseline,
+    };
+    preview_to_version(project, target)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// The formatter fallback warnings `run_backup` prints to stderr: the

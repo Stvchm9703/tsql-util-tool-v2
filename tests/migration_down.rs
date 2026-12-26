@@ -17,9 +17,13 @@ use tsql_util_tool_v2::data::snapshot::{TypedRow, TypedValue};
 use tsql_util_tool_v2::db::{DbRow, DbSession, DbValue};
 use tsql_util_tool_v2::description::Engine;
 use tsql_util_tool_v2::error::ToolError;
+use tsql_util_tool_v2::migration::plan::VersionTarget;
 use tsql_util_tool_v2::migration::{
     AttemptReport, Counts, MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta,
-    RollbackKind, apply_down, apply_up, read_migration, write_bundle,
+    RollbackKind, apply_down, apply_up, discover_migrations, read_migration, write_bundle,
+};
+use tsql_util_tool_v2::usecases::migrate::{
+    TrackerState, preview_to_version_with_session, run_to_version_with_session,
 };
 
 type RowMap = BTreeMap<String, DbValue>;
@@ -56,6 +60,9 @@ struct DbModel {
     history: Vec<HistoryLite>,
     /// Session temp stage tables.
     stage: BTreeMap<String, Vec<RowMap>>,
+    /// Checksum recorded per applied version (the read side of
+    /// `read_applied`).
+    tracker_checksums: BTreeMap<String, String>,
 }
 
 struct FakeSession {
@@ -75,6 +82,13 @@ struct FakeSession {
     pending: Option<DbModel>,
     /// Table currently in IDENTITY_INSERT ON state.
     identity_insert: Option<String>,
+    /// Tracker table existence for the read-only preview probe (T7-P3C):
+    /// `Some(id)` = the tracker exists, `None` = fresh target.
+    tracker_object_id: Option<i64>,
+    /// When set (T7-P3C), a racing actor's second row appears in the
+    /// tracker once `trigger` is applied: models a tracker that changes
+    /// between the steps of a confirmed range run.
+    tracker_race: Option<(String, String)>,
 }
 
 impl FakeSession {
@@ -86,6 +100,8 @@ impl FakeSession {
             committed: model,
             pending: None,
             identity_insert: None,
+            tracker_object_id: None,
+            tracker_race: None,
         }
     }
 
@@ -300,8 +316,11 @@ impl DbSession for FakeSession {
         }
 
         if sql.starts_with("INSERT INTO dbo.__migrations") {
-            // record_applied: (version, name, applied_at, checksum, checksum_kind).
-            self.active_model().applied.push(text_of(&params[0]));
+            // record_applied: bound (version, name, checksum, checksum_kind).
+            let model = self.active_model();
+            let version = text_of(&params[0]);
+            model.applied.push(version.clone());
+            model.tracker_checksums.insert(version, text_of(&params[2]));
             return Ok(1);
         }
 
@@ -486,6 +505,26 @@ impl DbSession for FakeSession {
             return Err(ToolError::Db(format!("fake: unhandled update: {sql}")));
         }
 
+        if upper.starts_with("IF OBJECT_ID('tempdb..#stage_before')") {
+            // The down stage guard (T6 gate): a leftover staging table
+            // from an earlier attempt is dropped before the stage DDL.
+            self.active_model().stage.remove("#stage_before");
+            return Ok(0);
+        }
+
+        if upper.starts_with("IF ") {
+            // The schema runner's transaction boundary guard and the
+            // idempotent tracking-schema DDL guards (T7-P3C range runs
+            // call ensure_tracking_schema): nothing to model.
+            return Ok(0);
+        }
+
+        if upper.starts_with("CREATE TABLE ") || upper.starts_with("DROP TABLE ") {
+            // Plain DDL of a schema-migration script (staging tables are
+            // handled above); nothing to model.
+            return Ok(0);
+        }
+
         Err(ToolError::Db(format!("fake: unhandled statement: {sql}")))
     }
 
@@ -526,6 +565,72 @@ impl DbSession for FakeSession {
                 })
                 .collect();
             return Ok(rows);
+        }
+
+        if sql.starts_with("SELECT OBJECT_ID(@P1) AS tracker_id") {
+            // Read-only preview probe (T7-P3C): does the tracker exist?
+            return Ok(vec![DbRow {
+                columns: vec!["tracker_id".to_string()],
+                values: vec![match self.tracker_object_id {
+                    Some(id) => DbValue::I64(id),
+                    None => DbValue::Null,
+                }],
+            }]);
+        }
+
+        if sql.starts_with(
+            "SELECT version, name, applied_at, checksum, checksum_kind FROM dbo.__migrations",
+        ) {
+            // read_applied (T7-P3C range runs), with an optional
+            // between-steps race: once `trigger` is applied, a foreign
+            // `inject` version appears in the tracker.
+            if let Some((trigger, inject)) = self.tracker_race.clone()
+                && self.committed.applied.iter().any(|v| *v == trigger)
+                && !self.committed.applied.iter().any(|v| *v == inject)
+            {
+                self.committed.applied.push(inject);
+            }
+            let model = self.visible_model();
+            let mut versions = model.applied.clone();
+            versions.sort();
+            return Ok(versions
+                .iter()
+                .map(|version| DbRow {
+                    columns: vec![
+                        "version".to_string(),
+                        "name".to_string(),
+                        "applied_at".to_string(),
+                        "checksum".to_string(),
+                        "checksum_kind".to_string(),
+                    ],
+                    values: vec![
+                        DbValue::Text(version.clone()),
+                        DbValue::Text(format!("row-{version}")),
+                        DbValue::Text("2026-12-27T00:00:00".to_string()),
+                        DbValue::Text(
+                            model
+                                .tracker_checksums
+                                .get(version)
+                                .cloned()
+                                .unwrap_or_default(),
+                        ),
+                        DbValue::Text("legacy-up".to_string()),
+                    ],
+                })
+                .collect());
+        }
+
+        if sql.starts_with("SELECT 1 FROM dbo.__migrations") && sql.contains("version > @P1") {
+            // In-lock expected-next guard (T7-P3C): is any newer version
+            // already applied?
+            let version = text_of(&params[0]);
+            if self.visible_model().applied.iter().any(|v| *v > version) {
+                return Ok(vec![DbRow {
+                    columns: vec!["ahead".to_string()],
+                    values: vec![DbValue::I64(1)],
+                }]);
+            }
+            return Ok(Vec::new());
         }
 
         if sql.starts_with("SELECT 1 FROM dbo.__migrations") {
@@ -768,6 +873,10 @@ fn config_with(table: &str, soft_delete: Option<SoftDeletePolicy>) -> MigrationC
         }],
         soft_delete_defaults: None,
         default_author: "migrator".to_string(),
+        objects: Default::default(),
+        snapshots: Default::default(),
+        databases: Default::default(),
+        generation: Default::default(),
     }
 }
 
@@ -828,6 +937,7 @@ fn logical_model() -> DbModel {
         applied: Vec::new(),
         history: Vec::new(),
         stage: BTreeMap::new(),
+        tracker_checksums: BTreeMap::new(),
     }
 }
 
@@ -876,6 +986,7 @@ fn exact_model() -> DbModel {
         applied: Vec::new(),
         history: Vec::new(),
         stage: BTreeMap::new(),
+        tracker_checksums: BTreeMap::new(),
     }
 }
 
@@ -1176,5 +1287,226 @@ async fn rollback_refuses_rows_changed_since_apply() {
         session.committed.history.len(),
         1,
         "no second history row by the refused down"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T7-P3C: confirmed range runs (revert-to) against the fake tracker
+// ---------------------------------------------------------------------------
+
+const RD1: &str = "20261227_010000";
+const RD2: &str = "20261227_020000";
+const RD3: &str = "20261227_030000";
+
+/// A migration project with the given schema-only (legacy-format)
+/// migrations: `(version, slug, up script, down script)`.
+fn range_project(tag: &str, migrations: &[(&str, &str, &str, &str)]) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("t7p3c-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("migrations")).unwrap();
+    fs::write(
+        root.join("migrate.toml"),
+        "tracking_schema = \"dbo\"\ntracking_table = \"__migrations\"\n\
+         history_table = \"__migration_history\"\ndefault_author = \"migrator\"\n\
+         [engine]\nkind = \"sqlserver\"\ndialect = \"tsql\"\ncompatibility_level = 140\n",
+    )
+    .unwrap();
+    for (version, slug, up, down) in migrations {
+        fs::write(
+            root.join("migrations").join(format!("{version}_{slug}.sql")),
+            format!("-- migrate:up\n{up}\n\n-- migrate:down\n{down}\n"),
+        )
+        .unwrap();
+    }
+    root
+}
+
+/// Recorded checksum of one project migration file.
+fn checksum_of(project: &std::path::Path, version: &str) -> String {
+    discover_migrations(&project.join("migrations"))
+        .expect("discover migrations")
+        .into_iter()
+        .find(|bundle| {
+            bundle
+                .sql_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(version))
+        })
+        .expect("migration file exists")
+        .checksum
+}
+
+/// Seed the fake tracker with the given applied versions, checksummed
+/// from the project's files.
+fn seed_tracker(session: &mut FakeSession, project: &std::path::Path, versions: &[&str]) {
+    session.tracker_object_id = Some(1);
+    for version in versions {
+        session.committed.applied.push(version.to_string());
+        session
+            .committed
+            .tracker_checksums
+            .insert(version.to_string(), checksum_of(project, version));
+    }
+}
+
+/// A revert-to plan runs its steps one at a time, newest first, through
+/// the per-migration down runner; the tracker ends at the target.
+#[tokio::test]
+async fn revert_to_runs_steps_descending() {
+    let project = range_project(
+        "revert",
+        &[
+            (
+                RD1,
+                "first",
+                "CREATE TABLE dbo.DownA (Id INT NOT NULL);",
+                "DROP TABLE dbo.DownA;",
+            ),
+            (
+                RD2,
+                "second",
+                "CREATE TABLE dbo.DownB (Id INT NOT NULL);",
+                "DROP TABLE dbo.DownB;",
+            ),
+            (
+                RD3,
+                "third",
+                "CREATE TABLE dbo.DownC (Id INT NOT NULL);",
+                "DROP TABLE dbo.DownC;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(DbModel::default());
+    seed_tracker(&mut session, &project, &[RD1, RD2, RD3]);
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::RevertTo(RD1.to_string()),
+    )
+    .await
+    .expect("preview");
+    assert_eq!(preview.tracker_state, TrackerState::Known);
+    let plan = preview.plan.as_ref().expect("revert plan");
+    assert_eq!(
+        plan.steps.iter().map(|s| s.version.as_str()).collect::<Vec<_>>(),
+        vec![RD3, RD2]
+    );
+    let report = run_to_version_with_session(&mut session, &preview)
+        .await
+        .expect("range run");
+    assert_eq!(report.committed, vec![RD3.to_string(), RD2.to_string()]);
+    assert!(report.failed.is_none());
+    assert!(report.remaining.is_empty());
+    assert_eq!(session.committed.applied, vec![RD1.to_string()]);
+}
+
+/// Inside the lock, a down step refuses at preflight unless it is the
+/// newest applied version: a racing newer version stops the revert
+/// before any script batch runs.
+#[tokio::test]
+async fn in_lock_down_refuses_when_not_newest_applied() {
+    let project = range_project(
+        "lockdown",
+        &[
+            (
+                RD1,
+                "first",
+                "CREATE TABLE dbo.DownA (Id INT NOT NULL);",
+                "DROP TABLE dbo.DownA;",
+            ),
+            (
+                RD2,
+                "second",
+                "CREATE TABLE dbo.DownB (Id INT NOT NULL);",
+                "DROP TABLE dbo.DownB;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(DbModel::default());
+    seed_tracker(&mut session, &project, &[RD1, RD2]);
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::RevertTo(RD1.to_string()),
+    )
+    .await
+    .expect("preview");
+    let plan = preview.plan.as_ref().expect("revert plan");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].version, RD2);
+    // A racing actor applies a newer version while the step waits for
+    // the application lock.
+    session.applock_hook = Some(Box::new(|model| {
+        model.applied.push("20261227_030000_racing".to_string());
+    }));
+    let report = run_to_version_with_session(&mut session, &preview)
+        .await
+        .expect("range run");
+    assert!(report.committed.is_empty());
+    let (version, phase, run_id) = report.failed.expect("in-lock refusal");
+    assert_eq!(version, RD2);
+    assert_eq!(phase, "preflight");
+    assert!(!run_id.is_empty(), "an attempt was made and recorded");
+    assert!(report.remaining.is_empty());
+    // Nothing was rolled back: both original rows (plus the racing one)
+    // survive the refusal.
+    assert_eq!(
+        session.committed.applied,
+        vec![
+            RD1.to_string(),
+            RD2.to_string(),
+            "20261227_030000_racing".to_string()
+        ]
+    );
+}
+
+/// T6 gate regression: a #stage_before left on the session by an earlier
+/// attempt (session temp tables outlive the transaction rollback) is
+/// dropped before the down stage recreates it.
+#[tokio::test]
+async fn down_drops_stale_stage_before_before_recreating() {
+    let bundle = bundle_for(&exact_plan());
+    let cfg = config_with("dbo.Exact", Some(gizmo_soft_delete()));
+    let mut session = FakeSession::new(exact_model());
+    apply_up(&mut session, &bundle, &cfg)
+        .await
+        .expect("up applies");
+    // A leftover staging table from an earlier attempt on this session,
+    // carrying a marker row that must never survive the down.
+    session.committed.stage.insert(
+        "#stage_before".to_string(),
+        vec![RowMap::from([(
+            "stale-marker".to_string(),
+            DbValue::Text("leftover".to_string()),
+        )])],
+    );
+    let report = apply_down(&mut session, &bundle, &cfg)
+        .await
+        .expect("down applies");
+    assert_eq!(report.phase, "commit");
+    let guard = session
+        .calls
+        .iter()
+        .position(|(sql, _)| sql.starts_with("IF OBJECT_ID('tempdb..#stage_before')"))
+        .expect("stage guard executed");
+    // The up run already created #stage_before once; what matters is
+    // that the down recreates it AFTER the guard, within this run.
+    let create_after_guard = session.calls[guard..]
+        .iter()
+        .any(|(sql, _)| sql.starts_with("CREATE TABLE #stage_before"));
+    assert!(create_after_guard, "the staging DDL ran after the guard");
+    // The stale marker row is gone: the guard dropped the leftover
+    // table, and the fresh staging holds only this run's rows.
+    let staged_now = session
+        .committed
+        .stage
+        .get("#stage_before")
+        .expect("the down restaged #stage_before");
+    assert!(
+        staged_now.iter().all(|row| !row.contains_key("stale-marker")),
+        "the stale leftover was dropped before restaging"
     );
 }

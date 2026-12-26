@@ -10,8 +10,10 @@ use tsql_util_tool_v2::data::{
     TypedValue,
 };
 use tsql_util_tool_v2::description::Engine;
+use tsql_util_tool_v2::migration::file::write_schema_migration;
 use tsql_util_tool_v2::migration::{
-    MigrationKind, MigrationMeta, RollbackKind, read_migration, write_bundle,
+    MANUAL_MARKER, MigrationKind, MigrationMeta, RollbackKind, manual_markers, read_migration,
+    write_bundle,
 };
 
 /// `dbo.Gizmo`: Id int key, Name nvarchar, default audit profile.
@@ -217,4 +219,202 @@ fn legacy_file_still_parses() {
             .collect::<String>()
     );
     assert!(bundle.sidecars.is_empty());
+}
+
+/// A manual-work marker in the up section of a published file is a parse
+/// error naming the file and the change id; ids are extracted in order
+/// and near-miss tokens stay plain comments.
+#[test]
+fn up_manual_marker_is_rejected_with_change_id() {
+    let root = temp_root("upmarker");
+    let path = root.join("20250101_000000_manual_pending.sql");
+    fs::write(
+        &path,
+        format!(
+            "-- migrate:up\nCREATE TABLE dbo.T (Id INT);\n{MANUAL_MARKER} 0003 reconcile balances by hand\n\n-- migrate:down\nDROP TABLE dbo.T;\n"
+        ),
+    )
+    .unwrap();
+
+    let err = read_migration(&path).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("unresolved manual step"), "{message}");
+    assert!(message.contains("0003"), "{message}");
+    assert!(
+        message.contains(path.file_name().unwrap().to_string_lossy().as_ref()),
+        "{message}"
+    );
+
+    // Id extraction: in order, only from real marker lines.
+    assert_eq!(
+        manual_markers(&format!(
+            "{MANUAL_MARKER} 0003 reason\n-- plain comment\n{MANUAL_MARKER} 0007 other"
+        )),
+        vec!["0003".to_string(), "0007".to_string()]
+    );
+    assert_eq!(
+        manual_markers("-- tsql-util:manualize 5"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        manual_markers(&MANUAL_MARKER.to_string()),
+        Vec::<String>::new()
+    );
+}
+
+/// A down section with no executable content — line comments, block
+/// comments, blank lines, a lone GO — is not a rollback: `down_sql` is
+/// `None` and the class is `Irreversible`, so the runner refuses instead
+/// of executing a no-op and deleting the tracker row.
+#[test]
+fn comment_only_down_is_none() {
+    let root = temp_root("commentdown");
+    let path = root.join("20250102_000000_comment_down.sql");
+    fs::write(
+        &path,
+        "-- migrate:up\nCREATE TABLE dbo.Audit (Id INT);\n\n-- migrate:down\n-- nothing automatic here\n/* requires manual review */\n\nGO\n",
+    )
+    .unwrap();
+
+    let bundle = read_migration(&path).unwrap();
+    assert!(bundle.down_sql.is_none());
+    assert_eq!(bundle.rollback, RollbackKind::Irreversible);
+}
+
+/// A down section carrying a manual marker is not a rollback either —
+/// the class is forced to `Irreversible` and the down text is dropped —
+/// for legacy and format-2 files alike.
+#[test]
+fn down_manual_marker_makes_bundle_irreversible() {
+    // Legacy: executable down text + marker -> Irreversible, no down.
+    let root = temp_root("downmarker");
+    let path = root.join("20250103_000000_down_marker.sql");
+    fs::write(
+        &path,
+        format!(
+            "-- migrate:up\nCREATE TABLE dbo.T (Id INT);\n\n-- migrate:down\n{MANUAL_MARKER} 0007 verify stamps first\nDELETE FROM dbo.T WHERE Id = 1;\n"
+        ),
+    )
+    .unwrap();
+    let bundle = read_migration(&path).unwrap();
+    assert_eq!(bundle.rollback, RollbackKind::Irreversible);
+    assert!(bundle.down_sql.is_none());
+
+    // Format-2: the header class is overridden by a down marker. The
+    // sidecar manifest of the written bundle is reused verbatim; only
+    // the version (file name + header) and the down section change.
+    let root2 = temp_root("downmarker-f2");
+    let written = write_bundle(&synthetic_plan(), &root2, &meta()).unwrap();
+    let text = fs::read_to_string(&written.sql_path)
+        .unwrap()
+        .replace("-- version: 20261216_120000", "-- version: 20261216_130000")
+        .replace(
+            "\n\n-- migrate:down\n",
+            &format!("\n\n-- migrate:down\n{MANUAL_MARKER} 0009 finish the inverse by hand\n"),
+        );
+    let marked = root2.join("20261216_130000_dbo_gizmo.sql");
+    fs::write(&marked, &text).unwrap();
+    let bundle = read_migration(&marked).unwrap();
+    assert_eq!(bundle.rollback, RollbackKind::Irreversible);
+    assert!(bundle.down_sql.is_none());
+}
+
+/// Legacy files: `Exact` only when the down section has executable
+/// content and no manual marker; a file with no down section at all is
+/// `Irreversible` with `down_sql = None`.
+#[test]
+fn legacy_rollback_class_exact_when_down_present() {
+    let root = temp_root("legacyclass");
+    let with_down = root.join("20250104_000000_has_down.sql");
+    fs::write(
+        &with_down,
+        "-- migrate:up\nCREATE TABLE dbo.T (Id INT);\n-- migrate:down\nDROP TABLE dbo.T;\n",
+    )
+    .unwrap();
+    let bundle = read_migration(&with_down).unwrap();
+    assert_eq!(bundle.rollback, RollbackKind::Exact);
+    assert_eq!(bundle.down_sql.as_deref(), Some("DROP TABLE dbo.T;"));
+
+    let no_down = root.join("20250104_000001_no_down.sql");
+    fs::write(&no_down, "-- migrate:up\nCREATE TABLE dbo.T (Id INT);\n").unwrap();
+    let bundle = read_migration(&no_down).unwrap();
+    assert_eq!(bundle.rollback, RollbackKind::Irreversible);
+    assert!(bundle.down_sql.is_none());
+}
+
+/// Format-2 bundles carry the header rollback class — both the written
+/// in-memory bundle and its read-back — and an executable down section
+/// survives as a real down.
+#[test]
+fn format_two_rollback_class_from_header() {
+    let root = temp_root("f2class");
+    let written = write_bundle(&synthetic_plan(), &root, &meta()).unwrap();
+    assert_eq!(written.rollback, RollbackKind::Logical);
+    assert!(written.down_sql.is_some());
+
+    let read = read_migration(&written.sql_path).unwrap();
+    assert_eq!(read.rollback, RollbackKind::Logical);
+    assert!(read.down_sql.is_some());
+}
+
+/// Checksums are unchanged by the new rules: the legacy checksum is
+/// still the SHA-256 of the up section only (a comment-only down costs
+/// nothing), and a format-2 bundle still reads back with the exact
+/// checksum it was written with.
+#[test]
+fn checksums_unchanged_for_existing_files() {
+    let root = temp_root("checksums");
+    let up = "CREATE TABLE dbo.Keep (Id INT);";
+    let with_comments = root.join("20250105_000000_comments_down.sql");
+    fs::write(
+        &with_comments,
+        format!("-- migrate:up\n{up}\n\n-- migrate:down\n-- authored by hand later\n"),
+    )
+    .unwrap();
+    let without_down = root.join("20250105_000001_no_down.sql");
+    fs::write(&without_down, format!("-- migrate:up\n{up}\n")).unwrap();
+
+    let a = read_migration(&with_comments).unwrap();
+    let b = read_migration(&without_down).unwrap();
+    assert_eq!(a.checksum, b.checksum);
+    let expected: String = Sha256::digest(up.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(a.checksum, expected);
+
+    let root2 = temp_root("checksums-f2");
+    let written = write_bundle(&synthetic_plan(), &root2, &meta()).unwrap();
+    let read = read_migration(&written.sql_path).unwrap();
+    assert_eq!(read.checksum, written.checksum);
+}
+
+/// `migrate new` refuses to publish an up section that still carries a
+/// manual marker; the same input without the marker publishes.
+#[test]
+fn write_schema_migration_rejects_up_marker() {
+    let root = temp_root("schemamarker");
+    let up = format!("{MANUAL_MARKER} 0003 finish me\nCREATE TABLE dbo.T (Id INT);");
+    let err = write_schema_migration(
+        &root,
+        "20250106_000000",
+        "marked",
+        "author",
+        &up,
+        "DROP TABLE dbo.T;",
+    )
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("tsql-util:manual"), "{message}");
+    assert!(!root.join("20250106_000000_marked.sql").exists());
+
+    let ok = write_schema_migration(
+        &root,
+        "20250106_000001",
+        "clean",
+        "author",
+        "CREATE TABLE dbo.T (Id INT);",
+        "DROP TABLE dbo.T;",
+    );
+    assert!(ok.is_ok());
 }

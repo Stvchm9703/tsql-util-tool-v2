@@ -67,7 +67,7 @@ pub(crate) fn parse_migration_filename(name: &str) -> Option<(String, String)> {
 }
 
 /// True when the line is a `-- migrate:up` / `-- migrate:down` marker.
-fn is_marker(line: &str, marker: &str) -> bool {
+pub(crate) fn is_marker(line: &str, marker: &str) -> bool {
     let mut rest = line.trim();
     if rest.len() >= 2 && rest.starts_with("--") {
         rest = rest[2..].trim();
@@ -75,6 +75,87 @@ fn is_marker(line: &str, marker: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Manual-work marker prefix. A `-- tsql-util:manual <id> <reason>` line
+/// marks a section that still needs human authoring: the parser refuses
+/// such work in a published up section and refuses to treat a marked
+/// down section as a rollback.
+pub const MANUAL_MARKER: &str = "-- tsql-util:manual";
+
+/// Text after the `tsql-util:manual` token on `line` when the line is a
+/// manual marker at all (`None` for any other line).
+fn manual_marker_tail(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("--")?.trim_start();
+    // The marker token without the `--` comment prefix and its spacing
+    // (`tsql-util:manual`), so `-- tsql-util:manual …` and
+    // `--tsql-util:manual …` are both markers.
+    let token = MANUAL_MARKER.trim_start_matches('-').trim_start();
+    let after = rest.strip_prefix(token)?;
+    match after {
+        "" => Some(""),
+        tail if tail.starts_with(char::is_whitespace) => Some(tail),
+        // `tsql-util:manualize` & friends are plain comments.
+        _ => None,
+    }
+}
+
+/// Change ids of every `-- tsql-util:manual <id> <reason>` line in
+/// `section`, in order. Marker lines without an id contribute nothing.
+pub fn manual_markers(section: &str) -> Vec<String> {
+    section
+        .lines()
+        .filter_map(manual_marker_tail)
+        .filter_map(|tail| tail.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when any line of `section` is a manual-work marker.
+pub(crate) fn has_manual_marker(section: &str) -> bool {
+    section
+        .lines()
+        .any(|line| manual_marker_tail(line).is_some())
+}
+
+/// Blank out `/* … */` block comments (single level; an unterminated
+/// comment runs to end of input), preserving line structure.
+fn strip_block_comments(section: &str) -> String {
+    let mut out = String::with_capacity(section.len());
+    let mut chars = section.chars().peekable();
+    let mut in_block = false;
+    while let Some(ch) = chars.next() {
+        if in_block {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block = false;
+                out.push(' ');
+            } else if ch == '\n' {
+                out.push('\n');
+            }
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            in_block = true;
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// True when `section` has no executable content: only blank lines, `--`
+/// line comments, `/* … */` block comments and lone `GO` batch
+/// separators.
+pub(crate) fn is_comment_only(section: &str) -> bool {
+    let stripped = strip_block_comments(section);
+    stripped.lines().all(|line| {
+        // Everything from the first `--` to end of line is comment; a
+        // line with executable content keeps a non-empty prefix.
+        let code_end = line.find("--").unwrap_or(line.len());
+        let code = line[..code_end].trim();
+        code.is_empty() || code.eq_ignore_ascii_case("go")
+    })
 }
 
 /// Reject SQLCMD-only syntax: `:r` commands and `$(var)` substitution.
@@ -188,7 +269,35 @@ pub fn read_migration(path: &Path) -> Result<MigrationBundle, ToolError> {
 
     let text = fs::read_to_string(path)?;
     let (header, up_sql, down_sql) = split_sections(&text);
-    let down_sql = (!down_sql.is_empty()).then_some(down_sql);
+
+    // A manual marker in the up section is unfinished work: a published
+    // file must never parse with one. The error names the file and every
+    // change id still open.
+    if has_manual_marker(&up_sql) {
+        let ids = manual_markers(&up_sql);
+        let detail = if ids.is_empty() {
+            "an unresolved manual step".to_string()
+        } else {
+            format!("unresolved manual step {}", ids.join(", "))
+        };
+        return Err(ToolError::Validation(format!(
+            "{}: up section has {detail}",
+            path.display()
+        )));
+    }
+
+    // A down section with no executable content — only comments, blank
+    // lines and lone GO batches — would execute as a no-op and delete
+    // the tracker row: a silent fake rollback. It is not a down. A down
+    // carrying a manual marker is unfinished work and not a rollback
+    // either.
+    let down_comment_only = is_comment_only(&down_sql);
+    let down_has_marker = has_manual_marker(&down_sql);
+    let down_sql = if down_comment_only || down_has_marker {
+        None
+    } else {
+        Some(down_sql)
+    };
 
     let pairs = header_pairs(&header);
     let format = pairs
@@ -197,16 +306,33 @@ pub fn read_migration(path: &Path) -> Result<MigrationBundle, ToolError> {
         .map(|(_, v)| v.clone());
 
     if format.as_deref() == Some("2") {
-        read_format_two(path, &text, &pairs, &up_sql, down_sql, &filename_version)
+        read_format_two(
+            path,
+            &text,
+            &pairs,
+            &up_sql,
+            down_sql,
+            down_has_marker,
+            &filename_version,
+        )
     } else {
         // Legacy file: checksum is SHA-256 of the up section only, exactly
-        // like the reference Python implementation.
+        // like the reference Python implementation. There is no header to
+        // declare a rollback class, so it is inferred from the down
+        // section: `Exact` only when it has executable content and no
+        // manual marker, `Irreversible` otherwise.
         let checksum = hex_digest(&Sha256::digest(up_sql.as_bytes()));
+        let rollback = if down_sql.is_some() {
+            RollbackKind::Exact
+        } else {
+            RollbackKind::Irreversible
+        };
         Ok(MigrationBundle {
             sql_path: path.to_path_buf(),
             up_sql,
             down_sql,
             checksum,
+            rollback,
             sidecars: Vec::new(),
         })
     }
@@ -219,6 +345,7 @@ fn read_format_two(
     pairs: &[(String, String)],
     up_sql: &str,
     down_sql: Option<String>,
+    down_has_marker: bool,
     filename_version: &str,
 ) -> Result<MigrationBundle, ToolError> {
     let required = [
@@ -257,7 +384,13 @@ fn read_format_two(
         )));
     }
     MigrationKind::parse(map["kind"])?;
-    RollbackKind::parse(map["rollback"])?;
+    let rollback = if down_has_marker {
+        // The header class is overridden: a down section carrying a
+        // manual marker is not a rollback.
+        RollbackKind::Irreversible
+    } else {
+        RollbackKind::parse(map["rollback"])?
+    };
 
     // SQLCMD-only syntax never runs through this runner.
     reject_sqlcmd(text)?;
@@ -300,6 +433,7 @@ fn read_format_two(
         up_sql: up_sql.to_string(),
         down_sql,
         checksum,
+        rollback,
         sidecars,
     })
 }
@@ -368,6 +502,15 @@ pub fn write_schema_migration(
                 "the {label} section embeds a -- migrate:* marker"
             )));
         }
+    }
+
+    // Unfinished manual work never publishes: an up-section manual marker
+    // is a parse error on read, so refuse it at authoring time too.
+    if has_manual_marker(up_sql) {
+        return Err(ToolError::Validation(
+            "the up section embeds a -- tsql-util:manual marker; finish the manual work before publishing"
+                .into(),
+        ));
     }
 
     fs::create_dir_all(root)?;

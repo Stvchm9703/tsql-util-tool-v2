@@ -146,6 +146,7 @@ async fn cycle_is_reported() {
         body: "CREATE OR ALTER VIEW dbo.v1 AS SELECT 1 AS one;".into(),
         columns: Vec::new(),
         dependencies_references: vec!["dbo.v2".into()],
+        ..Default::default()
     };
     let v2 = ViewDescription {
         schema: "dbo".into(),
@@ -153,6 +154,7 @@ async fn cycle_is_reported() {
         body: "CREATE OR ALTER VIEW dbo.v2 AS SELECT 1 AS one;".into(),
         columns: Vec::new(),
         dependencies_references: vec!["dbo.v1".into()],
+        ..Default::default()
     };
     let set = DescriptionSet {
         meta: Some(MetaDescription::default()),

@@ -50,6 +50,7 @@ use crate::migration::file::{
     bundle_checksum, hex_digest, parse_migration_filename, reject_sqlcmd, validate_relative,
 };
 use crate::migration::history::{HistoryEvent, append_history, failure_history_event};
+use crate::migration::plan::PlanDirection;
 use crate::migration::repository::legacy_up_checksum;
 use crate::migration::tracker::record_applied;
 use crate::sql::split_go_batches;
@@ -151,6 +152,15 @@ pub async fn apply_up(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
+    apply_up_checked(session, bundle, cfg, None).await
+}
+
+async fn apply_up_checked(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
     let (secs, nanos) = unix_now();
     let mut ctx = RunContext {
         run_id: format_run_id(secs, nanos),
@@ -168,7 +178,7 @@ pub async fn apply_up(
         Err(source) => return Err(failed(session, ctx, "preflight", source).await),
     }
 
-    match run_apply(session, bundle, cfg, &mut ctx).await {
+    match run_apply(session, bundle, cfg, &mut ctx, expected).await {
         Ok(()) => Ok(AttemptReport {
             run_id: ctx.run_id,
             version: ctx.version,
@@ -201,7 +211,31 @@ pub async fn apply_up_in_project(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
-    let failure = match apply_up(session, bundle, cfg).await {
+    apply_up_in_project_checked(project, session, bundle, cfg, None).await
+}
+
+/// [`apply_up_in_project`] with the in-lock `expected_next` guard of a
+/// confirmed range run (T7-P3C): once the application lock is held, the
+/// attempt refuses at `preflight` — rolled back, no DML — when any
+/// version newer than the planned step is already applied.
+pub(crate) async fn apply_up_in_project_expected(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: &ExpectedNext,
+) -> Result<AttemptReport, MigrationFailure> {
+    apply_up_in_project_checked(project, session, bundle, cfg, Some(expected)).await
+}
+
+async fn apply_up_in_project_checked(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_up_checked(session, bundle, cfg, expected).await {
         Ok(report) => return Ok(report),
         Err(failure) => failure,
     };
@@ -224,6 +258,7 @@ async fn run_apply(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
     ctx: &mut RunContext,
+    expected: Option<&ExpectedNext>,
 ) -> Result<(), (String, ToolError)> {
     // ---- preflight (no writes) ----
     let pre = preflight(session, bundle, cfg, &ctx.version)
@@ -240,6 +275,16 @@ async fn run_apply(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock expected-next guard (T7-P3C): a confirmed range run
+    //      refuses when any version newer than its step is already
+    //      applied — another runner moved the target while this one
+    //      waited for the lock. Preflight refusal, no DML. ----
+    if let Some(expected) = expected {
+        ensure_expected_next(session, cfg, expected)
+            .await
+            .map_err(|source| ("preflight".to_string(), source))?;
+    }
 
     // ---- in-lock re-checks (no writes yet): another runner may have
     //      applied this version or changed the target rows while this
@@ -635,6 +680,58 @@ pub(crate) async fn ensure_applied(
         return Err(ToolError::Validation(format!(
             "migration {version} is not applied; down refused"
         )));
+    }
+    Ok(())
+}
+
+/// The next step a confirmed range run (T7-P3C) expects to execute,
+/// checked inside the application lock so a runner that changed the
+/// tracker while this one waited is refused before any DML.
+#[derive(Debug, Clone)]
+pub(crate) struct ExpectedNext {
+    /// Direction of the confirmed plan the step belongs to.
+    pub direction: PlanDirection,
+    /// Version of the step about to run.
+    pub version: String,
+}
+
+/// In-lock guard of a confirmed range run: `up` refuses when any
+/// version greater than the expected step is already applied (the
+/// plan's order was overtaken); `down` refuses unless the expected
+/// step is the greatest applied version (a newer version would be
+/// skipped by the revert). A refusal reports `preflight`, rolls back
+/// and runs no DML. Re-read with `UPDLOCK, HOLDLOCK` so the checked
+/// rows cannot change again before the commit.
+pub(crate) async fn ensure_expected_next(
+    session: &mut impl DbSession,
+    cfg: &MigrationConfig,
+    expected: &ExpectedNext,
+) -> Result<(), ToolError> {
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    validate_name("tracking table", &tracking)?;
+    let ahead = session
+        .query(
+            &format!(
+                "SELECT 1 FROM {tracking}{hint} WHERE version > @P1",
+                hint = RowLock::UntilCommit.table_hint()
+            ),
+            &[DbValue::Text(expected.version.clone())],
+        )
+        .await?;
+    if !ahead.is_empty() {
+        let message = match expected.direction {
+            PlanDirection::Up => format!(
+                "migration {} is no longer the next pending version; \
+                 a newer version is already applied",
+                expected.version
+            ),
+            PlanDirection::Down => format!(
+                "migration {} is no longer the newest applied version; \
+                 a newer version is applied",
+                expected.version
+            ),
+        };
+        return Err(ToolError::Validation(message));
     }
     Ok(())
 }
@@ -1236,6 +1333,15 @@ pub async fn apply_schema_up(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
+    apply_schema_up_checked(session, bundle, cfg, None).await
+}
+
+async fn apply_schema_up_checked(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
     let (secs, nanos) = unix_now();
     let mut ctx = RunContext {
         run_id: format_run_id(secs, nanos),
@@ -1254,7 +1360,7 @@ pub async fn apply_schema_up(
         }
     }
 
-    match run_schema_up(session, bundle, cfg, &mut ctx).await {
+    match run_schema_up(session, bundle, cfg, &mut ctx, expected).await {
         Ok(()) => Ok(AttemptReport {
             run_id: ctx.run_id,
             version: ctx.version,
@@ -1279,7 +1385,29 @@ pub async fn apply_schema_up_in_project(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
-    let failure = match apply_schema_up(session, bundle, cfg).await {
+    apply_schema_up_in_project_checked(project, session, bundle, cfg, None).await
+}
+
+/// [`apply_schema_up_in_project`] with the in-lock `expected_next`
+/// guard of a confirmed range run (T7-P3C).
+pub(crate) async fn apply_schema_up_in_project_expected(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: &ExpectedNext,
+) -> Result<AttemptReport, MigrationFailure> {
+    apply_schema_up_in_project_checked(project, session, bundle, cfg, Some(expected)).await
+}
+
+async fn apply_schema_up_in_project_checked(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_schema_up_checked(session, bundle, cfg, expected).await {
         Ok(report) => return Ok(report),
         Err(failure) => failure,
     };
@@ -1308,6 +1436,15 @@ pub async fn apply_schema_down(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
+    apply_schema_down_checked(session, bundle, cfg, None).await
+}
+
+async fn apply_schema_down_checked(
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
     let (secs, nanos) = unix_now();
     let mut ctx = RunContext {
         run_id: format_run_id(secs, nanos),
@@ -1326,7 +1463,7 @@ pub async fn apply_schema_down(
         }
     }
 
-    match run_schema_down(session, bundle, cfg, &mut ctx).await {
+    match run_schema_down(session, bundle, cfg, &mut ctx, expected).await {
         Ok(()) => Ok(AttemptReport {
             run_id: ctx.run_id,
             version: ctx.version,
@@ -1351,7 +1488,29 @@ pub async fn apply_schema_down_in_project(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
 ) -> Result<AttemptReport, MigrationFailure> {
-    let failure = match apply_schema_down(session, bundle, cfg).await {
+    apply_schema_down_in_project_checked(project, session, bundle, cfg, None).await
+}
+
+/// [`apply_schema_down_in_project`] with the in-lock `expected_next`
+/// guard of a confirmed range run (T7-P3C).
+pub(crate) async fn apply_schema_down_in_project_expected(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: &ExpectedNext,
+) -> Result<AttemptReport, MigrationFailure> {
+    apply_schema_down_in_project_checked(project, session, bundle, cfg, Some(expected)).await
+}
+
+async fn apply_schema_down_in_project_checked(
+    project: &Path,
+    session: &mut impl DbSession,
+    bundle: &MigrationBundle,
+    cfg: &MigrationConfig,
+    expected: Option<&ExpectedNext>,
+) -> Result<AttemptReport, MigrationFailure> {
+    let failure = match apply_schema_down_checked(session, bundle, cfg, expected).await {
         Ok(report) => return Ok(report),
         Err(failure) => failure,
     };
@@ -1412,6 +1571,7 @@ async fn run_schema_up(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
     ctx: &mut RunContext,
+    expected: Option<&ExpectedNext>,
 ) -> Result<(), (String, ToolError)> {
     // ---- preflight (no writes) ----
     schema_preflight(session, bundle, cfg, &ctx.version)
@@ -1427,6 +1587,13 @@ async fn run_schema_up(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock expected-next guard (T7-P3C): see [`run_apply`]. ----
+    if let Some(expected) = expected {
+        ensure_expected_next(session, cfg, expected)
+            .await
+            .map_err(|source| ("preflight".to_string(), source))?;
+    }
 
     // ---- in-lock re-check: the version must still be unapplied when the
     //      lock is finally held; a racing apply's tracker row is refused
@@ -1475,6 +1642,7 @@ async fn run_schema_down(
     bundle: &MigrationBundle,
     cfg: &MigrationConfig,
     ctx: &mut RunContext,
+    expected: Option<&ExpectedNext>,
 ) -> Result<(), (String, ToolError)> {
     // ---- preflight: same checks, minus the rerun rule ----
     if !bundle.sidecars.is_empty() {
@@ -1519,6 +1687,13 @@ async fn run_schema_down(
     acquire_applock(session)
         .await
         .map_err(|source| ("lock".to_string(), source))?;
+
+    // ---- in-lock expected-next guard (T7-P3C): see [`run_apply`]. ----
+    if let Some(expected) = expected {
+        ensure_expected_next(session, cfg, expected)
+            .await
+            .map_err(|source| ("preflight".to_string(), source))?;
+    }
 
     // ---- in-lock re-check: the version must still be applied when the
     //      lock is finally held; a racing down that removed the tracker

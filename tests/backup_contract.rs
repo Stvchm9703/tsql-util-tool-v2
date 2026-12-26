@@ -9,6 +9,8 @@ use futures::{Stream, StreamExt, stream};
 use tsql_util_tool_v2::backup::{BackupOptions, backup_database};
 use tsql_util_tool_v2::db::{DbRow, DbSession, DbValue};
 use tsql_util_tool_v2::error::ToolError;
+use tsql_util_tool_v2::object_selector::ObjectSelector;
+use tsql_util_tool_v2::usecases::live::{BackupArgs, backup_selector};
 
 /// Fake session: `query` answers catalog queries by SQL substring marker
 /// (most-specific first); `stream_rows` answers data queries the same way,
@@ -174,7 +176,8 @@ fn items_column_rows() -> Vec<DbRow> {
 fn opts() -> BackupOptions {
     BackupOptions {
         skip_data: false,
-        table_prefix: String::new(),
+        selector: ObjectSelector::all(),
+        explicit_selection: false,
         exclude_tables: Vec::new(),
         emit_sql: false,
         db_name: "contract".to_string(),
@@ -1150,4 +1153,333 @@ async fn no_split_without_the_flag() {
     let raw = std::fs::read_to_string(dest.join("manifest.toml")).unwrap();
     let parsed: toml::Value = toml::from_str(&raw).unwrap();
     assert_eq!(parsed["consistency"].as_str(), Some("per-table"));
+}
+
+// ---------------------------------------------------------------------------
+// Scoped backup (T7-P2A): one selection drives every artifact.
+// ---------------------------------------------------------------------------
+
+/// Column rows for the second small table `dbo.other` (int id, nvarchar note).
+fn other_column_rows() -> Vec<DbRow> {
+    vec![
+        row(&[
+            ("schema_name", text("dbo")),
+            ("object_name", text("other")),
+            ("column_name", text("id")),
+            ("type_name", text("int")),
+            ("max_length", int(4)),
+            ("precision", int(10)),
+            ("scale", int(0)),
+            ("is_nullable", bit(false)),
+            ("identity_seed", null()),
+            ("identity_increment", null()),
+            ("default_definition", null()),
+            ("computed_definition", null()),
+        ]),
+        row(&[
+            ("schema_name", text("dbo")),
+            ("object_name", text("other")),
+            ("column_name", text("note")),
+            ("type_name", text("nvarchar")),
+            ("max_length", int(80)),
+            ("precision", int(0)),
+            ("scale", int(0)),
+            ("is_nullable", bit(true)),
+            ("identity_seed", null()),
+            ("identity_increment", null()),
+            ("default_definition", null()),
+            ("computed_definition", null()),
+        ]),
+    ]
+}
+
+/// A two-family catalog: tables `dbo.items` and `dbo.other`, views
+/// `dbo.v_items` / `dbo.v_other`, procedure `dbo.p_items`, function
+/// `dbo.f_items`, alias type `dbo.items_code`, index `IX_items_id` and
+/// synonym `dbo.s_items`. The `other` family stays unselected in the
+/// scoped tests below.
+fn two_object_catalog() -> Vec<(&'static str, Vec<DbRow>)> {
+    let mut columns = items_column_rows();
+    columns.extend(other_column_rows());
+    vec![
+        (
+            "sys.types",
+            vec![row(&[
+                ("schema_name", text("dbo")),
+                ("type_name", text("items_code")),
+                ("base_type", text("varchar")),
+                ("is_nullable", bit(true)),
+                ("max_length", int(20)),
+                ("precision", int(0)),
+                ("scale", int(0)),
+            ])],
+        ),
+        ("sys.table_types", vec![]),
+        ("sys.key_constraints", vec![]),
+        ("sys.foreign_keys", vec![]),
+        ("sys.check_constraints", vec![]),
+        (
+            "sys.indexes",
+            vec![row(&[
+                ("schema_name", text("dbo")),
+                ("object_name", text("items")),
+                ("index_name", text("IX_items_id")),
+                ("is_unique", bit(false)),
+                ("type_desc", text("NONCLUSTERED")),
+                ("filter_definition", null()),
+                ("is_included_column", bit(false)),
+                ("is_descending_key", bit(false)),
+                ("column_name", text("id")),
+            ])],
+        ),
+        ("computed_definition", columns),
+        (
+            "sys.sql_modules",
+            vec![
+                row(&[
+                    ("schema_name", text("dbo")),
+                    ("object_name", text("v_items")),
+                    ("object_kind", text("V")),
+                    ("body", text("CREATE VIEW dbo.v_items AS SELECT id FROM dbo.items")),
+                ]),
+                row(&[
+                    ("schema_name", text("dbo")),
+                    ("object_name", text("v_other")),
+                    ("object_kind", text("V")),
+                    ("body", text("CREATE VIEW dbo.v_other AS SELECT note FROM dbo.other")),
+                ]),
+                row(&[
+                    ("schema_name", text("dbo")),
+                    ("object_name", text("p_items")),
+                    ("object_kind", text("P")),
+                    ("body", text("CREATE PROCEDURE dbo.p_items AS SELECT id FROM dbo.items")),
+                ]),
+                row(&[
+                    ("schema_name", text("dbo")),
+                    ("object_name", text("f_items")),
+                    ("object_kind", text("FN")),
+                    ("body", text("CREATE FUNCTION dbo.f_items() RETURNS INT AS BEGIN RETURN 1 END")),
+                ]),
+            ],
+        ),
+        ("sys.parameters", vec![]),
+        (
+            "sys.synonyms",
+            vec![row(&[
+                ("schema_name", text("dbo")),
+                ("synonym_name", text("s_items")),
+                ("target_schema", text("dbo")),
+                ("target_object", text("items")),
+            ])],
+        ),
+    ]
+}
+
+/// One `(id, name)` data row for the items stream.
+fn items_data_row() -> FakeItem {
+    FakeItem::Row(row(&[("id", int(1)), ("name", text("a"))]))
+}
+
+#[tokio::test]
+async fn include_object_scopes_descriptions_sidecars_and_data() {
+    let dest = scratch("scoped_include");
+    let fake = BackupFake::new(
+        two_object_catalog(),
+        vec![("[dbo].[items]", vec![items_data_row()])],
+    );
+    let mut options = opts();
+    options.selector = ObjectSelector::new(
+        &[
+            "dbo.items".to_string(),
+            "dbo.v_items".to_string(),
+            "items_code".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    options.explicit_selection = true;
+    options.emit_sql = true;
+    let manifest = backup_database(&mut [fake], &dest, &options).await.unwrap();
+
+    // Only the selected table was dumped and recorded.
+    assert_eq!(manifest.tables.len(), 1);
+    assert_eq!(manifest.tables[0].table, "dbo.items");
+    assert!(dest.join("data/dbo.items.parquet").exists());
+    assert!(!dest.join("data/dbo.other.parquet").exists());
+
+    // The description tree covers exactly the selection: the selected
+    // table, view, alias type and index are present; the other family,
+    // the procedure, the function and the synonym are not.
+    let set = tsql_util_tool_v2::description::read_description(&dest).unwrap();
+    assert_eq!(set.tables.len(), 1);
+    assert_eq!(set.tables[0].name, "items");
+    assert_eq!(set.views.len(), 1);
+    assert_eq!(set.views[0].name, "v_items");
+    assert_eq!(set.procedures.len(), 0);
+    assert_eq!(set.functions.len(), 0);
+    assert_eq!(set.types.len(), 1);
+    assert_eq!(set.indexes.len(), 1);
+    assert_eq!(set.indexes[0].name, "IX_items_id");
+    assert_eq!(set.synonyms.len(), 0);
+
+    // SQL sidecars follow the same selection.
+    assert!(dest.join("sql/dbo.v_items.sql").exists());
+    assert!(!dest.join("sql/dbo.v_other.sql").exists());
+
+    // An explicit selection records its coverage.
+    let meta = std::fs::read_to_string(dest.join("meta.toml")).unwrap();
+    assert!(meta.contains("[coverage]"), "{meta}");
+    assert!(meta.contains("dbo.items"), "{meta}");
+}
+
+#[tokio::test]
+async fn table_prefix_regex_scopes_all_object_kinds() {
+    let dest = scratch("scoped_prefix");
+    let fake = BackupFake::new(two_object_catalog(), vec![]);
+    let mut options = opts();
+    options.selector = ObjectSelector::from_table_prefix("re:items").unwrap();
+    options.explicit_selection = true;
+    options.skip_data = true;
+    backup_database(&mut [fake], &dest, &options).await.unwrap();
+
+    // Every object kind whose name carries "items" is exported; the
+    // `other` family is not.
+    let set = tsql_util_tool_v2::description::read_description(&dest).unwrap();
+    assert_eq!(set.tables.len(), 1);
+    assert_eq!(set.tables[0].name, "items");
+    assert_eq!(set.views.len(), 1);
+    assert_eq!(set.views[0].name, "v_items");
+    assert_eq!(set.procedures.len(), 1);
+    assert_eq!(set.procedures[0].name, "p_items");
+    assert_eq!(set.functions.len(), 1);
+    assert_eq!(set.functions[0].name, "f_items");
+    assert_eq!(set.types.len(), 1);
+    assert_eq!(set.indexes.len(), 1);
+    assert_eq!(set.indexes[0].name, "IX_items_id");
+    assert_eq!(set.synonyms.len(), 1);
+    assert_eq!(set.synonyms[0].name, "s_items");
+
+    // The prefix selection is recorded as coverage, original spelling.
+    let meta = std::fs::read_to_string(dest.join("meta.toml")).unwrap();
+    assert!(meta.contains("[coverage]"), "{meta}");
+    assert!(meta.contains("re:items"), "{meta}");
+}
+
+#[test]
+fn table_prefix_and_include_object_conflict() {
+    let args = BackupArgs {
+        output: std::path::PathBuf::from("out"),
+        db_name: None,
+        table_prefix: Some("dbo.".to_string()),
+        include_objects: vec!["dbo.items".to_string()],
+        exclude_tables: Vec::new(),
+        skip_data: false,
+        emit_sql: false,
+        jobs: 1,
+        archive: false,
+        chunk_rows: 0,
+        split_tables: false,
+        db_snapshot: false,
+    };
+    // Both selections together are refused before any connection opens.
+    let error = backup_selector(&args).unwrap_err().to_string();
+    assert!(error.contains("cannot be combined"), "{error}");
+
+    // Either selection alone compiles; an invalid regex is a validation
+    // error naming the pattern.
+    let mut only_include = args.clone();
+    only_include.table_prefix = None;
+    assert!(backup_selector(&only_include).is_ok());
+    let mut bad_regex = only_include.clone();
+    bad_regex.include_objects = vec!["re:(unclosed".to_string()];
+    let error = backup_selector(&bad_regex).unwrap_err().to_string();
+    assert!(error.contains("(unclosed"), "{error}");
+}
+
+#[tokio::test]
+async fn no_selection_exports_full_schema_without_coverage() {
+    let dest = scratch("scoped_none");
+    let fake = BackupFake::new(
+        two_object_catalog(),
+        vec![
+            ("[dbo].[items]", vec![items_data_row()]),
+            (
+                "[dbo].[other]",
+                vec![FakeItem::Row(row(&[("id", int(7)), ("note", text("x"))]))],
+            ),
+        ],
+    );
+    let manifest = backup_database(&mut [fake], &dest, &opts()).await.unwrap();
+
+    // The default options keep the full-schema behavior: every object in
+    // the tree, both tables dumped, and no coverage recorded.
+    let set = tsql_util_tool_v2::description::read_description(&dest).unwrap();
+    assert_eq!(set.tables.len(), 2);
+    assert_eq!(set.views.len(), 2);
+    assert_eq!(set.procedures.len(), 1);
+    assert_eq!(set.functions.len(), 1);
+    assert_eq!(set.synonyms.len(), 1);
+    assert_eq!(manifest.tables.len(), 2);
+    let meta = std::fs::read_to_string(dest.join("meta.toml")).unwrap();
+    assert!(!meta.contains("[coverage]"), "{meta}");
+}
+
+#[tokio::test]
+async fn empty_selection_publishes_nothing() {
+    let dest = scratch("scoped_empty");
+    let fake = BackupFake::new(two_object_catalog(), vec![]);
+    let mut options = opts();
+    options.selector = ObjectSelector::new(&["dbo.nomatch*".to_string()], &[]).unwrap();
+    options.explicit_selection = true;
+    let error = backup_database(&mut [fake], &dest, &options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no object matches the selection"),
+        "{error}"
+    );
+    // Nothing was published: no manifest, no description tree — the
+    // destination is still empty.
+    assert!(!dest.join("manifest.toml").exists());
+    assert!(!dest.join("meta.toml").exists());
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn exclude_table_stays_data_only() {
+    let dest = scratch("scoped_exclude_data");
+    let fake = BackupFake::new(
+        two_object_catalog(),
+        vec![("[dbo].[items]", vec![items_data_row()])],
+    );
+    let mut options = opts();
+    options.selector =
+        ObjectSelector::new(&["dbo.items".to_string(), "dbo.other".to_string()], &[]).unwrap();
+    options.explicit_selection = true;
+    options.exclude_tables = vec!["dbo.other".to_string()];
+    let manifest = backup_database(&mut [fake], &dest, &options).await.unwrap();
+
+    // The excluded table's schema is still exported ...
+    let set = tsql_util_tool_v2::description::read_description(&dest).unwrap();
+    assert_eq!(set.tables.len(), 2);
+    // ... but its data is not: only the non-excluded table was dumped.
+    assert_eq!(manifest.tables.len(), 1);
+    assert_eq!(manifest.tables[0].table, "dbo.items");
+    assert!(dest.join("data/dbo.items.parquet").exists());
+    assert!(!dest.join("data/dbo.other.parquet").exists());
+}
+
+#[tokio::test]
+async fn coverage_written_for_explicit_selection() {
+    let dest = scratch("scoped_coverage");
+    let fake = BackupFake::new(two_object_catalog(), vec![]);
+    let mut options = opts();
+    options.selector = ObjectSelector::from_table_prefix("dbo.").unwrap();
+    options.explicit_selection = true;
+    options.skip_data = true;
+    backup_database(&mut [fake], &dest, &options).await.unwrap();
+    let meta = std::fs::read_to_string(dest.join("meta.toml")).unwrap();
+    assert!(meta.contains("[coverage]"), "{meta}");
+    assert!(meta.contains("include = [\"dbo.\"]"), "{meta}");
 }

@@ -193,14 +193,16 @@ Back up a live SQL Server database into a description tree **plus complete,
 validated Parquet snapshots**.
 
 ```
-tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--table-prefix <PFX>] [--skip-data] [--emit-sql] [-j|--jobs <N>] [--archive] [--chunk-rows <N>] [--plan-only]
+tsql-util backup -o <OUT_DIR> [--db-name <NAME>] [--include-object <PATTERN>]... [--table-prefix <PFX>] [--exclude-table <PATTERN>]... [--skip-data] [--emit-sql] [-j|--jobs <N>] [--archive] [--chunk-rows <N>] [--split-tables] [--db-snapshot] [--plan-only]
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `-o, --output <DIR>` | backup directory (created if missing) |
 | `--db-name <NAME>` | database to back up; overrides the connection string's database |
-| `--table-prefix <PFX>` | dump only tables whose `schema.name`/bare name starts with this prefix (descriptions still cover every table) |
+| `--include-object <PATTERN>` | back up only the objects matching these patterns: case-insensitive globs with `*` (`dbo.Log*`, `*Report`) or `re:` regexes (`re:^dbo\.(Log|Audit)`), tested on the bare and `schema.name` of **every** object kind (tables, views, procedures, functions, types, indexes, synonyms). Repeatable or comma-separated (commas inside `()`, `[]`, `{}` do not split). Recorded as `[coverage]` in `meta.toml`; a selection matching nothing aborts before anything is written. Cannot be combined with `--table-prefix` |
+| `--table-prefix <PFX>` | dump only tables whose `schema.name`/bare name starts with this prefix: a case-insensitive literal or a searched regex with `re:` (`re:^dbo\.Log`). The selection also scopes the schema export — descriptions, SQL sidecars, data files and the manifest cover only the selected objects. Cannot be combined with `--include-object` |
+| `--exclude-table <PATTERN>` | skip the data of tables matching this glob or `re:` regex (descriptions still cover every table) |
 | `--skip-data` | description-only backup: TOML tree, no data files, no `manifest.toml` |
 | `--emit-sql` | also export formatted `.sql` sidecars under `<output>/sql/` |
 | `-j, --jobs <N>` | tables pulled concurrently, one database connection each (see [Parallel workers](#parallel-workers-jobs)) |
@@ -216,6 +218,29 @@ order, same row counts and sha256); on the first table error no new tables
 are started, every `.tmp` file is removed and **no manifest is written**.
 Parallel connections do not form one point-in-time snapshot — neither did
 the sequential backup, which uses no snapshot transaction.
+
+**Scoped backups.** `--include-object` / `--table-prefix` select which
+objects the backup covers: every catalog step (types, columns,
+constraints, indexes, modules, synonyms) is gated on the selection, so a
+scoped description tree never contains out-of-scope objects, and a later
+diff against a full snapshot narrows the full side to the scoped
+`[coverage]` instead of reporting out-of-scope objects as drops. An
+explicit selection is recorded as `[coverage]` in `meta.toml` (absent for
+full backups), and a selection that matches **nothing** is an error — a
+silent empty backup is never published. Missing prerequisites (e.g. a
+selected procedure referencing an unselected type) are reported as
+warnings instead of failing the backup.
+
+**View column metadata.** For every view the backup captures the column
+list from the live catalog (name, ordinal position, data type,
+nullability) and marks the description `columns_origin = "catalog"`.
+When the catalog query fails or a view exposes no columns, the backup
+falls back to parser-provenance columns (`columns_origin = "parser"`)
+and a warning names the view. The catalog is authoritative: two views
+differ (in `diff`) by column metadata only when **both** sides are
+catalog-origin; otherwise comparison falls back to name sequence.
+Prisma generation maps catalog-origin view fields through the same
+type mapping as tables; an unmapped type is an error naming the view.
 
 ### `restore`
 
@@ -319,6 +344,29 @@ non-zero error instead of corrupting the terminal. Destructive actions are
 guarded by mandatory confirmations; the TUI never bypasses preflight and
 never shells out to the CLI.
 
+The TUI's **project pane** (from the Migrate screen) shows three views of
+one migration project: the migration files with their state (applied /
+pending / drifted / missing / unknown), the generation history from
+`_generation/`, and the database's applied-version history (or
+`fresh target` / `unreachable` when the tracker probe finds no table or
+cannot connect). On any applied version you can:
+
+- **`a` — apply through**: preview and run every pending step up to and
+  including the selected version;
+- **`r` — revert to**: preview and roll back every applied version above
+  the selected one (the selected version is kept);
+- **`R` — revert all**: roll the database back to the baseline.
+
+The preview lists the target label and the ordered steps; blocked plans
+are shown with the block reasons (missing file, drift, irreversible
+down, out-of-order state) and cannot be confirmed. Confirmation is a
+typed `yes`; the run re-resolves the plan, and if another runner changed
+the tracker since the preview the range stops and reports the change
+instead of re-planning around it.
+
+`migrate new` from the TUI follows the same outcomes as the CLI
+(Published / Draft / NoChanges) and shows the artifact paths.
+
 ### `migrate`
 
 Author and apply auditable migrations. `tsql-util migrate <SUBCOMMAND>`;
@@ -340,19 +388,68 @@ current directory.
 Author a new schema migration file.
 
 ```
-tsql-util migrate new <NAME> [-C <PROJECT>] [--from-source <DIR> --from-target <DIR>] [--author <WHO>]
+tsql-util migrate new <NAME> [-C <PROJECT>] [--from-source <DIR> --from-target <DIR>] [--author <WHO>] [--blank]
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `-C, --project <DIR>` | migration project dir (default: current directory) |
-| `--from-source` / `--from-target` | generate the up/down body from a description diff (must be passed together) |
+| `--from-source` / `--from-target` | generate the up/down body from a description diff (must be passed together); wins over the `[snapshots]` pair in `migrate.toml` |
 | `--author <WHO>` | author identity; defaults to `migrate.toml` `default_author` |
+| `--blank` | write today's empty scaffold; ignores `[snapshots]` and refuses `--from-source`/`--from-target` |
 
-`new` writes **legacy-format files** (`<UTC timestamp>_<slug>.sql` with
-`-- migrate:up` / `-- migrate:down` markers and GO-delimited batches).
-Authored downs are hand-written: an automatic down that cannot be proven is
-**refused, never fabricated**.
+Without flags, the input pair comes from the `[snapshots]` section of
+`migrate.toml` (`source` = before, `target` = after — both or neither).
+`--blank` ignores the pair. Every input mode is **fully offline**: no
+database is ever connected to.
+
+With a snapshot pair, `new` runs the authoring pipeline: scoped diff
+under `[objects]` → human-readable report in `_diff/` → annotation-only
+draft in `_drafts/` → SQL rendering (per-operation templates from
+`[generation.templates]`, when configured) → validation → publish. The
+outcome is one of:
+
+- **Published** — the up section rendered completely; the runnable
+  migration lands in `migrations/<version>_<slug>.sql` (legacy format:
+  `-- migrate:up` / `-- migrate:down` markers, GO-delimited batches) and
+  the draft is removed. A down section is published only when fully
+  reversible; otherwise it carries the commented inverse plus one manual
+  marker and reads as irreversible.
+- **Draft** — the up section could not be fully rendered under the `warn`
+  policy (`[generation] on_generation_error = "warn"`): the draft in
+  `_drafts/` is rewritten with the rendered SQL and `-- tsql-util:manual`
+  markers at every unresolved change, warnings go to stderr, nothing is
+  published. Draft files end in `.draft.sql` and can **never** be
+  discovered as runnable migrations.
+- **NoChanges** — the snapshots are identical: report + record only.
+- **Blank** — no pair (or `--blank`): today's empty scaffold.
+
+Under the default **error** policy an incomplete up is refused with a
+message listing the unresolved change ids and naming the report and draft
+paths. Every attempt (published, draft, no-changes or failed) also writes
+a generation record to `_generation/<run-id>.json`.
+
+Authored downs are hand-written: an automatic down that cannot be proven
+is **refused, never fabricated**.
+
+#### `migrate snapshot`
+
+Capture a database profile's selected schema into a snapshot slot —
+schema only, no data, no manifest.
+
+```
+tsql-util migrate snapshot --from <source|target> --as <source|target> [-C <PROJECT>]
+```
+
+`--from` selects the connection profile `[database.source|target]` in
+`migrate.toml` (which names the environment variable holding the
+connection string — credentials never live in the project); `--as` picks
+the `[snapshots].source|target` slot the description tree is written
+into. The command refuses a profile captured into its own slot or an
+empty destination **before connecting** (an existing non-empty snapshot
+is never silently overwritten), prints `target database: <label>` before
+connecting, and honors the `[objects]` scope. Snapshots captured this
+way feed `migrate new` and its report/diff artifacts.
 
 #### `migrate up`
 

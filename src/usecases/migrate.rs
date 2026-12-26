@@ -7,46 +7,69 @@
 //! failure run ids go to stderr, and every failure is a [`ToolError`] so
 //! the caller exits non-zero.
 //!
-//! Live commands (`up`, `rollback/down`, `status`, `load`, `history`)
-//! connect through `DATABASE_CONNECTION` exactly like `backup`/`restore`;
-//! credentials are never printed. `status` deliberately works without a
+//! Live commands (`up`, `rollback/down`, `status`, `load`, `history`,
+//! `snapshot`) resolve their database through `[database.target]` when
+//! it is configured (that named variable only — no fallback) and
+//! through the legacy `DATABASE_CONNECTION` otherwise; credentials are
+//! never printed, and every message names only the redacted
+//! `host,port/database` label. `status` deliberately works without a
 //! configured database (the tracker is then treated as empty), so a
 //! fresh project can be inspected before any connection exists.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use clap::ValueEnum;
+
+use crate::backup::extract_descriptions_selected;
 use crate::data::legacy_csv::convert_legacy_csv;
 use crate::data::manifest::TableSnapshot;
 use crate::data::plan::{TablePolicy, plan_data_change_with_progress};
 use crate::data::snapshot::validate_snapshot;
 use crate::data::stream_plan::write_bundle_streaming;
-use crate::db::DbSession;
-use crate::description::{Engine, TableDescription};
-use crate::error::ToolError;
-use crate::migration::diagnostics::DIAGNOSTICS_DIR;
-use crate::migration::file::{parse_migration_filename, write_schema_migration};
-use crate::migration::history::{HistoryEvent, append_history};
-use crate::migration::repository::{
-    HistoryRow, MigrationState, compute_status, discover_migrations, legacy_up_checksum,
-    read_applied, read_history,
+use crate::db::{
+    ConnectionRole, DatabaseProvider, DbSession, DbValue, SqlServerProvider, SqlServerSession,
+    provider_for_role,
 };
-use crate::migration::rollback::apply_down_in_project;
+use crate::description::{
+    DescriptionSet, Engine, MetaDescription, SchemaCoverage, TableDescription, write_description,
+};
+use crate::error::ToolError;
+use crate::migration::authoring::{
+    GenerationRecord, ReportContext, ScopedDiff, assemble_draft, draft_skeleton, render_changes,
+    render_report, rewrite_draft, validate_assembled, write_generation_record, write_report,
+    write_report_and_draft,
+};
+use crate::migration::config::OnGenerationError;
+use crate::migration::diagnostics::DIAGNOSTICS_DIR;
+use crate::migration::file::{MANUAL_MARKER, parse_migration_filename, write_schema_migration};
+use crate::migration::history::{HistoryEvent, append_history};
+use crate::migration::plan::{
+    PlanBlock, PlanDirection, VersionPlan, VersionTarget, plan_to_version,
+};
+use crate::migration::repository::{
+    AppliedMigration, HistoryRow, MigrationState, compute_status, discover_migrations,
+    legacy_up_checksum, read_applied, read_history,
+};
+use crate::migration::rollback::{apply_down_in_project, apply_down_in_project_expected};
 use crate::migration::runner::{
-    apply_schema_down_in_project, apply_schema_up_in_project, apply_up_in_project, new_run_id,
-    utc_now_text, utc_version_from_unix, utc_version_now,
+    ExpectedNext, apply_schema_down_in_project, apply_schema_down_in_project_expected,
+    apply_schema_up_in_project, apply_schema_up_in_project_expected, apply_up_in_project,
+    apply_up_in_project_expected, new_run_id, utc_now_text, utc_version_from_unix, utc_version_now,
 };
 use crate::migration::tracker::{ensure_tracking_schema, record_applied};
 use crate::migration::{
-    MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta, RollbackKind, write_bundle,
+    MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta, RollbackKind,
+    read_migration_config, write_bundle,
 };
+use crate::object_selector::ObjectSelector;
 use crate::sql::split_go_batches;
 use crate::table_filter::TableFilter;
-use crate::usecases::live::{connection_configured, session_from_env};
-use crate::usecases::offline::diff_to_sql;
+use crate::usecases::live::connection_configured;
 
 // ---------------------------------------------------------------------------
 // init
@@ -86,11 +109,47 @@ compatibility_level = 140
 # [[data_tables]]
 # table = "dbo.Gizmo"
 # key_columns = ["GizmoId"]
+
+# Object scope for snapshot capture: case-insensitive globs or `re:`
+# regexes; an empty include selects everything, excludes always win.
+# [objects]
+# include = ["dbo.*"]
+# exclude = ["dbo.Audit*"]
+
+# Snapshot pair for `migrate new`: source = before, target = after.
+# [snapshots]
+# source = "_snap/before"
+# target = "_snap/after"
+
+# Database profiles: NAMES of environment variables holding the
+# connection strings; the values are never stored in the project.
+# [database.source]
+# connection_env = "MIGRATE_SOURCE_CONNECTION"
+# [database.target]
+# connection_env = "MIGRATE_TARGET_CONNECTION"
+
+# Generation policy: "error" (the default) fails the run when a change
+# cannot be rendered; "warn" publishes a draft with manual markers.
+# [generation]
+# on_generation_error = "error"
+
+# Per-operation templates; the binding applies to both directions.
+# [generation.templates.alter_column]
+# sql = "templates/alter_column.sql.j2"
+# message = "templates/alter_column.md.j2"
 "#;
 
-/// Initialize a migration project: `migrate.toml`, `migrations/` and a
+/// README scaffolded by [`run_init`]: static project documentation of
+/// the migration workflow and every `migrate.toml` setting. Never
+/// regenerated — an existing `README.md` is kept, even with `--force`.
+pub const README_TEMPLATE: &str = include_str!("../migration/readme_template.md");
+
+/// Initialize a migration project: `migrate.toml`, `migrations/`, a
 /// `.gitignore` covering `_diagnostics/` (local failure traces, T3-P7A)
-/// and `.env` (connection settings).
+/// and `.env` (connection settings), and a `README.md` explaining the
+/// workflow. `--force` overwrites an existing `migrate.toml` but NEVER
+/// an existing `README.md`: project documentation is preserved once
+/// written.
 pub fn run_init(args: InitArgs) -> Result<(), ToolError> {
     let project = &args.project;
     fs::create_dir_all(project)?;
@@ -102,6 +161,10 @@ pub fn run_init(args: InitArgs) -> Result<(), ToolError> {
         )));
     }
     fs::write(&config_path, INIT_CONFIG_TEMPLATE)?;
+    let readme_path = project.join("README.md");
+    if !readme_path.exists() {
+        fs::write(&readme_path, README_TEMPLATE)?;
+    }
     fs::create_dir_all(project.join("migrations"))?;
     ensure_gitignore(project)?;
     println!("initialized migration project in {}", project.display());
@@ -198,18 +261,178 @@ pub struct NewArgs {
     pub from_target: Option<PathBuf>,
     /// Author identity; defaults to the project's `default_author`.
     pub author: Option<String>,
+    /// Write today's blank scaffold; refuses a snapshot pair and never
+    /// runs the authoring pipeline.
+    pub blank: bool,
 }
 
-/// Author a new schema migration `<UTC timestamp>_<slug>.sql` in the
-/// project's migrations directory.
+/// Typed result of [`run_new`] so the CLI and TUI can present each
+/// outcome differently (paths, pending manual work, or a plain
+/// scaffold) without re-deriving it from stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewOutcome {
+    /// Complete up SQL published as `migrations/<version>_<slug>.sql`;
+    /// the draft was removed after publication.
+    Published {
+        /// The published migration file.
+        sql: PathBuf,
+        /// `_diff/<version>_<slug>.schema-diff.md`.
+        report: PathBuf,
+        /// `_generation/<run-id>.json`.
+        record: PathBuf,
+    },
+    /// Incomplete up under the `warn` policy: the draft was rewritten
+    /// with rendered SQL and manual markers; nothing was published.
+    Draft {
+        /// `_drafts/<version>_<slug>.draft.sql`.
+        draft: PathBuf,
+        /// `_diff/<version>_<slug>.schema-diff.md`.
+        report: PathBuf,
+        /// `_generation/<run-id>.json`.
+        record: PathBuf,
+        /// Number of unresolved manual steps.
+        failures: usize,
+    },
+    /// The snapshots are identical: report and record written, no
+    /// version published.
+    NoChanges {
+        /// `_diff/<version>_<slug>.schema-diff.md`.
+        report: PathBuf,
+        /// `_generation/<run-id>.json`.
+        record: PathBuf,
+    },
+    /// No snapshot pair (or `--blank`): today's empty scaffold.
+    Blank {
+        /// The scaffolded migration file.
+        sql: PathBuf,
+    },
+}
+
+/// One authoring attempt's immutable context, stamped into the
+/// generation record at the end.
+struct NewAttempt {
+    run_id: String,
+    started_at: String,
+    started: Instant,
+    version: String,
+    slug: String,
+    mode: &'static str,
+    source: String,
+    target: String,
+}
+
+/// Write the generation record of a finished attempt.
+fn finish_record(
+    project: &Path,
+    at: &NewAttempt,
+    outcome: &str,
+    artifacts: &[PathBuf],
+    changes: usize,
+    failures: usize,
+    diagnostics: Vec<String>,
+) -> Result<PathBuf, ToolError> {
+    let rec = GenerationRecord {
+        run_id: at.run_id.clone(),
+        started_at: at.started_at.clone(),
+        finished_at: utc_now_text(),
+        duration_ms: at.started.elapsed().as_millis() as u64,
+        version: at.version.clone(),
+        slug: at.slug.clone(),
+        mode: at.mode.to_string(),
+        outcome: outcome.to_string(),
+        source: at.source.clone(),
+        target: at.target.clone(),
+        artifacts: artifacts
+            .iter()
+            .map(|path| project_relative(project, path))
+            .collect(),
+        changes,
+        failures,
+        diagnostics,
+    };
+    write_generation_record(project, &rec)
+}
+
+/// Redacted label of a snapshot path: project-relative when the path is
+/// inside the project, else the path as given. Never a credential.
+fn project_relative(project: &Path, path: &Path) -> String {
+    match path.strip_prefix(project) {
+        Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+        Ok(rel) => rel.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Split an assembled authoring text into its (up, down) section
+/// bodies, dropping the header. Callers validate the marker structure
+/// (exactly one of each, up first) before splitting.
+fn split_assembled_sections(text: &str) -> (String, String) {
+    let mut up = String::new();
+    let mut down = String::new();
+    let mut state = 0u8;
+    for line in text.lines() {
+        if line.trim().eq_ignore_ascii_case("-- migrate:up") {
+            state = 1;
+            continue;
+        }
+        if line.trim().eq_ignore_ascii_case("-- migrate:down") {
+            state = 2;
+            continue;
+        }
+        match state {
+            1 => {
+                up.push_str(line);
+                up.push('\n');
+            }
+            2 => {
+                down.push_str(line);
+                down.push('\n');
+            }
+            _ => {}
+        }
+    }
+    (up.trim().to_string(), down.trim().to_string())
+}
+
+/// Insert one extra line at the end of the up section (right before
+/// the `-- migrate:down` marker) of an assembled authoring text.
+fn insert_before_down_marker(text: &str, line: &str) -> String {
+    let mut out = String::with_capacity(text.len() + line.len() + 2);
+    let mut inserted = false;
+    for current in text.lines() {
+        if !inserted && current.trim().eq_ignore_ascii_case("-- migrate:down") {
+            out.push_str(line);
+            out.push('\n');
+            inserted = true;
+        }
+        out.push_str(current);
+        out.push('\n');
+    }
+    out
+}
+
+/// Author a new schema migration through the T7 authoring pipeline.
 ///
-/// The author comes from `--author`, else `migrate.toml`'s
-/// `default_author`, else the command fails: an audit header is never
-/// guessed. With `--from-source/--from-target` the up section embeds the
-/// full schema diff from `emit_schema_sql`; the down section stays empty
-/// until reviewed by hand (an unprovable automatic down is refused by
-/// the runner, never fabricated here).
-pub fn run_new(args: NewArgs) -> Result<(), ToolError> {
+/// Input resolution: `--from-source`/`--from-target` (both or neither)
+/// win over the `[snapshots]` pair in `migrate.toml` (which must be
+/// complete when used); `--blank` refuses the flag pair and forces
+/// today's empty scaffold. With a pair, the flow is fully offline:
+/// validate inputs → scoped diff under `[objects]` → write the report
+/// and the annotation-only draft → render → assemble → validate →
+/// publish a runnable migration only when the up section is complete
+/// (then remove the draft) → write the generation record. A database is
+/// never connected to.
+///
+/// Outcomes: [`NewOutcome::Published`] (complete up; the down section
+/// carries the real inverse only when fully reversible, else a
+/// commented inverse plus one manual marker so the bundle reads as
+/// irreversible), [`NewOutcome::Draft`] (incomplete up under the `warn`
+/// policy: the draft is rewritten with rendered SQL and manual markers,
+/// warnings on stderr), [`NewOutcome::NoChanges`] (identical
+/// snapshots: report + record only) and [`NewOutcome::Blank`]. Under
+/// the `error` policy an incomplete up records `failed` and returns an
+/// `Err` whose message lists the report and draft paths.
+pub fn run_new(args: NewArgs) -> Result<NewOutcome, ToolError> {
     let (cfg, _files) = load_project(&args.project)?;
     let author = match args.author.as_deref().map(str::trim) {
         Some(author) if !author.is_empty() => author.to_string(),
@@ -226,23 +449,474 @@ pub fn run_new(args: NewArgs) -> Result<(), ToolError> {
     let slug = slugify(&args.name)?;
     let version = utc_version_now();
 
-    let up_sql = match (&args.from_source, &args.from_target) {
-        (Some(source), Some(target)) => diff_to_sql(source, target, true)?,
-        (None, None) => String::new(),
+    // Input validation: the flag pair must be complete, --blank refuses
+    // it, and a config pair must be complete when it is the fallback.
+    let flag_pair = match (&args.from_source, &args.from_target) {
+        (Some(source), Some(target)) => Some((source.clone(), target.clone())),
+        (None, None) => None,
         _ => {
             return Err(ToolError::Validation(
                 "--from-source and --from-target must be given together".into(),
             ));
         }
     };
+    if args.blank && flag_pair.is_some() {
+        return Err(ToolError::Validation(
+            "--blank cannot be combined with --from-source/--from-target".into(),
+        ));
+    }
+    let pair = match flag_pair {
+        Some(pair) => Some(pair),
+        None => match (&cfg.snapshots.source, &cfg.snapshots.target) {
+            (Some(source), Some(target)) => Some((source.clone(), target.clone())),
+            (None, None) => None,
+            _ => {
+                return Err(ToolError::Validation(
+                    "[snapshots] in migrate.toml must set both source and target".into(),
+                ));
+            }
+        },
+    };
 
-    let root = args.project.join(&cfg.migrations_dir);
-    let path = write_schema_migration(&root, &version, &slug, &author, &up_sql, "")?;
+    // No pair at all (or --blank): today's blank scaffold, published
+    // straight away; the authoring pipeline and the generation log are
+    // not involved.
+    let Some((source_dir, target_dir)) = pair.filter(|_| !args.blank) else {
+        let root = args.project.join(&cfg.migrations_dir);
+        let sql = write_schema_migration(&root, &version, &slug, &author, "", "")?;
+        return Ok(NewOutcome::Blank { sql });
+    };
+
+    // Missing snapshot directories are input errors; a database is
+    // never connected to on this path.
+    for (label, dir) in [("source", &source_dir), ("target", &target_dir)] {
+        if !dir.is_dir() {
+            return Err(ToolError::Validation(format!(
+                "{label} snapshot directory does not exist: {}",
+                dir.display()
+            )));
+        }
+    }
+
+    let selector = cfg.objects.selector()?;
+    let diff = ScopedDiff::load(&source_dir, &target_dir, &selector)?;
+
+    let attempt = NewAttempt {
+        run_id: new_run_id(),
+        started_at: utc_now_text(),
+        started: Instant::now(),
+        version: version.clone(),
+        slug: slug.clone(),
+        mode: if cfg.generation.on_generation_error == OnGenerationError::Warn {
+            "warn"
+        } else {
+            "error"
+        },
+        source: project_relative(&args.project, &source_dir),
+        target: project_relative(&args.project, &target_dir),
+    };
+    let ctx = ReportContext {
+        version,
+        slug,
+        author,
+        source_label: attempt.source.clone(),
+        target_label: attempt.target.clone(),
+        generated_at: attempt.started_at.clone(),
+    };
+    let mut diagnostics: Vec<String> = diff
+        .missing_prerequisites
+        .iter()
+        .map(|missing| {
+            format!(
+                "missing prerequisite: {} requires {}",
+                missing.object, missing.requires
+            )
+        })
+        .collect();
+
+    // No changes: report + record, nothing published, no draft.
+    if diff.records.is_empty() {
+        let report = write_report(&args.project, &ctx, &render_report(&diff, &ctx))?;
+        let record = finish_record(
+            &args.project,
+            &attempt,
+            "no_changes",
+            &[report.clone()],
+            0,
+            0,
+            diagnostics,
+        )?;
+        return Ok(NewOutcome::NoChanges { report, record });
+    }
+
+    // Review artifacts first: the report and the annotation-only draft
+    // exist before any SQL is rendered, so a failure still leaves the
+    // reviewable evidence on disk.
+    let report_text = render_report(&diff, &ctx);
+    let skeleton = draft_skeleton(&diff);
+    let annotation_only = assemble_draft(&ctx, &skeleton, &BTreeMap::new(), &BTreeMap::new());
+    let artifacts = write_report_and_draft(&args.project, &ctx, &report_text, &annotation_only)?;
+
+    // Render under the configured policy and templates.
+    let render = render_changes(&diff, &cfg.generation, &args.project);
+    let failures = render.failures.len();
+    for failure in &render.failures {
+        diagnostics.push(format!("{}: {}", failure.change_id, failure.message));
+    }
+    for message in &render.messages {
+        diagnostics.push(message.clone());
+    }
+
+    if render.up_complete {
+        // Complete up: assemble with the rendered SQL, validate, publish
+        // atomically, remove the draft, record the outcome.
+        let empty = BTreeMap::new();
+        let down_map = if render.down_complete {
+            &render.down
+        } else {
+            &empty
+        };
+        let mut assembled = assemble_draft(&ctx, &skeleton, &render.up, down_map);
+        if !render.down_complete {
+            // Commented inverse plus one manual marker: the bundle reads
+            // the down as unfinished work, i.e. irreversible.
+            assembled.push_str(&format!(
+                "{MANUAL_MARKER} down the automatic inverse is incomplete; author it by hand\n"
+            ));
+        }
+        validate_assembled(&assembled, true)?;
+        let (up_sql, down_sql) = split_assembled_sections(&assembled);
+        let root = args.project.join(&cfg.migrations_dir);
+        let sql = write_schema_migration(
+            &root,
+            &attempt.version,
+            &attempt.slug,
+            &ctx.author,
+            &up_sql,
+            &down_sql,
+        )?;
+        fs::remove_file(&artifacts.draft)?;
+        let record = finish_record(
+            &args.project,
+            &attempt,
+            "published",
+            &[sql.clone(), artifacts.report.clone()],
+            diff.records.len(),
+            failures,
+            diagnostics,
+        )?;
+        return Ok(NewOutcome::Published {
+            sql,
+            report: artifacts.report,
+            record,
+        });
+    }
+
+    // Incomplete up: rewrite the draft with the rendered SQL, the
+    // manual markers of the failed changes and — under the error
+    // policy — the list of change ids skipped after the first failure.
+    let mut draft_text = assemble_draft(&ctx, &skeleton, &render.up, &BTreeMap::new());
+    if !render.skipped.is_empty() {
+        draft_text = insert_before_down_marker(
+            &draft_text,
+            &format!(
+                "-- skipped after the first failure (policy error): {}",
+                render.skipped.join(", ")
+            ),
+        );
+    }
+    rewrite_draft(&artifacts.draft, &draft_text)?;
+
+    if cfg.generation.on_generation_error == OnGenerationError::Warn {
+        for failure in &render.failures {
+            eprintln!(
+                "warning: change {} could not be rendered: {}",
+                failure.change_id, failure.message
+            );
+        }
+        let record = finish_record(
+            &args.project,
+            &attempt,
+            "draft",
+            &[artifacts.draft.clone(), artifacts.report.clone()],
+            diff.records.len(),
+            failures,
+            diagnostics,
+        )?;
+        return Ok(NewOutcome::Draft {
+            draft: artifacts.draft,
+            report: artifacts.report,
+            record,
+            failures,
+        });
+    }
+
+    // Error policy: record the failed attempt, then refuse with the
+    // review artifacts named so the operator can finish them by hand.
+    finish_record(
+        &args.project,
+        &attempt,
+        "failed",
+        &[artifacts.draft.clone(), artifacts.report.clone()],
+        diff.records.len(),
+        failures,
+        diagnostics,
+    )?;
+    let failed_ids = render
+        .failures
+        .iter()
+        .map(|failure| failure.change_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ToolError::Validation(format!(
+        "migration generation failed with {failures} unresolved manual step(s) ({failed_ids}); \
+         report: {}; draft: {}",
+        artifacts.report.display(),
+        artifacts.draft.display(),
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// snapshot capture
+// ---------------------------------------------------------------------------
+
+/// One of the project's two configured snapshot slots. The same word
+/// names a database profile (`--from`) and a snapshot destination
+/// (`--as`); the two roles are independent, so capturing the target
+/// database into the before-state slot is as valid as the conventional
+/// pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SnapshotSlot {
+    /// The before-state slot (`[snapshots].source`).
+    Source,
+    /// The after-state slot (`[snapshots].target`).
+    Target,
+}
+
+impl SnapshotSlot {
+    /// Section key in `migrate.toml` (`[snapshots].<key>` /
+    /// `[database.<key>]`).
+    fn key(self) -> &'static str {
+        match self {
+            SnapshotSlot::Source => "source",
+            SnapshotSlot::Target => "target",
+        }
+    }
+}
+
+/// Arguments of [`run_snapshot`], as parsed from the `migrate snapshot`
+/// command.
+#[derive(Debug, Clone)]
+pub struct SnapshotArgs {
+    /// Migration project directory.
+    pub project: PathBuf,
+    /// Database profile to capture from (`[database.<from>]`).
+    pub from: SnapshotSlot,
+    /// Snapshot slot to write into (`[snapshots].<into>`).
+    pub into: SnapshotSlot,
+}
+
+/// Capture the `from` database profile's selected schema into the `into`
+/// snapshot slot — schema only (no data, no manifest): the description
+/// tree every authoring command consumes.
+///
+/// The profile (`[database.<from>]`) and the destination
+/// (`[snapshots].<into>`) must both be configured — an error names the
+/// missing section — and a non-empty destination is refused so an
+/// existing state is never silently replaced. The `[objects]` selection
+/// is applied through the one scoped extractor
+/// (`extract_descriptions_selected`, P3A view fields included); an
+/// explicit selection records `[coverage]`, and prerequisites outside
+/// the selection are reported, never auto-added. The preview line names
+/// the redacted label, never a credential.
+pub async fn run_snapshot(args: SnapshotArgs) -> Result<PathBuf, ToolError> {
+    let cfg = read_migration_config(&args.project)?;
+    let role = match args.from {
+        SnapshotSlot::Source => ConnectionRole::Source,
+        SnapshotSlot::Target => ConnectionRole::Target,
+    };
+    let provider = provider_for_role(&cfg, role)?;
+    let dest = snapshot_destination(&cfg, args.into)?;
+    refuse_non_empty_destination(&dest)?;
+    let selector = cfg.objects.selector()?;
+    let state = if args.into == SnapshotSlot::Source {
+        "before"
+    } else {
+        "after"
+    };
     println!(
-        "created {} (version {version}, author {author})",
-        path.display()
+        "capturing {} (database.{}) into snapshot {} ({}) as the {} state",
+        provider.label(),
+        args.from.key(),
+        args.into.key(),
+        dest.display(),
+        state
     );
+    let mut session = provider.connect().await?;
+    capture_snapshot_with_session(&mut session, &selector, &dest).await?;
+    Ok(dest)
+}
+
+/// The capture body of [`run_snapshot`] against an existing session (the
+/// test seam; the command itself connects through the profile
+/// provider). Extracts the selected set, refuses an explicit selection
+/// that matches nothing (an empty snapshot would poison every later
+/// diff), warns about prerequisites outside the selection, records
+/// `[coverage]` for an explicit selection, and writes the description
+/// tree — creating `dest` only after every check passes.
+pub async fn capture_snapshot_with_session(
+    session: &mut impl DbSession,
+    selector: &ObjectSelector,
+    dest: &Path,
+) -> Result<PathBuf, ToolError> {
+    let (mut set, missing_prerequisites) = extract_descriptions_selected(session, selector).await?;
+    refuse_empty_selection(selector, &set)?;
+    for missing in &missing_prerequisites {
+        eprintln!(
+            "warning: {} requires {} (outside the selection)",
+            missing.object, missing.requires
+        );
+    }
+    let (include, exclude) = selector.patterns();
+    if !(include.is_empty() && exclude.is_empty()) {
+        let meta = set.meta.get_or_insert_with(MetaDescription::default);
+        meta.coverage = Some(SchemaCoverage {
+            include: include.to_vec(),
+            exclude: exclude.to_vec(),
+        });
+    }
+    fs::create_dir_all(dest)?;
+    write_description(dest, &set)?;
+    Ok(dest.to_path_buf())
+}
+
+/// The configured destination of one snapshot slot; an unconfigured
+/// slot is an error naming the section.
+fn snapshot_destination(cfg: &MigrationConfig, into: SnapshotSlot) -> Result<PathBuf, ToolError> {
+    let slot = match into {
+        SnapshotSlot::Source => &cfg.snapshots.source,
+        SnapshotSlot::Target => &cfg.snapshots.target,
+    };
+    slot.clone().ok_or_else(|| {
+        ToolError::Validation(format!(
+            "[snapshots].{} is not configured in migrate.toml; add it to capture into the \
+             {} snapshot",
+            into.key(),
+            into.key()
+        ))
+    })
+}
+
+/// Refuse a destination that already holds anything: a snapshot slot is
+/// an operator-owned state, never silently replaced.
+fn refuse_non_empty_destination(dest: &Path) -> Result<(), ToolError> {
+    let non_empty = dest
+        .is_dir()
+        .then(|| fs::read_dir(dest).map(|mut entries| entries.next().is_some()))
+        .unwrap_or(Ok(false))
+        .unwrap_or(false);
+    if non_empty {
+        return Err(ToolError::Validation(format!(
+            "snapshot destination {} is not empty; move it aside first",
+            dest.display()
+        )));
+    }
     Ok(())
+}
+
+/// An explicit `[objects]` selection that matches no object publishes
+/// nothing: the refusal precedes any directory creation.
+fn refuse_empty_selection(
+    selector: &ObjectSelector,
+    set: &DescriptionSet,
+) -> Result<(), ToolError> {
+    let (include, exclude) = selector.patterns();
+    let explicit = !(include.is_empty() && exclude.is_empty());
+    let empty = set.tables.is_empty()
+        && set.views.is_empty()
+        && set.procedures.is_empty()
+        && set.functions.is_empty()
+        && set.indexes.is_empty()
+        && set.types.is_empty()
+        && set.synonyms.is_empty();
+    if explicit && empty {
+        return Err(ToolError::Validation(
+            "no object matches the [objects] selection; refusing to publish an empty \
+             snapshot"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// project target session
+// ---------------------------------------------------------------------------
+
+/// The database a project command connects to: `[database.target]` when
+/// configured (its named variable only), otherwise the legacy
+/// `DATABASE_CONNECTION` resolution.
+#[derive(Debug)]
+enum ProjectTarget {
+    /// `[database.target]` configured: that env var only, no fallback.
+    Profile(SqlServerProvider),
+    /// Not configured: the legacy `DATABASE_CONNECTION` resolution.
+    LegacyEnv(SqlServerProvider),
+}
+
+/// Resolve the project's target database without connecting. A
+/// configured profile reads its named variable ONLY — a missing, empty
+/// or unparsable value is an error naming the variable, never its value,
+/// and never a fallback to `DATABASE_CONNECTION`. An unconfigured project
+/// keeps the legacy resolution (same `.env` handling and error contract
+/// as the backup commands).
+fn resolve_project_target(cfg: &MigrationConfig) -> Result<ProjectTarget, ToolError> {
+    match cfg.databases.target.as_deref() {
+        Some(var) => Ok(ProjectTarget::Profile(SqlServerProvider::from_env_var(
+            var,
+        )?)),
+        None => Ok(ProjectTarget::LegacyEnv(
+            SqlServerProvider::from_default_env(None)?,
+        )),
+    }
+}
+
+impl ProjectTarget {
+    /// The redacted `host,port/database` label; never a credential.
+    fn label(&self) -> &str {
+        match self {
+            ProjectTarget::Profile(provider) | ProjectTarget::LegacyEnv(provider) => {
+                provider.label()
+            }
+        }
+    }
+
+    /// Open one session with the resolved settings.
+    async fn connect(&self) -> Result<SqlServerSession, ToolError> {
+        match self {
+            ProjectTarget::Profile(provider) | ProjectTarget::LegacyEnv(provider) => {
+                provider.connect().await
+            }
+        }
+    }
+}
+
+/// The session every project command runs against, plus the redacted
+/// label for its messages. `[database.target]` configured → that env var
+/// only (missing/empty/unparsable → error naming the variable, no
+/// fallback); not configured → the existing `DATABASE_CONNECTION`
+/// resolution. No error text can carry a credential.
+pub(crate) async fn project_target_session(
+    project: &Path,
+    cfg: &MigrationConfig,
+) -> Result<(SqlServerSession, String), ToolError> {
+    // Resolution is config/env only today; the project stays in the
+    // signature so per-project overrides can slot in without churn.
+    let _ = project;
+    let target = resolve_project_target(cfg)?;
+    let label = target.label().to_string();
+    let session = target.connect().await?;
+    Ok((session, label))
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +942,9 @@ pub struct UpArgs {
 pub async fn run_up(args: UpArgs) -> Result<(), ToolError> {
     let project = &args.project;
     let (cfg, files) = load_project(project)?;
-    let (mut session, _) = session_from_env(None).await?;
+    let target = resolve_project_target(&cfg)?;
+    println!("target database: {}", target.label());
+    let mut session = target.connect().await?;
     ensure_tracking_schema(&mut session, &cfg).await?;
     let applied = read_applied(&mut session, &cfg).await?;
     let statuses = compute_status(&files, &applied);
@@ -357,7 +1033,9 @@ pub async fn run_down(args: DownArgs) -> Result<(), ToolError> {
         return Err(ToolError::Validation("--steps must be at least 1".into()));
     }
     let (cfg, files) = load_project(&args.project)?;
-    let (mut session, _) = session_from_env(None).await?;
+    let target = resolve_project_target(&cfg)?;
+    println!("target database: {}", target.label());
+    let mut session = target.connect().await?;
     ensure_tracking_schema(&mut session, &cfg).await?;
     let applied = read_applied(&mut session, &cfg).await?;
 
@@ -400,6 +1078,371 @@ pub async fn run_down(args: DownArgs) -> Result<(), ToolError> {
 }
 
 // ---------------------------------------------------------------------------
+// preview / run-to-version (T7-P3C)
+// ---------------------------------------------------------------------------
+
+/// Live-tracker state as observed by a read-only preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackerState {
+    /// The tracker table exists and was read.
+    Known,
+    /// Reachable target with no tracker table yet: nothing is applied,
+    /// so every discovered file is pending.
+    FreshTarget,
+    /// The target was unreachable or refused the tracker read; the
+    /// message never carries credentials. Unknown is never treated as
+    /// empty, so no plan is built for this state.
+    Unavailable(String),
+}
+
+/// Read-only preview of one target-version run, safe to show without a
+/// confirmation step: it never creates the tracker or history tables
+/// and never runs SQL beyond two read-only tracker queries.
+#[derive(Debug, Clone)]
+pub struct VersionPreview {
+    /// Project directory the plan was built from.
+    pub project: PathBuf,
+    /// Display label of the target (`through V` / `revert-to V` /
+    /// `baseline`).
+    pub target_label: String,
+    /// The planned steps, or every reason the target is unsafe. An
+    /// `Err` carrying NO blocks means no plan was built at all
+    /// (tracker [`TrackerState::Unavailable`]); [`run_to_version`]
+    /// refuses any preview without an `Ok` plan.
+    pub plan: Result<VersionPlan, Vec<PlanBlock>>,
+    /// Live-tracker state the plan was built on.
+    pub tracker_state: TrackerState,
+}
+
+/// Outcome of a confirmed range run: what committed, what failed (with
+/// the failing phase and run id) and what was never attempted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeReport {
+    /// Versions this run committed, in execution order.
+    pub committed: Vec<String>,
+    /// The failing step `(version, phase, run_id)`. An empty run id
+    /// marks a step stopped at its preflight before any attempt was
+    /// made (the tracker or the step's file changed mid-run); a
+    /// non-empty run id correlates with the `_diagnostics/<run-id>.json`
+    /// trace and the concise `failed` history row.
+    pub failed: Option<(String, String, String)>,
+    /// Planned versions never attempted, in execution order.
+    pub remaining: Vec<String>,
+}
+
+/// Display label of a target.
+fn target_label(target: &VersionTarget) -> String {
+    match target {
+        VersionTarget::Through(version) => format!("through {version}"),
+        VersionTarget::RevertTo(version) => format!("revert-to {version}"),
+        VersionTarget::Baseline => "baseline".to_string(),
+    }
+}
+
+/// Read the live tracker WITHOUT creating anything (the preview
+/// contract): a reachable target with no tracker table is a fresh
+/// target, and a target that cannot be reached or refuses the read is
+/// reported unavailable — never treated as an empty tracker.
+async fn read_tracker_readonly(
+    session: &mut impl DbSession,
+    cfg: &MigrationConfig,
+) -> (TrackerState, Vec<AppliedMigration>) {
+    let tracking = format!("{}.{}", cfg.tracking_schema, cfg.tracking_table);
+    let probe = match session
+        .query(
+            "SELECT OBJECT_ID(@P1) AS tracker_id",
+            &[DbValue::Text(tracking)],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(source) => return (TrackerState::Unavailable(source.to_string()), Vec::new()),
+    };
+    let exists = probe
+        .first()
+        .and_then(|row| row.get("tracker_id"))
+        .is_some_and(|value| !matches!(value, DbValue::Null));
+    if !exists {
+        return (TrackerState::FreshTarget, Vec::new());
+    }
+    match read_applied(session, cfg).await {
+        Ok(applied) => (TrackerState::Known, applied),
+        Err(source) => (TrackerState::Unavailable(source.to_string()), Vec::new()),
+    }
+}
+
+/// Preview what `target` would run, read-only: the tracker is probed
+/// and read, the plan is built from the live files, and nothing is
+/// created or written. The caller (CLI/TUI) shows the plan for review;
+/// [`run_to_version`] later refuses to act on a stale one.
+///
+/// Session resolution is the project target (`[database.target]` when
+/// configured, otherwise the legacy `DATABASE_CONNECTION` path); a
+/// target that cannot be reached — or a configured profile whose
+/// variable is missing — still yields a preview carrying
+/// [`TrackerState::Unavailable`] so the state is displayable.
+pub async fn preview_to_version(
+    project: &Path,
+    target: VersionTarget,
+) -> Result<VersionPreview, ToolError> {
+    let (cfg, files) = load_project(project)?;
+    let preview = match resolve_project_target(&cfg) {
+        Ok(resolved) => match resolved.connect().await {
+            Ok(mut session) => {
+                preview_with_session(&mut session, project, &cfg, &files, &target).await
+            }
+            Err(source) => unavailable_preview(project, &target, source.to_string()),
+        },
+        Err(source) => unavailable_preview(project, &target, source.to_string()),
+    };
+    Ok(preview)
+}
+
+/// [`preview_to_version`] against an existing session (test seam; the
+/// TUI passes its own session the same way).
+pub async fn preview_to_version_with_session(
+    session: &mut impl DbSession,
+    project: &Path,
+    target: VersionTarget,
+) -> Result<VersionPreview, ToolError> {
+    let (cfg, files) = load_project(project)?;
+    Ok(preview_with_session(session, project, &cfg, &files, &target).await)
+}
+
+/// Build the preview from an open session: probe the tracker read-only,
+/// then plan from the live files (an unreadable tracker builds no
+/// plan).
+async fn preview_with_session(
+    session: &mut impl DbSession,
+    project: &Path,
+    cfg: &MigrationConfig,
+    files: &[MigrationBundle],
+    target: &VersionTarget,
+) -> VersionPreview {
+    let (tracker_state, applied) = read_tracker_readonly(session, cfg).await;
+    // Unknown tracker state is never treated as empty: no plan is
+    // built, and run_to_version refuses a preview without one.
+    let plan = if matches!(tracker_state, TrackerState::Unavailable(_)) {
+        Err(Vec::new())
+    } else {
+        plan_to_version(files, &applied, target)
+    };
+    VersionPreview {
+        project: project.to_path_buf(),
+        target_label: target_label(target),
+        plan,
+        tracker_state,
+    }
+}
+
+/// A preview for a target whose tracker could not be read.
+fn unavailable_preview(project: &Path, target: &VersionTarget, reason: String) -> VersionPreview {
+    VersionPreview {
+        project: project.to_path_buf(),
+        target_label: target_label(target),
+        plan: Err(Vec::new()),
+        tracker_state: TrackerState::Unavailable(reason),
+    }
+}
+
+/// Execute a confirmed version plan one migration at a time (the
+/// project-target session wrapper used by the interface layer); see
+/// [`run_to_version_with_session`] for the exact contract.
+pub async fn run_to_version(preview: &VersionPreview) -> Result<RangeReport, ToolError> {
+    let cfg = read_migration_config(&preview.project)?;
+    let (mut session, _) = project_target_session(&preview.project, &cfg).await?;
+    run_to_version_with_session(&mut session, preview).await
+}
+
+/// Execute a confirmed version plan one migration at a time, stopping
+/// — never re-planning — when the target changes under the run:
+///
+/// * refuses unless the preview plan is `Ok`;
+/// * re-reads the files and the tracker and refuses with no writes
+///   when the recomputed plan no longer equals the confirmed one
+///   (versions, order, checksums and the applied state it was built
+///   on);
+/// * before every step, re-reads the tracker (must equal the plan's
+///   `applied_before` plus/minus the steps this run committed) and
+///   re-checks the step's file checksum;
+/// * runs each step through the existing per-migration runners (own
+///   transaction, diagnostics and history) with the in-lock
+///   `expected_next` guard: `up` refuses when a newer version is
+///   already applied, `down` unless the step is the newest applied
+///   version.
+///
+/// On any failure the committed prefix is reported together with the
+/// failing step and the steps never attempted.
+pub async fn run_to_version_with_session(
+    session: &mut impl DbSession,
+    preview: &VersionPreview,
+) -> Result<RangeReport, ToolError> {
+    let plan = match &preview.plan {
+        Ok(plan) => plan,
+        Err(_) => {
+            return Err(ToolError::Validation(format!(
+                "preview of {} has no confirmed plan to run; \
+                 preview again and resolve its blocks first",
+                preview.target_label
+            )));
+        }
+    };
+    let project = &preview.project;
+    let (cfg, files) = load_project(project)?;
+
+    // Re-read the files and the tracker, then require the recomputed
+    // plan to be the confirmed one exactly. Nothing is written before
+    // this comparison passes.
+    let (tracker_state, applied) = read_tracker_readonly(session, &cfg).await;
+    if let TrackerState::Unavailable(reason) = &tracker_state {
+        return Err(ToolError::Validation(format!(
+            "target changed since preview: the tracker is no longer readable: {reason}"
+        )));
+    }
+    let recomputed = plan_to_version(&files, &applied, &plan.target).map_err(|blocks| {
+        ToolError::Validation(format!(
+            "target changed since preview: {} no longer resolves to a safe plan \
+             ({} block(s))",
+            preview.target_label,
+            blocks.len()
+        ))
+    })?;
+    if recomputed != *plan {
+        return Err(ToolError::Validation(format!(
+            "target changed since preview: the confirmed plan for {} no longer \
+             matches the live files and tracker",
+            preview.target_label
+        )));
+    }
+
+    // The comparison passed, so the run may write: the tracking tables
+    // must exist (a fresh target gets them here, exactly like a first
+    // `migrate up`).
+    ensure_tracking_schema(session, &cfg).await?;
+    run_plan_steps(session, project, &cfg, &recomputed).await
+}
+
+/// One step at a time over a confirmed plan, with the per-step
+/// re-checks that stop the run — never re-plan it — when the target
+/// changes. Every step runs through the existing per-migration
+/// runners, so transactions, diagnostics and history stay exactly as
+/// they are for the bulk commands.
+async fn run_plan_steps(
+    session: &mut impl DbSession,
+    project: &Path,
+    cfg: &MigrationConfig,
+    plan: &VersionPlan,
+) -> Result<RangeReport, ToolError> {
+    let mut report = RangeReport {
+        committed: Vec::new(),
+        failed: None,
+        remaining: Vec::new(),
+    };
+    for (index, step) in plan.steps.iter().enumerate() {
+        // 1. Live tracker must still equal the plan's starting state
+        //    plus (up) / minus (down) the steps this run committed.
+        let live = read_applied(session, cfg).await?;
+        let mut expected = plan.applied_before.clone();
+        match plan.direction {
+            PlanDirection::Up => {
+                for version in &report.committed {
+                    if !expected.contains(version) {
+                        expected.push(version.clone());
+                    }
+                }
+            }
+            PlanDirection::Down => {
+                expected.retain(|version| !report.committed.contains(version));
+            }
+        }
+        expected.sort();
+        expected.dedup();
+        let mut live_versions: Vec<String> = live.iter().map(|row| row.version.clone()).collect();
+        live_versions.sort();
+        live_versions.dedup();
+        if live_versions != expected {
+            // Another actor moved the tracker: stop before this step,
+            // report the committed prefix, never re-plan.
+            report.failed =
+                Some((step.version.clone(), "preflight".to_string(), String::new()));
+            report.remaining = plan.steps[index..]
+                .iter()
+                .map(|s| s.version.clone())
+                .collect();
+            return Ok(report);
+        }
+
+        // 2. The step's file must still carry the planned checksum.
+        let files_now = discover_migrations(&project.join(&cfg.migrations_dir))?;
+        let Some(bundle) = files_now
+            .iter()
+            .find(|bundle| file_version(bundle) == step.version)
+            .filter(|bundle| bundle.checksum == step.checksum)
+        else {
+            report.failed =
+                Some((step.version.clone(), "preflight".to_string(), String::new()));
+            report.remaining = plan.steps[index..]
+                .iter()
+                .map(|s| s.version.clone())
+                .collect();
+            return Ok(report);
+        };
+
+        // 3. Run the step through the existing per-migration runner
+        //    (own transaction, diagnostics and history) with the
+        //    in-lock expected-next guard.
+        let expected_next = ExpectedNext {
+            direction: plan.direction,
+            version: step.version.clone(),
+        };
+        let attempt = match (plan.direction, bundle.sidecars.is_empty()) {
+            (PlanDirection::Up, true) => {
+                apply_schema_up_in_project_expected(
+                    project,
+                    session,
+                    bundle,
+                    cfg,
+                    &expected_next,
+                )
+                .await
+            }
+            (PlanDirection::Up, false) => {
+                apply_up_in_project_expected(project, session, bundle, cfg, &expected_next).await
+            }
+            (PlanDirection::Down, true) => {
+                apply_schema_down_in_project_expected(
+                    project,
+                    session,
+                    bundle,
+                    cfg,
+                    &expected_next,
+                )
+                .await
+            }
+            (PlanDirection::Down, false) => {
+                apply_down_in_project_expected(project, session, bundle, cfg, &expected_next).await
+            }
+        };
+        match attempt {
+            Ok(_) => report.committed.push(step.version.clone()),
+            Err(failure) => {
+                report.failed = Some((
+                    failure.report.version.clone(),
+                    failure.report.phase.clone(),
+                    failure.report.run_id.clone(),
+                ));
+                report.remaining = plan.steps[index + 1..]
+                    .iter()
+                    .map(|s| s.version.clone())
+                    .collect();
+                return Ok(report);
+            }
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
 // status
 // ---------------------------------------------------------------------------
 
@@ -423,8 +1466,14 @@ pub struct StatusArgs {
 /// discovered file is listed as pending, with a warning on stderr.
 pub async fn run_status(args: StatusArgs) -> Result<(), ToolError> {
     let (cfg, files) = load_project(&args.project)?;
-    let applied = if connection_configured() {
-        let (mut session, _) = session_from_env(None).await?;
+    let applied = if cfg.databases.target.is_some() || connection_configured() {
+        // A configured [database.target] has no fallback: a missing or
+        // unparsable variable errors naming the variable.
+        let target = resolve_project_target(&cfg)?;
+        if !args.quiet {
+            println!("target database: {}", target.label());
+        }
+        let mut session = target.connect().await?;
         ensure_tracking_schema(&mut session, &cfg).await?;
         read_applied(&mut session, &cfg).await?
     } else {
@@ -511,7 +1560,9 @@ pub struct LoadArgs {
 ///    never loaded, so they stay pending for `migrate up`.
 pub async fn run_load(args: LoadArgs) -> Result<(), ToolError> {
     let (cfg, files) = load_project(&args.project)?;
-    let (mut session, _) = session_from_env(None).await?;
+    let target = resolve_project_target(&cfg)?;
+    println!("target database: {}", target.label());
+    let mut session = target.connect().await?;
     ensure_tracking_schema(&mut session, &cfg).await?;
 
     if let Some(schema) = &args.schema {
@@ -651,7 +1702,9 @@ pub struct HistoryArgs {
 /// the local diagnostic file exists (the run id correlates both).
 pub async fn run_history(args: HistoryArgs) -> Result<(), ToolError> {
     let (cfg, _files) = load_project(&args.project)?;
-    let (mut session, _) = session_from_env(None).await?;
+    let target = resolve_project_target(&cfg)?;
+    println!("target database: {}", target.label());
+    let mut session = target.connect().await?;
     ensure_tracking_schema(&mut session, &cfg).await?;
     let rows = read_history(&mut session, &cfg).await?;
     if rows.is_empty() {

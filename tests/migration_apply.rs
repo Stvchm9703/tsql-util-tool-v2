@@ -19,10 +19,14 @@ use tsql_util_tool_v2::data::snapshot::{TypedRow, TypedValue};
 use tsql_util_tool_v2::db::{DbRow, DbSession, DbValue};
 use tsql_util_tool_v2::description::Engine;
 use tsql_util_tool_v2::error::ToolError;
+use tsql_util_tool_v2::migration::plan::VersionTarget;
 use tsql_util_tool_v2::migration::runner::{apply_schema_down, apply_schema_up};
 use tsql_util_tool_v2::migration::{
     AttemptReport, Counts, MigrationBundle, MigrationConfig, MigrationKind, MigrationMeta,
-    RollbackKind, apply_up, read_migration, write_bundle,
+    RollbackKind, apply_up, discover_migrations, read_migration, write_bundle,
+};
+use tsql_util_tool_v2::usecases::migrate::{
+    TrackerState, preview_to_version_with_session, run_to_version_with_session,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,6 +67,9 @@ struct DbModel {
     history: Vec<HistoryLite>,
     /// Session temp stage tables.
     stage: BTreeMap<String, Vec<RowMap>>,
+    /// Checksum recorded per applied version (the read side of
+    /// `read_applied`).
+    tracker_checksums: BTreeMap<String, String>,
 }
 
 struct FakeSession {
@@ -84,6 +91,13 @@ struct FakeSession {
     pending: Option<DbModel>,
     /// Table currently in IDENTITY_INSERT ON state.
     identity_insert: Option<String>,
+    /// Tracker table existence for the read-only preview probe (T7-P3C):
+    /// `Some(id)` = the tracker exists, `None` = fresh target.
+    tracker_object_id: Option<i64>,
+    /// When set (T7-P3C), a racing actor's second row appears in the
+    /// tracker once `trigger` is applied: models a tracker that changes
+    /// between the steps of a confirmed range run.
+    tracker_race: Option<(String, String)>,
 }
 
 impl FakeSession {
@@ -96,6 +110,8 @@ impl FakeSession {
             committed: model,
             pending: None,
             identity_insert: None,
+            tracker_object_id: None,
+            tracker_race: None,
         }
     }
 
@@ -252,6 +268,12 @@ impl DbSession for FakeSession {
             return Ok(0);
         }
 
+        if upper.starts_with("IF ") {
+            // Idempotent tracking-schema DDL guards (ensure_tracking_schema
+            // of the range runner, T7-P3C): nothing to model.
+            return Ok(0);
+        }
+
         if upper.starts_with("CREATE TABLE #STAGE_") {
             let name = sql["CREATE TABLE ".len()..]
                 .split(" (")
@@ -295,8 +317,11 @@ impl DbSession for FakeSession {
         }
 
         if sql.starts_with("INSERT INTO dbo.__migrations") {
-            // record_applied: (version, name, applied_at, checksum, checksum_kind).
-            self.active_model().applied.push(text_of(&params[0]));
+            // record_applied: bound (version, name, checksum, checksum_kind).
+            let model = self.active_model();
+            let version = text_of(&params[0]);
+            model.applied.push(version.clone());
+            model.tracker_checksums.insert(version, text_of(&params[2]));
             return Ok(1);
         }
 
@@ -493,6 +518,72 @@ impl DbSession for FakeSession {
                 })
                 .collect();
             return Ok(rows);
+        }
+
+        if sql.starts_with("SELECT OBJECT_ID(@P1) AS tracker_id") {
+            // Read-only preview probe (T7-P3C): does the tracker exist?
+            return Ok(vec![DbRow {
+                columns: vec!["tracker_id".to_string()],
+                values: vec![match self.tracker_object_id {
+                    Some(id) => DbValue::I64(id),
+                    None => DbValue::Null,
+                }],
+            }]);
+        }
+
+        if sql.starts_with(
+            "SELECT version, name, applied_at, checksum, checksum_kind FROM dbo.__migrations",
+        ) {
+            // read_applied (T7-P3C range runs), with an optional
+            // between-steps race: once `trigger` is applied, a foreign
+            // `inject` version appears in the tracker.
+            if let Some((trigger, inject)) = self.tracker_race.clone()
+                && self.committed.applied.iter().any(|v| *v == trigger)
+                && !self.committed.applied.iter().any(|v| *v == inject)
+            {
+                self.committed.applied.push(inject);
+            }
+            let model = self.visible_model();
+            let mut versions = model.applied.clone();
+            versions.sort();
+            return Ok(versions
+                .iter()
+                .map(|version| DbRow {
+                    columns: vec![
+                        "version".to_string(),
+                        "name".to_string(),
+                        "applied_at".to_string(),
+                        "checksum".to_string(),
+                        "checksum_kind".to_string(),
+                    ],
+                    values: vec![
+                        DbValue::Text(version.clone()),
+                        DbValue::Text(format!("row-{version}")),
+                        DbValue::Text("2026-12-26T00:00:00".to_string()),
+                        DbValue::Text(
+                            model
+                                .tracker_checksums
+                                .get(version)
+                                .cloned()
+                                .unwrap_or_default(),
+                        ),
+                        DbValue::Text("legacy-up".to_string()),
+                    ],
+                })
+                .collect());
+        }
+
+        if sql.starts_with("SELECT 1 FROM dbo.__migrations") && sql.contains("version > @P1") {
+            // In-lock expected-next guard (T7-P3C): is any newer version
+            // already applied?
+            let version = text_of(&params[0]);
+            if self.visible_model().applied.iter().any(|v| *v > version) {
+                return Ok(vec![DbRow {
+                    columns: vec!["ahead".to_string()],
+                    values: vec![DbValue::I64(1)],
+                }]);
+            }
+            return Ok(Vec::new());
         }
 
         if sql.starts_with("SELECT 1 FROM dbo.__migrations") {
@@ -698,6 +789,10 @@ fn test_config() -> MigrationConfig {
         }],
         soft_delete_defaults: None,
         default_author: "migrator".to_string(),
+        objects: Default::default(),
+        snapshots: Default::default(),
+        databases: Default::default(),
+        generation: Default::default(),
     }
 }
 
@@ -795,6 +890,7 @@ fn base_model() -> DbModel {
         applied: Vec::new(),
         history: Vec::new(),
         stage: BTreeMap::new(),
+        tracker_checksums: BTreeMap::new(),
     }
 }
 
@@ -1558,4 +1654,332 @@ mod live {
             .expect("tracker read");
         assert_eq!(applied.len(), 1, "exactly one applied row");
     }
+}
+
+// ---------------------------------------------------------------------------
+// T7-P3C: range preview / run-to-version against the fake tracker
+// ---------------------------------------------------------------------------
+
+const RP1: &str = "20261226_010000";
+const RP2: &str = "20261226_020000";
+const RP3: &str = "20261226_030000";
+
+/// A migration project with the given schema-only (legacy-format)
+/// migrations: `(version, slug, up script, down script)`.
+fn range_project(tag: &str, migrations: &[(&str, &str, &str, &str)]) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("t7p3c-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("migrations")).unwrap();
+    fs::write(
+        root.join("migrate.toml"),
+        "tracking_schema = \"dbo\"\ntracking_table = \"__migrations\"\n\
+         history_table = \"__migration_history\"\ndefault_author = \"migrator\"\n\
+         [engine]\nkind = \"sqlserver\"\ndialect = \"tsql\"\ncompatibility_level = 140\n",
+    )
+    .unwrap();
+    for (version, slug, up, down) in migrations {
+        fs::write(
+            root.join("migrations").join(format!("{version}_{slug}.sql")),
+            format!("-- migrate:up\n{up}\n\n-- migrate:down\n{down}\n"),
+        )
+        .unwrap();
+    }
+    root
+}
+
+/// Recorded checksum of one project migration file.
+fn checksum_of(project: &std::path::Path, version: &str) -> String {
+    discover_migrations(&project.join("migrations"))
+        .expect("discover migrations")
+        .into_iter()
+        .find(|bundle| {
+            bundle
+                .sql_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(version))
+        })
+        .expect("migration file exists")
+        .checksum
+}
+
+/// A fresh target (no tracker table) previews every file as pending and
+/// creates nothing: the tracker probe is the one and only call, a query.
+#[tokio::test]
+async fn preview_creates_nothing() {
+    let project = range_project(
+        "fresh",
+        &[
+            (
+                RP1,
+                "first",
+                "CREATE TABLE dbo.RangeA (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeA;",
+            ),
+            (
+                RP2,
+                "second",
+                "CREATE TABLE dbo.RangeB (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeB;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(base_model());
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::Through(RP2.to_string()),
+    )
+    .await
+    .expect("preview");
+    assert_eq!(preview.tracker_state, TrackerState::FreshTarget);
+    let plan = preview.plan.expect("fresh target plans every file");
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.steps[0].version, RP1);
+    assert_eq!(plan.steps[1].version, RP2);
+    assert!(plan.applied_before.is_empty());
+    // Read-only: the tracker probe was the only call, and it is a query.
+    assert_eq!(session.calls.len(), 1);
+    assert!(session.calls[0].0.starts_with("SELECT OBJECT_ID"));
+}
+
+/// An unreachable or unreadable tracker is reported unavailable and no
+/// plan is built — unknown is never treated as an empty tracker.
+#[tokio::test]
+async fn preview_unavailable_tracker_does_not_plan() {
+    let project = range_project(
+        "unavail",
+        &[(
+            RP1,
+            "first",
+            "CREATE TABLE dbo.RangeA (Id INT NOT NULL);",
+            "DROP TABLE dbo.RangeA;",
+        )],
+    );
+    let mut session = FakeSession::new(base_model());
+    session.fail_at = Some(0); // the tracker probe itself fails
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::Through(RP1.to_string()),
+    )
+    .await
+    .expect("preview still renders");
+    match &preview.tracker_state {
+        TrackerState::Unavailable(reason) => assert!(reason.contains("injected failure")),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    // No plan was built: the Err carries no blocks, it is simply absent.
+    let blocks = preview.plan.expect_err("no plan without a tracker");
+    assert!(blocks.is_empty());
+    assert_eq!(session.calls.len(), 1);
+}
+
+/// A run refuses, with no writes, when the live state no longer matches
+/// the confirmed plan.
+#[tokio::test]
+async fn run_refuses_when_plan_changed_since_preview() {
+    let project = range_project(
+        "changed",
+        &[
+            (
+                RP1,
+                "first",
+                "CREATE TABLE dbo.RangeA (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeA;",
+            ),
+            (
+                RP2,
+                "second",
+                "CREATE TABLE dbo.RangeB (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeB;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(base_model());
+    session.tracker_object_id = Some(1);
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::Through(RP2.to_string()),
+    )
+    .await
+    .expect("preview");
+    assert_eq!(preview.tracker_state, TrackerState::Known);
+    assert_eq!(preview.plan.as_ref().expect("plan").steps.len(), 2);
+
+    // Another actor applies RP1 between the preview and the run.
+    session.committed.applied.push(RP1.to_string());
+    session
+        .committed
+        .tracker_checksums
+        .insert(RP1.to_string(), checksum_of(&project, RP1));
+
+    let refusal = run_to_version_with_session(&mut session, &preview)
+        .await
+        .expect_err("refused");
+    match refusal {
+        ToolError::Validation(message) => assert!(message.contains("changed since preview")),
+        other => panic!("expected a validation refusal, got {other:?}"),
+    }
+    // No migration ran: only the foreign tracker row exists, no history.
+    assert_eq!(session.committed.applied, vec![RP1.to_string()]);
+    assert!(session.committed.history.is_empty());
+}
+
+/// The run stops — never re-plans — when the tracker changes between
+/// steps: the committed prefix and the never-attempted step are reported.
+#[tokio::test]
+async fn run_stops_when_tracker_changes_between_steps() {
+    let project = range_project(
+        "between",
+        &[
+            (
+                RP1,
+                "first",
+                "CREATE TABLE dbo.RangeA (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeA;",
+            ),
+            (
+                RP2,
+                "second",
+                "CREATE TABLE dbo.RangeB (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeB;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(base_model());
+    session.tracker_object_id = Some(1);
+    // A racing actor applies a foreign newer version once RP1 is applied.
+    session.tracker_race = Some((RP1.to_string(), "20261226_235959_foreign".to_string()));
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::Through(RP2.to_string()),
+    )
+    .await
+    .expect("preview");
+    let report = run_to_version_with_session(&mut session, &preview)
+        .await
+        .expect("range run");
+    // RP1 committed before the change; RP2 was stopped at its preflight
+    // (empty run id: no attempt was made) and stays remaining.
+    assert_eq!(report.committed, vec![RP1.to_string()]);
+    let (version, phase, run_id) = report.failed.expect("stopped before RP2");
+    assert_eq!(version, RP2);
+    assert_eq!(phase, "preflight");
+    assert_eq!(run_id, "", "no attempt was made");
+    assert_eq!(report.remaining, vec![RP2.to_string()]);
+    // The run never re-planned: the foreign row is still there and RP2
+    // was never executed.
+    assert_eq!(
+        session.committed.applied,
+        vec![RP1.to_string(), "20261226_235959_foreign".to_string()]
+    );
+}
+
+/// Inside the lock, an up step refuses at preflight when a newer
+/// version was applied while the runner waited for the lock.
+#[tokio::test]
+async fn in_lock_up_refuses_when_later_version_applied() {
+    let project = range_project(
+        "lockup",
+        &[
+            (
+                RP1,
+                "first",
+                "CREATE TABLE dbo.RangeA (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeA;",
+            ),
+            (
+                RP2,
+                "second",
+                "CREATE TABLE dbo.RangeB (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeB;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(base_model());
+    session.tracker_object_id = Some(1);
+    // A racing actor applies a newer version while the first step waits
+    // for the application lock.
+    session.applock_hook = Some(Box::new(|model| {
+        model.applied.push("20261226_235959_racing".to_string());
+    }));
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::Through(RP2.to_string()),
+    )
+    .await
+    .expect("preview");
+    let report = run_to_version_with_session(&mut session, &preview)
+        .await
+        .expect("range run");
+    assert!(report.committed.is_empty());
+    let (version, phase, run_id) = report.failed.expect("in-lock refusal");
+    assert_eq!(version, RP1);
+    assert_eq!(phase, "preflight");
+    assert!(!run_id.is_empty(), "an attempt was made and recorded");
+    assert_eq!(report.remaining, vec![RP2.to_string()]);
+    // The racing row survived the rollback; nothing of ours committed —
+    // only the concise `failed` history row of the diagnostics contract.
+    assert_eq!(
+        session.committed.applied,
+        vec!["20261226_235959_racing".to_string()]
+    );
+    assert_eq!(session.committed.history.len(), 1);
+    assert_eq!(session.committed.history[0].outcome, "failed");
+    assert_eq!(session.committed.history[0].version, RP1);
+}
+
+/// A failing middle step reports the committed prefix, the failing step
+/// (with phase and run id) and the steps never attempted.
+#[tokio::test]
+async fn partial_failure_reports_committed_failed_remaining() {
+    let project = range_project(
+        "partial",
+        &[
+            (
+                RP1,
+                "first",
+                "CREATE TABLE dbo.RangeA (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeA;",
+            ),
+            (
+                RP2,
+                "broken",
+                "CREATE SYNONYM dbo.NoWay FOR dbo.Missing;",
+                "DROP SYNONYM dbo.NoWay;",
+            ),
+            (
+                RP3,
+                "third",
+                "CREATE TABLE dbo.RangeC (Id INT NOT NULL);",
+                "DROP TABLE dbo.RangeC;",
+            ),
+        ],
+    );
+    let mut session = FakeSession::new(base_model());
+    session.tracker_object_id = Some(1);
+    let preview = preview_to_version_with_session(
+        &mut session,
+        &project,
+        VersionTarget::Through(RP3.to_string()),
+    )
+    .await
+    .expect("preview");
+    let report = run_to_version_with_session(&mut session, &preview)
+        .await
+        .expect("range run");
+    assert_eq!(report.committed, vec![RP1.to_string()]);
+    let (version, phase, run_id) = report.failed.expect("failure reported");
+    assert_eq!(version, RP2);
+    // The script batch itself failed (the fake rejects the synonym DDL).
+    assert_eq!(phase, "update");
+    assert!(!run_id.is_empty());
+    assert_eq!(report.remaining, vec![RP3.to_string()]);
+    assert_eq!(session.committed.applied, vec![RP1.to_string()]);
 }

@@ -414,7 +414,7 @@ fn dependency_order(objects: &[RestoreObject]) -> Result<Vec<&RestoreObject>, To
 }
 
 /// Render a `CREATE TABLE` statement for one table.
-fn table_ddl(t: &TableDescription) -> String {
+pub(crate) fn table_ddl(t: &TableDescription) -> String {
     let mut parts: Vec<String> = t.columns.iter().map(column_line).collect();
     for c in &t.constraints {
         let cols = bracketed(&c.columns);
@@ -467,7 +467,7 @@ fn table_ddl(t: &TableDescription) -> String {
 }
 
 /// Render a `CREATE INDEX` statement for one index.
-fn index_ddl(i: &IndexDescription) -> String {
+pub(crate) fn index_ddl(i: &IndexDescription) -> String {
     let unique = if i.unique { "UNIQUE " } else { "" };
     let clustered = if i.clustered { "CLUSTERED " } else { "" };
     let cols: Vec<String> = i
@@ -526,7 +526,7 @@ fn column_line(c: &Column) -> String {
 }
 
 /// Column lines joined with commas (table types).
-fn column_lines(columns: &[Column]) -> String {
+pub(crate) fn column_lines(columns: &[Column]) -> String {
     columns
         .iter()
         .map(column_line)

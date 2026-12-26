@@ -488,7 +488,8 @@ impl Task {
     pub fn finish(&self) {
         if let Some(t) = &self.state {
             if t.total().is_none() {
-                t.total.store(t.pos.load(Ordering::Relaxed), Ordering::Relaxed);
+                t.total
+                    .store(t.pos.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             t.close(DONE, "");
         }
@@ -608,7 +609,11 @@ impl Renderable for Dashboard {
             match ended {
                 Some((elapsed, ok)) => {
                     let detail = lock(&stage.detail).clone();
-                    let (mark, color) = if ok { ("✔", "green") } else { ("✘", "bold red") };
+                    let (mark, color) = if ok {
+                        ("✔", "green")
+                    } else {
+                        ("✘", "bold red")
+                    };
                     let mut line = Line::new()
                         .plain(" ")
                         .styled(mark, color)
@@ -650,10 +655,7 @@ fn render_running_stage(
                         fmt_int(total),
                         stage.unit
                     ))
-                    .styled(
-                        format!("  eta {}", eta(pos, total, elapsed)),
-                        "dim",
-                    );
+                    .styled(format!("  eta {}", eta(pos, total, elapsed)), "dim");
             }
             _ => {
                 if stage.unit.is_empty() {
@@ -750,7 +752,11 @@ fn render_running_stage(
         let chunks = t.chunks.load(Ordering::Relaxed);
         if chunks > 1 {
             line = line.styled(
-                format!("  chunk {}/{}", t.chunk.load(Ordering::Relaxed).max(1), chunks),
+                format!(
+                    "  chunk {}/{}",
+                    t.chunk.load(Ordering::Relaxed).max(1),
+                    chunks
+                ),
                 "magenta",
             );
         }

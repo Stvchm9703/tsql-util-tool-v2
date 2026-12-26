@@ -34,8 +34,13 @@
 //! * NULL is bound as a typed NVARCHAR NULL parameter.
 
 pub mod catalog;
+pub mod provider;
 pub mod session;
 
+pub(crate) use provider::provider_for_role;
+pub use provider::{
+    ConnectionRole, DatabaseProvider, SnapshotCapability, SnapshotCleanup, SqlServerProvider,
+};
 pub use session::{
     DbRow, DbSession, DbValue, SqlServerConfig, SqlServerSession, connect_sqlserver,
 };

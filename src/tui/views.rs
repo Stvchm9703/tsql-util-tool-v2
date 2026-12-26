@@ -11,12 +11,16 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 
+use std::path::Path;
+
 use super::state::{
-    BackupOutcome, ConnectionSummary, FieldValue, FormKind, HistoryView, MENU_ITEMS,
-    MIGRATION_ACTIONS, MigrateArgs, MigrateOutcome, MigrationPreview, RestoreArgs, RestoreOutcome,
-    Screen, StatusView, UiState,
+    BackupOutcome, ConnectionSummary, DbHistoryState, FieldValue, FileState, FormKind, HistoryView,
+    MENU_ITEMS, MIGRATION_ACTIONS, MigrateArgs, MigrateOutcome, MigrationPreview, ProjectAction,
+    ProjectView, RangeOutcome, RestoreArgs, RestoreOutcome, Screen, StatusView, UiState,
 };
-use crate::migration::MigrationState;
+use crate::migration::diagnostics::DIAGNOSTICS_DIR;
+use crate::migration::plan::{PlanBlock, PlanDirection};
+use crate::usecases::migrate::{NewOutcome, VersionPreview};
 
 /// Render the current screen: the main content plus a one-line key hint.
 pub fn draw(frame: &mut Frame, state: &UiState) {
@@ -79,6 +83,34 @@ pub fn draw(frame: &mut Frame, state: &UiState) {
         Screen::MigrateResult { outcome } => draw_migrate_result(frame, rows[0], outcome),
         Screen::MigrateStatus { view } => draw_migrate_status(frame, rows[0], view),
         Screen::MigrateHistory { view } => draw_migrate_history(frame, rows[0], view),
+        Screen::ProjectOpening { .. } => draw_project_opening(frame, rows[0]),
+        Screen::Project {
+            view,
+            selected,
+            error,
+            ..
+        } => draw_project(frame, rows[0], view, *selected, error.as_deref()),
+        Screen::ProjectPreviewing { action, .. } => draw_project_previewing(frame, rows[0], action),
+        Screen::ProjectPreview {
+            action,
+            preview,
+            typed,
+            stale,
+            error,
+            ..
+        } => draw_project_preview(
+            frame,
+            rows[0],
+            action,
+            preview,
+            typed,
+            stale.as_deref(),
+            error.as_deref(),
+        ),
+        Screen::ProjectRunning { action, .. } => draw_project_running(frame, rows[0], action),
+        Screen::ProjectResult { project, outcome } => {
+            draw_project_result(frame, rows[0], project, outcome)
+        }
     }
     frame.render_widget(
         Paragraph::new(footer_hint(state.screen())).style(Style::new().add_modifier(Modifier::DIM)),
@@ -590,6 +622,9 @@ fn draw_migrate_result(frame: &mut Frame, area: Rect, outcome: &MigrateOutcome) 
                  the run id, when the failing run wrote one",
             ));
         }
+        MigrateOutcome::New(outcome) => {
+            lines.extend(new_outcome_lines(outcome));
+        }
         MigrateOutcome::Status(_) | MigrateOutcome::History(_) => {
             unreachable!("status and history render on their own screens")
         }
@@ -607,12 +642,7 @@ fn draw_migrate_result(frame: &mut Frame, area: Rect, outcome: &MigrateOutcome) 
 fn draw_migrate_status(frame: &mut Frame, area: Rect, view: &StatusView) {
     let mut lines = Vec::new();
     for row in &view.rows {
-        let label = match row.state {
-            MigrationState::Applied => "applied",
-            MigrationState::Pending => "pending",
-            MigrationState::Drifted => "drifted",
-            MigrationState::Missing => "missing",
-        };
+        let label = file_state_label(row.state);
         lines.push(Line::from(format!(
             "{:<17} {:<32} {}",
             row.version,
@@ -701,5 +731,429 @@ fn footer_hint(screen: &Screen) -> &'static str {
         Screen::MigrateResult { .. }
         | Screen::MigrateStatus { .. }
         | Screen::MigrateHistory { .. } => "press any key to return to the menu",
+        Screen::ProjectOpening { .. } => "building the read-only project overview...",
+        Screen::Project { .. } => {
+            "Up/Down: select  a: apply through  r: revert to  R: revert all  Esc: back"
+        }
+        Screen::ProjectPreviewing { .. } => "resolving the version preview (read-only)...",
+        Screen::ProjectPreview { .. } => {
+            "type `yes` + Enter: run  Esc: cancel (zero database writes)"
+        }
+        Screen::ProjectRunning { .. } => "Esc: cancel",
+        Screen::ProjectResult { .. } => "press any key to refresh the project view",
     }
+}
+
+// ---------------------------------------------------------------------------
+// project screens (T7-P7B)
+// ---------------------------------------------------------------------------
+
+/// Short label of one version action.
+fn action_label(action: &ProjectAction) -> String {
+    match action {
+        ProjectAction::ApplyThrough(version) => format!("apply through {version}"),
+        ProjectAction::RevertTo(version) => format!("revert to {version}"),
+        ProjectAction::RevertAll => "revert all".to_string(),
+    }
+}
+
+/// Lifecycle label of one file row (the status and project screens
+/// share it).
+fn file_state_label(state: FileState) -> &'static str {
+    match state {
+        FileState::Applied => "applied",
+        FileState::Pending => "pending",
+        FileState::Drifted => "drifted",
+        FileState::Missing => "missing",
+        FileState::Unknown => "unknown",
+    }
+}
+
+/// One `PlanBlock` as a review line; all reasons are listed, never just
+/// the first.
+fn plan_block_text(block: &PlanBlock) -> String {
+    match block {
+        PlanBlock::UnknownTarget(version) => format!("unknown target version: {version}"),
+        PlanBlock::MissingFile(version) => {
+            format!("applied migration {version} has no file on disk")
+        }
+        PlanBlock::Drifted(version) => {
+            format!("applied migration {version} is drifted (checksum mismatch)")
+        }
+        PlanBlock::DuplicateTrackerRow(version) => {
+            format!("the tracker has duplicate rows for {version}")
+        }
+        PlanBlock::PendingBeforeApplied { pending, applied } => {
+            format!("pending {pending} is older than applied {applied}")
+        }
+        PlanBlock::Irreversible(version) => {
+            format!("{version} has no automatic down (irreversible)")
+        }
+        PlanBlock::TargetNotApplied(version) => {
+            format!("revert-to target {version} is not recorded as applied")
+        }
+    }
+}
+
+/// The `migrate new` result lines: one heading per outcome plus the
+/// artifact paths (published SQL, kept draft, diff report, generation
+/// record or blank scaffold).
+fn new_outcome_lines(outcome: &NewOutcome) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    match outcome {
+        NewOutcome::Published {
+            sql,
+            report,
+            record,
+        } => {
+            lines.push(Line::from(Span::styled(
+                "published the migration:",
+                Style::new().fg(Color::Green),
+            )));
+            for path in [sql, report, record] {
+                lines.push(Line::from(format!("  {}", path.display())));
+            }
+        }
+        NewOutcome::Draft {
+            draft,
+            report,
+            record,
+            failures,
+        } => {
+            lines.push(Line::from(Span::styled(
+                format!("kept the draft with {failures} unresolved manual step(s):"),
+                Style::new().fg(Color::Yellow),
+            )));
+            for path in [draft, report, record] {
+                lines.push(Line::from(format!("  {}", path.display())));
+            }
+        }
+        NewOutcome::NoChanges { report, record } => {
+            lines.push(Line::from(
+                "no schema changes; nothing was published (report and record kept):",
+            ));
+            for path in [report, record] {
+                lines.push(Line::from(format!("  {}", path.display())));
+            }
+        }
+        NewOutcome::Blank { sql } => {
+            lines.push(Line::from(Span::styled(
+                "created the blank scaffold:",
+                Style::new().fg(Color::Green),
+            )));
+            lines.push(Line::from(format!("  {}", sql.display())));
+        }
+    }
+    lines
+}
+
+fn draw_project_opening(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from("Building the read-only project overview..."),
+            Line::from(
+                "(migration files, the generation log and the DB history are read; \
+                 nothing is written)",
+            ),
+        ])
+        .block(Block::bordered().title(" Project "))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_project_previewing(frame: &mut Frame, area: Rect, action: &ProjectAction) {
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("Resolving the {} preview...", action_label(action))),
+            Line::from("(the tracker is probed read-only; nothing is written)"),
+        ])
+        .block(Block::bordered().title(" Project - resolving "))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The read-only project overview: target, files with lifecycle state
+/// (selection-marked), the local generation log, the DB execution
+/// history and the key hints. An unavailable DB pane never reads as
+/// "all pending": the rows show `unknown` and the reason is printed.
+fn draw_project(
+    frame: &mut Frame,
+    area: Rect,
+    view: &ProjectView,
+    selected: usize,
+    error: Option<&str>,
+) {
+    let mut lines = Vec::new();
+    match &view.target_label {
+        Some(label) => lines.push(Line::from(format!("target database: {label}"))),
+        None => lines.push(Line::from(Span::styled(
+            "target database: unavailable",
+            Style::new().fg(Color::Yellow),
+        ))),
+    }
+    lines.push(Line::from(""));
+    if view.files.is_empty() {
+        lines.push(Line::from("(no migration files discovered)"));
+    }
+    for (index, row) in view.files.iter().enumerate() {
+        let marker = if index == selected { ">> " } else { "   " };
+        lines.push(Line::from(format!(
+            "{marker}{:<17} {:<32} {}",
+            row.version,
+            row.name.as_deref().unwrap_or("-"),
+            file_state_label(row.state),
+        )));
+    }
+    lines.push(Line::from(""));
+    if view.generation.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "generation log: no records",
+            Style::new().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "generation log (local):",
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+        for rec in &view.generation {
+            lines.push(Line::from(format!(
+                "{} {} {} {} ({})",
+                rec.started_at, rec.version, rec.slug, rec.mode, rec.outcome
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    match &view.db_history {
+        DbHistoryState::Rows(rows) => {
+            if rows.is_empty() {
+                lines.push(Line::from("db execution history: no rows yet"));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "db execution history:",
+                    Style::new().add_modifier(Modifier::BOLD),
+                )));
+                for row in rows {
+                    lines.push(Line::from(format!(
+                        "{} {} {} {} by {}",
+                        row.run_id, row.version, row.direction, row.outcome, row.author
+                    )));
+                }
+            }
+        }
+        DbHistoryState::FreshTarget => {
+            lines.push(Line::from(Span::styled(
+                "db history: fresh target (no tracker table yet; every file is pending)",
+                Style::new().fg(Color::Green),
+            )));
+        }
+        DbHistoryState::Unavailable(reason) => {
+            lines.push(Line::from(Span::styled(
+                format!("db history: unavailable ({reason})"),
+                Style::new().fg(Color::Red),
+            )));
+            lines.push(Line::from(Span::styled(
+                "file states are unknown (never assumed pending)",
+                Style::new().fg(Color::Yellow),
+            )));
+        }
+    }
+    for warning in &view.warnings {
+        lines.push(Line::from(Span::styled(
+            format!("warning: {warning}"),
+            Style::new().fg(Color::Yellow),
+        )));
+    }
+    if let Some(error) = error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::new().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "a: apply through  r: revert to  R: revert all  Up/Down: select  Esc: back",
+        Style::new().fg(Color::Green),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Project "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The version-plan review: target, direction and the ordered steps -
+/// or every `PlanBlock`, with confirm unavailable. A stale message
+/// (changed since preview) switches Enter to re-resolve.
+fn draw_project_preview(
+    frame: &mut Frame,
+    area: Rect,
+    action: &ProjectAction,
+    preview: &VersionPreview,
+    typed: &str,
+    stale: Option<&str>,
+    error: Option<&str>,
+) {
+    let runnable = matches!(&preview.plan, Ok(plan) if !plan.steps.is_empty());
+    let mut lines = vec![
+        Line::from(format!("action: {}", action_label(action))),
+        Line::from(format!("target: {}", preview.target_label)),
+    ];
+    match &preview.plan {
+        Ok(plan) => {
+            lines.push(Line::from(format!(
+                "direction: {}",
+                match plan.direction {
+                    PlanDirection::Up => "up (ascending)",
+                    PlanDirection::Down => "down (descending)",
+                }
+            )));
+            if plan.steps.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "already at target; nothing to run",
+                    Style::new().fg(Color::Green),
+                )));
+            } else {
+                lines.push(Line::from("steps, in execution order:"));
+                for step in &plan.steps {
+                    lines.push(Line::from(format!("  {} {}", step.version, step.name)));
+                }
+            }
+        }
+        Err(blocks) if blocks.is_empty() => {
+            lines.push(Line::from(Span::styled(
+                "no plan: the tracker state could not be read",
+                Style::new().fg(Color::Red),
+            )));
+        }
+        Err(blocks) => {
+            lines.push(Line::from(Span::styled(
+                "blocked - confirm is unavailable until these are resolved:",
+                Style::new().fg(Color::Red),
+            )));
+            for block in blocks {
+                lines.push(Line::from(Span::styled(
+                    format!("  - {}", plan_block_text(block)),
+                    Style::new().fg(Color::Yellow),
+                )));
+            }
+        }
+    }
+    if let Some(message) = stale {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("the target changed since this preview: {message}"),
+            Style::new().fg(Color::Red),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Enter: re-resolve the preview (read-only)",
+            Style::new().fg(Color::Green),
+        )));
+    } else {
+        lines.push(Line::from(""));
+        if runnable {
+            lines.push(Line::from(format!(
+                "type `yes` and press Enter to run  (typed: {typed}_)"
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "Esc: cancel - ZERO database writes; the project view refreshes read-only",
+            Style::new().fg(Color::Red),
+        )));
+    }
+    if let Some(error) = error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::new().fg(Color::Red),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Project - preview "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_project_running(frame: &mut Frame, area: Rect, action: &ProjectAction) {
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!(
+                "Running {} against the live database...",
+                action_label(action)
+            )),
+            Line::from(
+                "each migration runs in its own transaction; the run stops on the \
+                 first failure",
+            ),
+            Line::from(""),
+            Line::from(Span::styled("Esc: cancel", Style::new().fg(Color::Red))),
+        ])
+        .block(Block::bordered().title(" Project - running "))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The range-run result: what committed, what failed (with the phase,
+/// run id and diagnostic path) and what was never attempted. Any key
+/// refreshes the project view.
+fn draw_project_result(frame: &mut Frame, area: Rect, project: &Path, outcome: &RangeOutcome) {
+    let mut lines = Vec::new();
+    match outcome {
+        RangeOutcome::Cancelled => {
+            lines.push(Line::from(Span::styled(
+                "range run cancelled",
+                Style::new().fg(Color::Yellow),
+            )));
+        }
+        RangeOutcome::Failed(message) => {
+            lines.push(Line::from(Span::styled(
+                format!("range run failed: {message}"),
+                Style::new().fg(Color::Red),
+            )));
+        }
+        RangeOutcome::Done(report) => {
+            if report.committed.is_empty() {
+                lines.push(Line::from("committed: (none)"));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("committed: {}", report.committed.join(", ")),
+                    Style::new().fg(Color::Green),
+                )));
+            }
+            if let Some((version, phase, run_id)) = &report.failed {
+                lines.push(Line::from(Span::styled(
+                    format!("failed: {version} at phase {phase} (run id {run_id})"),
+                    Style::new().fg(Color::Red),
+                )));
+                if !run_id.is_empty() {
+                    lines.push(Line::from(format!(
+                        "  diagnostic: {}",
+                        project
+                            .join(DIAGNOSTICS_DIR)
+                            .join(format!("{run_id}.json"))
+                            .display()
+                    )));
+                }
+            }
+            if !report.remaining.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("never attempted: {}", report.remaining.join(", ")),
+                    Style::new().fg(Color::Yellow),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("press any key to refresh the project view"));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Project - result "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }

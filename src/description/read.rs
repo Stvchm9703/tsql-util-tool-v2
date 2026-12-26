@@ -128,7 +128,8 @@ where
             continue;
         }
         let text = std::fs::read_to_string(&path).map_err(ToolError::Io)?;
-        let doc: D = toml::from_str(&text).map_err(|e| ToolError::Toml(e.to_string()))?;
+        let doc: D = toml::from_str(&text)
+            .map_err(|e| ToolError::Toml(format!("{}: {e}", path.display())))?;
         out.push(doc);
     }
     Ok(out)

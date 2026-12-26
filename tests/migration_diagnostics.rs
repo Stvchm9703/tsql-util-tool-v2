@@ -594,6 +594,10 @@ fn test_config() -> MigrationConfig {
         }],
         soft_delete_defaults: None,
         default_author: "migrator".to_string(),
+        objects: Default::default(),
+        snapshots: Default::default(),
+        databases: Default::default(),
+        generation: Default::default(),
     }
 }
 

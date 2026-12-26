@@ -877,6 +877,7 @@ fn parse_view_batch(batch: &str, rest: &str) -> Result<ViewDescription, ToolErro
         body: batch.to_string(),
         columns: Vec::new(),
         dependencies_references: extract_object_refs(batch, &qn),
+        ..Default::default()
     })
 }
 
@@ -1447,6 +1448,7 @@ fn column_provenance(
                 source_object: r.object.clone(),
                 source_column: name.to_string(),
                 source_kind: r.kind.clone(),
+                ..ViewColumn::default()
             };
         }
         return ViewColumn {
@@ -1470,6 +1472,7 @@ fn column_provenance(
             source_object: r.object.clone(),
             source_column: name.to_string(),
             source_kind: r.kind.clone(),
+            ..ViewColumn::default()
         };
     }
     ViewColumn {
@@ -1502,6 +1505,7 @@ fn expand_star(r: &Resolved, out: &mut Vec<ViewColumn>) {
             source_object: r.object.clone(),
             source_column: col.clone(),
             source_kind: r.kind.clone(),
+            ..ViewColumn::default()
         });
     }
 }
@@ -1518,7 +1522,7 @@ struct DepNode {
 /// Topological rank of every object: dependencies before dependents; nodes are
 /// seeded in kind tiers (tables, types, synonyms, indexes, views, procedures,
 /// functions) so independent objects still come out tables/types first.
-fn rank_objects(set: &DescriptionSet) -> HashMap<String, usize> {
+pub(crate) fn rank_objects(set: &DescriptionSet) -> HashMap<String, usize> {
     let mut nodes: Vec<DepNode> = Vec::new();
     let push = |nodes: &mut Vec<DepNode>, qn: String, refs: Vec<String>| {
         nodes.push(DepNode {

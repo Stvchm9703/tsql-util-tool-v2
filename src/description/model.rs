@@ -31,6 +31,16 @@ impl Engine {
     }
 }
 
+/// Optional include/exclude schema coverage of a scoped snapshot, recorded
+/// in `meta.toml`. Absent in legacy files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SchemaCoverage {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
 /// Contents of `meta.toml`: schema version plus engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaDescription {
@@ -38,6 +48,9 @@ pub struct MetaDescription {
     pub engine: String,
     pub dialect: String,
     pub compatibility_level: u16,
+    /// Schema coverage of a scoped snapshot; `None` in legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SchemaCoverage>,
 }
 
 impl Default for MetaDescription {
@@ -47,6 +60,7 @@ impl Default for MetaDescription {
             engine: "sqlserver".to_string(),
             dialect: "tsql".to_string(),
             compatibility_level: 140,
+            coverage: None,
         }
     }
 }
@@ -128,6 +142,14 @@ pub struct TableDescription {
 // Views (structured column provenance)
 // ---------------------------------------------------------------------------
 
+/// Where a view's column metadata was resolved from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewColumnsOrigin {
+    Catalog,
+    Parser,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ViewColumn {
     pub name: String,
@@ -140,6 +162,12 @@ pub struct ViewColumn {
     /// "table" | "view" | "synonym" | "" (computed/unknown)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nullable: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -148,6 +176,9 @@ pub struct ViewDescription {
     pub name: String,
     /// Raw SQL body; kept byte-for-byte including CRLF and trailing GO.
     pub body: String,
+    /// Where `columns` was resolved from; `None` in legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns_origin: Option<ViewColumnsOrigin>,
     #[serde(default)]
     pub columns: Vec<ViewColumn>,
     #[serde(skip)]

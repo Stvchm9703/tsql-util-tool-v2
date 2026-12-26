@@ -263,6 +263,7 @@ fn sample_set() -> DescriptionSet {
                 source_object: "Widget".into(),
                 source_column: "Id".into(),
                 source_kind: "table".into(),
+                ..Default::default()
             }],
             ..ViewDescription::default()
         }],

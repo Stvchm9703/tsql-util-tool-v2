@@ -20,22 +20,36 @@ use crate::data::chunk_plan::{ChunkPlan, DEFAULT_CHUNK_ROWS, chunk_rel_path, sin
 use crate::data::manifest::{DataFile, combined_digest};
 use crate::data::{SnapshotFormat, SnapshotManifest, SnapshotMode, TableSnapshot};
 use crate::db::{DbSession, DbValue};
-use crate::description::{Column, DescriptionSet, Engine, write_description};
+use crate::description::{
+    Column, DescriptionSet, Engine, MetaDescription, SchemaCoverage, write_description,
+};
 use crate::error::ToolError;
+use crate::object_selector::{MissingPrerequisite, ObjectSelector};
 use crate::sql::format::format_sql_or_original;
 use crate::table_filter::TableFilter;
 
 pub use db_snapshot::{SnapshotGuard, create_snapshot, create_sql, drop_sql, snapshot_name};
-pub use extract::extract_descriptions;
+pub use extract::{extract_descriptions, extract_descriptions_selected};
 
 /// Options of [`backup_database`].
 #[derive(Debug, Clone)]
 pub struct BackupOptions {
     /// Description-only backup: no data files and no `manifest.toml`.
     pub skip_data: bool,
-    /// Dump only tables whose `schema.name` or bare name starts with this
-    /// prefix (case-insensitive); empty selects every table.
-    pub table_prefix: String,
+    /// Object selection driving every artifact of the run: descriptions,
+    /// SQL sidecars, plan-only table list, row planning, Parquet files and
+    /// the manifest all cover exactly the selected objects (see
+    /// [`crate::object_selector`]). The unscoped selector keeps the
+    /// legacy full-schema behavior; `--table-prefix` semantics are
+    /// [`ObjectSelector::from_table_prefix`] — a literal stays a
+    /// case-insensitive starts-with on the name or `schema.name`, `re:` is
+    /// a searched regex, and the prefix now also scopes the schema export.
+    pub selector: ObjectSelector,
+    /// True when the operator made an explicit selection (`--include-object`
+    /// patterns or a non-empty `--table-prefix`): the run then records
+    /// `[coverage]` in `meta.toml` and refuses a selection that matches no
+    /// object. `--exclude-table` stays data-only and never sets this.
+    pub explicit_selection: bool,
     /// Skip the data of tables matching any of these patterns: a
     /// case-insensitive glob (`dbo.Log*`, `*_bk_*`) or, with the `re:`
     /// prefix, a regex (see [`crate::table_filter`]). Applied after
@@ -85,15 +99,12 @@ pub(crate) struct TableTask {
     sql: String,
 }
 
-/// Tables of `set` selected by the prefix and exclude options.
-fn select_tables(
-    set: &DescriptionSet,
-    opts: &BackupOptions,
-    exclude: &TableFilter,
-) -> Vec<TableTask> {
+/// Tables of the (already selected) `set` whose data is dumped: only the
+/// data-only exclude filter applies here — the schema of an excluded
+/// table is still exported.
+fn select_tables(set: &DescriptionSet, exclude: &TableFilter) -> Vec<TableTask> {
     set.tables
         .iter()
-        .filter(|t| matches_table_prefix(&opts.table_prefix, &t.schema, &t.name))
         .filter(|t| !exclude.is_excluded(&t.schema, &t.name))
         .map(|t| TableTask {
             label: format!("{}.{}", t.schema, t.name),
@@ -139,9 +150,50 @@ async fn estimate_row_counts<S: DbSession>(session: &mut S) -> HashMap<String, u
     out
 }
 
+/// Extract the catalog through `opts.selector`: the full set for an
+/// unscoped run (exactly the legacy behavior), otherwise only the
+/// selected objects plus the prerequisites the selection does not
+/// cover. The selected set is computed once, here, and drives every
+/// artifact of the run.
+async fn extract_selected<S: DbSession>(
+    catalog: &mut S,
+    opts: &BackupOptions,
+) -> Result<(DescriptionSet, Vec<MissingPrerequisite>), ToolError> {
+    if opts.selector.is_all() {
+        let set = extract_descriptions(&mut *catalog).await?;
+        Ok((set, Vec::new()))
+    } else {
+        extract_descriptions_selected(&mut *catalog, &opts.selector).await
+    }
+}
+
+/// True when the description set holds no object of any kind.
+fn set_is_empty(set: &DescriptionSet) -> bool {
+    set.tables.is_empty()
+        && set.views.is_empty()
+        && set.procedures.is_empty()
+        && set.functions.is_empty()
+        && set.indexes.is_empty()
+        && set.types.is_empty()
+        && set.synonyms.is_empty()
+}
+
+/// An explicit selection that matches no object aborts before anything is
+/// created: nothing is published, not even the destination directory.
+fn refuse_empty_selection(opts: &BackupOptions, set: &DescriptionSet) -> Result<(), ToolError> {
+    if opts.explicit_selection && set_is_empty(set) {
+        return Err(ToolError::Validation(
+            "no object matches the selection".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Plan the chunking of a backup without writing anything: read the
-/// catalog on the first session, pick the tables the options select, and
-/// size each one (row estimate -> number of chunk files).
+/// catalog on the first session, pick the selected tables and size each
+/// one (row estimate -> number of chunk files). A scoped run plans only
+/// the tables of its selection; an explicit selection matching nothing
+/// is refused exactly as in the run.
 pub async fn plan_backup<S: DbSession>(
     sessions: &mut [S],
     opts: &BackupOptions,
@@ -152,8 +204,9 @@ pub async fn plan_backup<S: DbSession>(
         ));
     };
     let exclude = TableFilter::new(&opts.exclude_tables)?;
-    let set = extract_descriptions(&mut *catalog).await?;
-    let tasks = select_tables(&set, opts, &exclude);
+    let (set, _missing) = extract_selected(&mut *catalog, opts).await?;
+    refuse_empty_selection(opts, &set)?;
+    let tasks = select_tables(&set, &exclude);
     Ok(build_plan(catalog, &tasks, opts.chunk_rows).await)
 }
 
@@ -198,6 +251,16 @@ pub async fn plan_split_ranges<S: DbSession>(
 
 /// Back up the live database behind `sessions[0]` (the catalog session)
 /// into `dest`; `sessions.len()` equals [`BackupOptions::jobs`].
+///
+/// Unless [`BackupOptions::selector`] narrows the run, the full schema is
+/// captured exactly as before. A scoped run instead captures only the
+/// selected objects — descriptions, SQL sidecars, plan, Parquet files
+/// and manifest all cover the same selected set, decided from the
+/// catalog inventory before any definition is converted, so an
+/// unsupported object outside the scope cannot fail the backup. An
+/// explicit selection records `[coverage]` in `meta.toml`, refuses to
+/// match nothing, and warns about prerequisites outside the selection
+/// instead of adding them.
 ///
 /// The canonical TOML description tree is written first. Before any table
 /// is streamed a chunk plan is made ([`plan_backup`]): estimated rows per
@@ -269,17 +332,38 @@ pub async fn backup_database<S: DbSession>(
         ));
     };
     let exclude = TableFilter::new(&opts.exclude_tables)?;
-    fs::create_dir_all(dest)?;
     let progress = crate::progress::current();
     let catalog_step = progress.step("Reading catalog", "");
-    let set = match extract_descriptions(&mut *catalog).await {
-        Ok(set) => set,
+    let selected = match extract_selected(&mut *catalog, opts).await {
+        Ok(selected) => selected,
         Err(e) => {
             catalog_step.fail(&e.to_string());
             return Err(e);
         }
     };
     catalog_step.finish();
+    let mut set = selected.0;
+    // An explicit selection that matches no object publishes nothing: no
+    // manifest, no description tree, not even the destination directory.
+    refuse_empty_selection(opts, &set)?;
+    // Prerequisites outside the selection are reported, never auto-added.
+    for missing in &selected.1 {
+        progress.warn(&format!(
+            "{} requires {} (outside the selection)",
+            missing.object, missing.requires
+        ));
+    }
+    // Coverage is recorded only for an explicit selection; an unscoped run
+    // keeps the legacy full-schema output with no `[coverage]` section.
+    if opts.explicit_selection {
+        let (include_patterns, exclude_patterns) = opts.selector.patterns();
+        let meta = set.meta.get_or_insert_with(MetaDescription::default);
+        meta.coverage = Some(SchemaCoverage {
+            include: include_patterns.to_vec(),
+            exclude: exclude_patterns.to_vec(),
+        });
+    }
+    fs::create_dir_all(dest)?;
     // The description tree is the canonical record; raw SQL bodies are kept
     // byte-for-byte by the writer.
     write_description(dest, &set)?;
@@ -307,7 +391,7 @@ pub async fn backup_database<S: DbSession>(
     // Work queue in description order: each worker records its result into
     // the slot of the table it pulled, so the manifest ends up identical
     // to a sequential run regardless of completion order.
-    let tasks = select_tables(&set, opts, &exclude);
+    let tasks = select_tables(&set, &exclude);
 
     // Plan first: size every table (rows -> chunk files) so the dashboard
     // has real totals and each table knows its expected chunk count.
@@ -655,20 +739,6 @@ fn emit_sql_sidecars(dest: &Path, set: &DescriptionSet, engine: &Engine) -> Resu
     }
     step.finish();
     Ok(())
-}
-
-/// Case-insensitive prefix filter matching `schema.name` or the bare name.
-fn matches_table_prefix(prefix: &str, schema: &str, name: &str) -> bool {
-    if prefix.is_empty() {
-        return true;
-    }
-    let p = prefix.to_ascii_lowercase();
-    if name.to_ascii_lowercase().starts_with(&p) {
-        return true;
-    }
-    format!("{schema}.{name}")
-        .to_ascii_lowercase()
-        .starts_with(&p)
 }
 
 /// Bracket-quote one identifier; `]` is escaped as `]]`.

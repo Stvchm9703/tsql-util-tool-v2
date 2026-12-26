@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::description::{
     Column, Constraint, DescriptionSet, ForeignKeyRef, FunctionDescription, Identity, IndexColumn,
     IndexDescription, Parameter, ProcedureDescription, SynonymDescription, TableDescription,
-    TypeDescription, ViewColumn, ViewDescription,
+    TypeDescription, ViewColumn, ViewColumnsOrigin, ViewDescription,
 };
 
 fn qualified(schema: &str, name: &str) -> String {
@@ -153,6 +153,11 @@ impl From<&TableDescription> for TableCtx {
     }
 }
 
+/// A view's output field. `ordinal`, `data_type` and `nullable` carry the
+/// catalog-verified metadata recorded by live extraction; for parser-only
+/// (legacy) descriptions they are present as keys but `null`, which
+/// MiniJinja renders as an empty value — strict-undefined templates never
+/// fail on them.
 #[derive(Debug, Clone, Serialize)]
 pub struct ViewColumnCtx {
     pub name: String,
@@ -160,6 +165,9 @@ pub struct ViewColumnCtx {
     pub source_object: String,
     pub source_column: String,
     pub source_kind: String,
+    pub ordinal: Option<u32>,
+    pub data_type: Option<String>,
+    pub nullable: Option<bool>,
 }
 
 impl From<&ViewColumn> for ViewColumnCtx {
@@ -170,6 +178,9 @@ impl From<&ViewColumn> for ViewColumnCtx {
             source_object: c.source_object.clone(),
             source_column: c.source_column.clone(),
             source_kind: c.source_kind.clone(),
+            ordinal: c.ordinal,
+            data_type: c.data_type.clone(),
+            nullable: c.nullable,
         }
     }
 }
@@ -179,6 +190,10 @@ pub struct ViewCtx {
     pub schema: String,
     pub name: String,
     pub qualified_name: String,
+    /// `"catalog"` when the server's published metadata verified
+    /// `columns`, `"parser"` for offline resolution; `null` in legacy
+    /// descriptions.
+    pub columns_origin: Option<ViewColumnsOrigin>,
     pub columns: Vec<ViewColumnCtx>,
     pub body: String,
     pub dependencies: Vec<String>,
@@ -190,6 +205,7 @@ impl From<&ViewDescription> for ViewCtx {
             schema: v.schema.clone(),
             name: v.name.clone(),
             qualified_name: qualified(&v.schema, &v.name),
+            columns_origin: v.columns_origin,
             columns: v.columns.iter().map(ViewColumnCtx::from).collect(),
             body: v.body.clone(),
             dependencies: v.dependencies_references.clone(),

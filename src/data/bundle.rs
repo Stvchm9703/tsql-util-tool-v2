@@ -32,10 +32,10 @@ use crate::data::plan::{DataPlan, KeyValues, PlannedOp, Stamp};
 use crate::data::snapshot::{TypedRow, TypedValue};
 use crate::error::ToolError;
 use crate::migration::file::{
-    bundle_checksum, file_sha256, parse_migration_filename, reject_sqlcmd, validate_relative,
+    bundle_checksum, file_sha256, has_manual_marker, is_comment_only, parse_migration_filename,
+    reject_sqlcmd, validate_relative,
 };
-use crate::migration::{MigrationBundle, MigrationMeta};
-
+use crate::migration::{MigrationBundle, MigrationMeta, RollbackKind};
 
 /// On-disk format version of the `.data/manifest.toml` bundle manifest.
 ///
@@ -136,11 +136,7 @@ impl BundleManifest {
     /// with `role`, falling back to the positional entry of a version-1
     /// (untagged) manifest.
     pub fn files_for_role(&self, role: BundleRole) -> Vec<&BundleFile> {
-        let tagged: Vec<&BundleFile> = self
-            .files
-            .iter()
-            .filter(|f| f.role == Some(role))
-            .collect();
+        let tagged: Vec<&BundleFile> = self.files.iter().filter(|f| f.role == Some(role)).collect();
         if !tagged.is_empty() {
             return tagged;
         }
@@ -149,10 +145,7 @@ impl BundleManifest {
 
     /// Total row count of one staging stream (all its part files).
     pub fn role_row_count(&self, role: BundleRole) -> u64 {
-        self.files_for_role(role)
-            .iter()
-            .map(|f| f.row_count)
-            .sum()
+        self.files_for_role(role).iter().map(|f| f.row_count).sum()
     }
 }
 
@@ -482,15 +475,19 @@ pub(crate) fn render_up_sql(spec: &BundleSpec) -> Result<String, ToolError> {
     sql.push_str("\n\n");
 
     // Keys: fall back to the whole upsert image for a degenerate empty plan.
-    let join_keys: Vec<String> = spec.keys.map(|k| k.to_vec()).unwrap_or_else(|| {
-        spec.upserts.iter().map(|(c, _)| c.clone()).collect()
-    });
+    let join_keys: Vec<String> = spec
+        .keys
+        .map(|k| k.to_vec())
+        .unwrap_or_else(|| spec.upserts.iter().map(|(c, _)| c.clone()).collect());
     let predicate = join_predicate(&join_keys, "s", "t");
 
-    // UPDATE of existing keys from the staged after images.
+    // UPDATE of existing keys from the staged after images. Join keys are
+    // matched by the predicate and must never be assigned (SQL Server rejects
+    // updates to identity columns, and the matched key already agrees).
     let set_clause: String = spec
         .upserts
         .iter()
+        .filter(|(c, _)| !join_keys.iter().any(|key| key == c))
         .map(|(c, _)| format!("{c} = s.{c}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -538,26 +535,32 @@ pub(crate) fn render_up_sql(spec: &BundleSpec) -> Result<String, ToolError> {
 
 pub(crate) fn render_down_sql(spec: &BundleSpec) -> Result<String, ToolError> {
     validate_identifier("table", spec.table)?;
-    let join_keys: Vec<String> = spec.keys.map(|k| k.to_vec()).unwrap_or_else(|| {
-        spec.before.iter().map(|(c, _)| c.clone()).collect()
-    });
+    let join_keys: Vec<String> = spec
+        .keys
+        .map(|k| k.to_vec())
+        .unwrap_or_else(|| spec.before.iter().map(|(c, _)| c.clone()).collect());
     let mut sql = String::from(
         "-- Logical rollback: the runner stages before.parquet, restores prior\n\
          -- values, and soft-deletes keys this migration inserted. Inserted keys are\n\
          -- never physically deleted.\n",
     );
     if !spec.before.is_empty() {
-        let predicate = join_predicate(&join_keys, "s", "t");
+        // Before-images restore non-key columns only; keys are matched by the
+        // join predicate and assigning identity keys is invalid in SQL Server.
         let sets: String = spec
             .before
             .iter()
+            .filter(|(c, _)| !join_keys.iter().any(|key| key == c))
             .map(|(c, _)| format!("{c} = s.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        sql.push_str(&format!(
-            "UPDATE t SET {sets} FROM {table} AS t JOIN #stage_before AS s ON {predicate};\n",
-            table = spec.table
-        ));
+        if !sets.is_empty() {
+            let predicate = join_predicate(&join_keys, "s", "t");
+            sql.push_str(&format!(
+                "UPDATE t SET {sets} FROM {table} AS t JOIN #stage_before AS s ON {predicate};\n",
+                table = spec.table
+            ));
+        }
     }
     Ok(sql.trim_end().to_string())
 }
@@ -696,11 +699,7 @@ pub(crate) fn publish_bundle(input: PublishInput) -> Result<MigrationBundle, Too
     // syntax.
     reject_sqlcmd(&text)?;
 
-    let sidecar_digests: Vec<String> = manifest
-        .files
-        .iter()
-        .map(|f| f.sha256.clone())
-        .collect();
+    let sidecar_digests: Vec<String> = manifest.files.iter().map(|f| f.sha256.clone()).collect();
     let checksum = bundle_checksum(&text, &manifest_bytes, &sidecar_digests);
 
     let sql_tmp = input.root.join(format!("{sql_name}.tmp"));
@@ -715,10 +714,28 @@ pub(crate) fn publish_bundle(input: PublishInput) -> Result<MigrationBundle, Too
         .collect();
     validate_relative(&format!("{stem}.data/manifest.toml"))?;
 
+    // Same classification the parser applies on read-back: a down
+    // section with no executable content, or one carrying a manual
+    // marker, is not a rollback. The in-memory bundle must match what
+    // `read_migration` would return for the published file.
+    let down_comment_only = is_comment_only(&input.down_sql);
+    let down_has_marker = has_manual_marker(&input.down_sql);
+    let down_sql = if down_comment_only || down_has_marker {
+        None
+    } else {
+        Some(input.down_sql)
+    };
+    let rollback = if down_has_marker {
+        RollbackKind::Irreversible
+    } else {
+        input.meta.rollback
+    };
+
     Ok(MigrationBundle {
         sql_path,
         up_sql: input.up_sql,
-        down_sql: (!input.down_sql.is_empty()).then_some(input.down_sql),
+        down_sql,
+        rollback,
         checksum,
         sidecars,
     })
@@ -834,11 +851,7 @@ pub fn write_bundle(
     let mut files = Vec::new();
     for (name, role, sidecar) in [
         ("upserts.parquet", BundleRole::Upserts, &upserts),
-        (
-            "removed_keys.parquet",
-            BundleRole::RemovedKeys,
-            &removed,
-        ),
+        ("removed_keys.parquet", BundleRole::RemovedKeys, &removed),
         ("before.parquet", BundleRole::Before, &before),
     ] {
         let path = data_tmp.join(name);
